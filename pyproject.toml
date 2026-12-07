@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glowbug"
+version = "0.1.0"
+description = "A visual experiment in agents learning to navigate by evolution."
+requires-python = ">=3.10"
+dependencies = ["pygame>=2.6.1,<3"]
+
+[project.scripts]
+glowbug = "glowbug.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
