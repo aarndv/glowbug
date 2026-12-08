@@ -60,4 +60,4 @@ The [vertical task slices](docs/tasks.md) break the PRD into end-to-end implemen
 
 The earlier [raytest playground](https://github.com/aarndv/raytest) informs the ray geometry and visual feel. It is not a dependency.
 
-The population view includes a family composition color bar for the viewed generation. **Review generation** opens a fitness-sorted specimen grid showing actual Protected, Retained, and Evicted results; click a card for the detailed inspector. Closing the inspector returns to the same review position.
+The population view includes a family composition color bar for the viewed generation. **Review generation** opens a compact fitness-sorted specimen grid with at least eight columns and family-colored cards showing actual Protected, Retained, and Evicted results; click a card for the detailed inspector. Closing the inspector returns to the same review position.

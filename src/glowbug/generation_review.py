@@ -1,6 +1,8 @@
 """Scrollable fitness-ranked review of one evaluated generation."""
 from __future__ import annotations
 
+from math import cos, sin
+
 import pygame
 
 from .families import family_color
@@ -28,8 +30,8 @@ class GenerationReviewView:
         self._back_rect = pygame.Rect(0, 0, 0, 0)
         self._grid_rect = pygame.Rect(0, 0, 0, 0)
         self._max_scroll = 0
-        self._card_height = 104
-        self._gap = 10
+        self._card_height = 92
+        self._gap = 6
 
     def update(self, elapsed: float) -> None:
         if self.inspector is not None:
@@ -88,7 +90,7 @@ class GenerationReviewView:
 
     def _column_count(self):
         width = self._grid_rect.width
-        return max(1, (width + self._gap) // (360 + self._gap)) if width else 1
+        return max(1, (width + self._gap) // (120 + self._gap)) if width else 8
 
     def _ensure_focus_visible(self):
         cols = self._column_count()
@@ -147,16 +149,26 @@ class GenerationReviewView:
             if not card.colliderect(self._grid_rect):
                 continue
             selected = index == self.focus_index
-            pygame.draw.rect(surface, HOVER if selected or card.collidepoint(mouse) else RAISED, card, border_radius=7)
-            pygame.draw.rect(surface, AMBER if selected else EDGE, card, 2 if selected else 1, border_radius=7)
-            pygame.draw.rect(surface, family_color(result.family_name), pygame.Rect(card.x + 2, card.y + 9, 4, card.height - 18), border_radius=2)
-            name = result.codename
-            label(name, (card.x + 14, card.y + 10), fonts["section"], TEXT, card.width - 26)
-            label(f"#{index + 1} · {result.family_name}", (card.x + 14, card.y + 38), fonts["small"], SECONDARY, card.width - 26)
-            label(f"{len(result.genome.ray_angles)} detectors · {result.outcome.value}", (card.x + 14, card.y + 62), fonts["small"], MUTED, card.width - 26)
-            status_color = GREEN if status in ("Protected", "Retained") else CORAL if status == "Evicted" else MUTED
-            label(f"Fitness {result.fitness:.4f}", (card.x + 14, card.y + 83), fonts["small"], TEXT)
-            _text(surface, status, (card.right - fonts["small"].size(status)[0] - 12, card.y + 83), fonts["small"], status_color)
+            family = family_color(result.family_name)
+            base = SURFACE if selected else RAISED
+            tint = tuple(round(c * (0.40 if selected else 0.30) + b * (0.60 if selected else 0.70))
+                          for c, b in zip(family, base))
+            pygame.draw.rect(surface, tint, card, border_radius=6)
+            pygame.draw.rect(surface, family, card, 2 if selected else 1, border_radius=6)
+            if card.collidepoint(mouse) and not selected:
+                pygame.draw.rect(surface, HOVER, card, 1, border_radius=6)
+            center = (card.right - 17, card.y + 19)
+            for angle in result.genome.ray_angles:
+                pygame.draw.line(surface, family, center,
+                                 (round(center[0] + cos(angle) * 11), round(center[1] + sin(angle) * 11)), 1)
+            pygame.draw.circle(surface, family, center, 3)
+            label(f"#{index + 1} C{result.candidate:02d}", (card.x + 7, card.y + 8), fonts["small"], TEXT, card.width - 33)
+            words = result.family_name.split()
+            family_label = f"{words[0][0]}. {words[-2]} {words[-1]}" if len(words) > 2 and words[-1].isdigit() else result.family_name
+            label(family_label, (card.x + 7, card.y + 31), fonts["small"], SECONDARY, card.width - 14)
+            status_color = (255, 203, 194) if status == "Evicted" else TEXT
+            label(f"Fit {result.fitness:.2f}", (card.x + 7, card.y + 53), fonts["body"], TEXT, card.width - 14)
+            label(status, (card.x + 7, card.y + 73), fonts["small"], status_color, card.width - 14)
         surface.set_clip(old_clip)
         if self._max_scroll:
             track = pygame.Rect(self._grid_rect.right - 5, self._grid_rect.y + 6, 3, self._grid_rect.height - 12)

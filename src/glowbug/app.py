@@ -1673,9 +1673,12 @@ def _draw_population_workspace(
             continue
         card = pygame.Rect(area.x + col * (cell_width + 8), area.y + (row - state.population_scroll) * (row_height + row_gap), cell_width, row_height)
         is_selected = not state.all_specimens and item.candidate == state.selected_candidate
-        pygame.draw.rect(surface, HOVER if is_selected else RAISED, card, border_radius=6)
-        pygame.draw.rect(surface, AMBER if is_selected else EDGE, card, width=1, border_radius=6)
-        pygame.draw.rect(surface, family_color(item.family_name), pygame.Rect(card.x + 2, card.y + 6, 3, card.height - 12), border_radius=2)
+        identity = family_color(item.family_name)
+        intensity = 0.48 if is_selected else 0.28
+        card_color = tuple(round(BG[i] + (identity[i] - BG[i]) * intensity) for i in range(3))
+        border_color = tuple(round(BG[i] + (identity[i] - BG[i]) * 0.65) for i in range(3))
+        pygame.draw.rect(surface, card_color, card, border_radius=6)
+        pygame.draw.rect(surface, AMBER if is_selected else border_color, card, width=1, border_radius=6)
         ended = state.playback_position >= item.steps
         dead = ended and item.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
         outcome_color = CORAL if dead else GREEN if ended and item.outcome is Outcome.SUCCESS else SECONDARY
