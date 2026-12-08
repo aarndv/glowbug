@@ -47,7 +47,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 **Acceptance:**
 
 - The visitor can pause/resume with Space or the visible control, and advance exactly one fixed simulation step with N or the Step control.
-- The visitor can restart with R and change playback speed from 0.125x through 16x using controls or [ and ].
+- The visitor can restart with R and change playback speed from 0.125x through 64x using controls or [ and ].
 - The current sensor values, position, traveled path, next waypoint action and target, step count, outcome, and progress score are visible.
 - The 0–1000 score reports course progress for the moving demos and stays at zero for the stationary timeout demo; it is not the training fitness used in later slices.
 - Playback speed changes wall-clock time only. For the same scenario and number of simulation steps, position, path, outcome, and score are identical.
@@ -70,16 +70,17 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - An All specimens mode animates the generation on one simulation clock. Selecting a grid card focuses that specimen at the current playback time and displays its fuel; All specimens restores the group view.
 - Generation charts show average fuel spent, accepted recharge, and remaining fuel for every completed generation. The generation summary also reports total fuel spent and regained across its population.
 - The grid reports each specimen's alive/dead outcome; collisions and fuel depletion kill a specimen. After generation playback, it marks retained parents and culled candidates using the configured cull percentage (default 95%; at least one parent).
-- Each specimen starts with 100 fuel, spends 0.025 fuel per pixel moved, and recharges inside 90 px of an obstacle surface without contact. Charging rises linearly to 30 fuel per second at zero clearance. The map shows the selected specimen's fuel during playback.
-- Run settings configure starting amount, capacity, movement cost per pixel, recharge multiplier, and charging range before a run. Defaults preserve the values above. Reducing capacity also caps starting fuel. Replays preserve the run's configuration; selection shows a fixed fuel amount/capacity gauge and recharge rate above the map.
+- Each specimen starts with 100 fuel, spends 0.025 fuel per pixel moved, and recharges inside 90 px of an obstacle surface without contact. Border-wall charging uses the same rate and range, is enabled by default, and can be turned off in Run settings > Fuel. Charging rises linearly to 30 fuel per second at zero clearance. The map shows the selected specimen's fuel during playback.
+- Run settings configure starting amount, capacity, movement cost per pixel, recharge multiplier, charging range, and the border-wall charging toggle before a run. Defaults preserve the values above. Reducing capacity also caps starting fuel. Replays preserve the run's configuration; selection shows a fixed fuel amount/capacity gauge and recharge rate above the map.
 - The deterministic evaluator uses `ray-only-route-progress-v4`: specimens steer and set speed from ray readings only. Map waypoints define the ordered route and fitness but are not movement inputs. Successes outrank unfinished episodes, faster successes rank higher, and collisions and fuel depletion use explicit penalties.
 - A visitor can replay the best completed policy in the course view with its rays, path, actions, and state visible.
 - Stopping retains every completed episode and the last complete generation; an interrupted episode is not counted as complete.
 - Run settings > Evolution includes an uncapped positive Step limit. The chosen limit is stored with each specimen and preserved for replay; reaching it produces timeout even if fuel remains.
 - Start run opens all-specimen playback automatically. Each generation plays to its final simulation step at the selected speed, then advances in order; background evaluation cannot skip the viewed generation.
 - Run settings include Cull bottom % (0-99; default 95). Only retained candidates can supply parents; their genomes are copied before filling the next population.
+- Run settings include Mutation % (0-100; default 0). The value is the per-trait chance of mutating a child gene, detector angle, or detector count; at 0%, breeding uses selection and crossover without mutation. Named presets preserve this setting.
 - Fitness and fuel charts scale the y-axis to observed values with headroom, readable ticks, and a zero baseline; empty and all-zero data use a safe fallback.
-- Run settings > Presets saves and loads named configurations containing population, generation count, seed behavior/value, culling, step limit, fuel, and detector settings. A versioned local JSON library replaces matching names case-insensitively and validates data before applying it.
+- Run settings > Presets saves and loads named configurations containing population, generation count, seed behavior/value, culling, mutation rate, step limit, fuel, and detector settings. A versioned local JSON library replaces matching names case-insensitively and validates data before applying it.
 - The same seed and settings reproduce the same generation summaries and selected best policy. Evaluation runs off the UI thread, and playback speed does not affect training results.
 
 ### Slice 3 extension - Named seed library

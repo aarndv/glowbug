@@ -5,7 +5,7 @@
 
 ## Product summary
 
-Glowbug is a local desktop experiment that makes evolutionary learning visible. Small agents use ray sensors and obstacle-proximity charging to navigate a fixed course. Visitors can inspect specimens one at a time, follow fuel use and survival across generations, replay behavior, and compare evolved behavior with random movement under equal episode rules.
+Glowbug is a local desktop experiment that makes evolutionary learning visible. Small agents use ray sensors and proximity charging near obstacles or optionally at the course border walls to navigate a fixed course. Visitors can inspect specimens one at a time, follow fuel use and survival across generations, replay behavior, and compare evolved behavior with random movement under equal episode rules.
 
 Glowbug is an educational demonstration of one bounded experiment. It must show failures as clearly as successes and must not imply that one course or run proves general navigation ability.
 
@@ -18,7 +18,7 @@ Evolution can be difficult to understand from code or a final score alone. Glowb
 ## Goals
 
 - Make the course, start, goal, sensors, agent actions, score, and outcome understandable without technical setup.
-- Make fuel strategy visible: movement spends fuel; approaching an obstacle safely recharges it, with faster charging at closer clearance.
+- Make fuel strategy visible: movement spends fuel; approaching an obstacle or enabled border wall safely recharges it, with faster charging at closer clearance.
 - Let visitors configure and run bounded training batches locally.
 - Show progress and meaningful aggregate metrics across generations and episodes.
 - Allow visitors to pause, step, and inspect agents, then replay completed behavior.
@@ -52,7 +52,7 @@ Evolution can be difficult to understand from code or a final score alone. Glowb
 
 - New runs use fresh random seeds by default. A selected saved or custom seed is reused until the visitor switches back to random mode.
 - A save icon beside the seed opens a naming dialog. The adjacent dropdown reads a local UTF-8 CSV library containing one name,seed record per line without a header. Names use standard CSV quoting and cannot contain newlines; saving an existing name replaces that entry.
-- Both course and population playback offer 0.125x, 0.25x, 0.5x, 1x, 2x, 4x, 8x, and 16x.
+- Course, population, and specimen-inspector playback offer 0.125x, 0.25x, 0.5x, 1x, 2x, 4x, 8x, 16x, 32x, and 64x.
 
 ### Evolvable detectors and specimen identity
 
@@ -103,11 +103,12 @@ The evaluator runs without graphics or animation timing and returns a trajectory
 
 - Progress is the fraction of the ordered fixed-course waypoint route completed, from 0 to 1. The displayed progress score is the rounded fraction multiplied by 1,000.
 - A successful episode scores `2,000 + 1,000 × (step limit − steps) / step limit`, so every success outranks every incomplete episode and faster successes rank higher.
-- Fuel starts at 100 and is capped at 100. Movement spends 0.025 fuel per pixel. Within 90 px of an obstacle's surface, after accounting for specimen radius, an agent recharges at `30 × (1 − clearance / 90)` fuel per second. Contact never recharges; collision ends the episode.
+- Fuel starts at 100 and is capped at 100. Movement spends 0.025 fuel per pixel. Within 90 px of an obstacle's surface, after accounting for specimen radius, an agent recharges at `30 × (1 − clearance / 90)` fuel per second. Border-wall charging uses the same rate and range, is enabled by default, and can be turned off in Run settings > Fuel. Contact never recharges; collision ends the episode.
 - Waypoints define the ordered route, success condition, and progress score. They do not steer or otherwise inform specimen movement. The evolved policy receives only its evolved ray readings; it receives no waypoint direction, map layout, or fuel level. Charging over a fixed step uses the average of the start and end proximity rates.
-- Before starting a run, visitors can configure starting fuel, fuel capacity, movement cost per pixel, recharge multiplier, and charging range. Starting fuel must be between zero and capacity; capacity and charging range must be positive; cost and multiplier can be zero. These values are stored with evaluated specimens and reused on replay. The values in the preceding rules are defaults; recharge rate scales by the configured multiplier.
+- Before starting a run, visitors can configure starting fuel, fuel capacity, movement cost per pixel, recharge multiplier, charging range, and whether border walls recharge. Starting fuel must be between zero and capacity; capacity and charging range must be positive; cost and multiplier can be zero. These values are stored with evaluated specimens and reused on replay. The values in the preceding rules are defaults; recharge rate scales by the configured multiplier.
 - Collision fitness is `max(0, 1,000 × progress − 100)`; running out of fuel is `max(0, 1,000 × progress − 150)`; timeout fitness is `1,000 × progress`.
 - Equal-fitness candidates keep their original order in generation summaries. The configured cull percentage limits the parent pool; tournament selection, crossover, and mutation use the seeded variation stream. Surviving genomes are copied unchanged before the rest of the next generation is bred.
+- Mutation percentage is configurable from 0 to 100, defaults to 0, and sets the independent mutation chance for each child gene, detector angle, or detector count. At 0%, child creation still uses selection and crossover but performs no mutations.
 
 Training evaluation does not use graphics timing. Population creation and genetic variation use separate seeded random streams. Fitness-version changes must be recorded before results are compared across versions.
 
@@ -157,6 +158,13 @@ An increasing best-fitness curve alone is not evidence of learning or general na
 - Give families distinct, persistent colors. Use the same family color in population maps, specimen inspectors, family trees, and the specimen grid cells.
 - Grid cells include a visible family color treatment alongside readable names and state labels. Family colors remain separate from selection, collision, fuel-death, and culling indicators.
 - Retain lineage, naming, and color assignments in saved run records so a reopened run displays the same families and tree.
+
+## Future version - GPU training acceleration
+
+**Status:** Requested for a future version; not part of the current implementation.
+
+- Explore optional GPU acceleration for evaluating many specimens in parallel, while retaining a CPU path for systems without compatible hardware.
+- Keep random seeds, run settings, fitness rules, and result reporting explicit so GPU and CPU runs can be compared and reproducibility limits are clear.
 
 ## Known risks
 
