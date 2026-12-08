@@ -74,7 +74,9 @@ The dashboard summarizes the active or completed batch and makes failed outcomes
 - Collision and timeout counts/rates.
 - Evolved and random-baseline results side by side, including their episode counts and step budgets.
 
-A single episode is labeled as an example, not evidence of superiority. Aggregate comparisons use the same number of episodes and the same course, start, action space, collision rules, evaluator, and step limit. The dashboard identifies the seeds and configuration used.
+Before starting Compare, visitors configure population, generations, seed behavior/value, step limit, evolution, fuel, and detectors in Training. Compare snapshots those settings and the applied map immutably, then evaluates population × generations episodes in each group. Both groups use the same step, action, fuel, detector, collision, and evaluator rules. Training and Compare cannot run concurrently. The comparison makes the episode and step/action budgets explicit and identifies the evolved seed and independent random-baseline action seed. Random mode draws a fresh baseline seed for each comparison; selecting a seed repeats the baseline sequence.
+
+Visitors can select and replay individual comparison episodes. Stopping preserves completed results; incomplete episodes are not counted as completed. A single episode is labeled as an example, not evidence of superiority. Results describe this course and configuration and do not imply general navigation ability.
 
 ### Replay and run records
 

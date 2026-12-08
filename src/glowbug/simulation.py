@@ -188,6 +188,9 @@ class Episode:
         target_heading = atan2(target[1] - self.position[1], target[0] - self.position[0])
         if self.policy is not None:
             # The route defines success and fitness, but policy movement is driven only by eyesight.
+            set_step = getattr(self.policy, "set_step", None)
+            if set_step is not None:
+                set_step(self.steps + 1)
             steering, speed = self.policy.act(self.sensors())
             steering = max(-1.0, min(1.0, steering))
             heading = self.heading + steering * MAX_TURN_RATE * FIXED_STEP
@@ -376,6 +379,9 @@ class Episode:
         )
 
     def restart(self) -> None:
+        reset = getattr(self.policy, "reset", None)
+        if reset is not None:
+            reset()
         self.__init__(
             self.scenario,
             policy=self.policy,

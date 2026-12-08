@@ -4,11 +4,11 @@ Glowbug is a local desktop experiment that makes evolutionary learning visible. 
 
 ## V1
 
-The first version targets Python/Pygame with one built-in course and editable maps. Visitors can inspect generations, replay specimens, draw basic obstacle shapes, and save/load maps as JSON. Batch comparison and versioned run records are upcoming.
+The first version targets Python/Pygame with one built-in course and editable maps. Visitors can inspect generations, replay specimens, draw basic obstacle shapes, and save/load maps as JSON. Visitors can also compare evolved and random movement batches; versioned run records are upcoming.
 
 ## Status
 
-Slices 1–3 cover the course, controls, and seeded training. Slice 4 adds editable JSON maps. Compare and run-record screens remain previews.
+Slices 1–5 cover the course, controls, seeded training, editable JSON maps, and equal-budget batch comparison. Run Records remains a preview pending Slice 6.
 
 ## Run locally
 
@@ -43,6 +43,8 @@ Use **Run settings > Presets** to name and save the current configuration, or cl
 Fitness and fuel chart axes scale to the observed data, with a zero baseline and readable tick values, so small values remain visible.
 
 **Start run** opens the population map and plays every generation in order at the selected viewing speed, even when background training finishes sooner. Pause, slow down, or manually browse generations to inspect their paths.
+
+Configure population, generations, seed mode/value, step limit, evolution, fuel, and detectors in Training before starting Compare. Compare captures the applied map and settings as an immutable snapshot and runs population × generations episodes in each group under the same simulation, action, fuel, detector, collision, and evaluator rules. Random movement uses its own action seed; random mode draws a fresh seed for each comparison, while selecting a seed repeats that baseline sequence. Side-by-side aggregates include per-episode selection and replay. Stopping preserves completed results. A single episode is a sample, not evidence of superiority. Training and Compare cannot run at the same time.
 
 In **Maps**, drag to draw rectangles, circles, triangles, or diamonds. Use Select to move objects, and Start/Goal/Waypoint tools to change the route. **Save JSON** and **Load JSON** open native device file pickers. **Use map** applies a validated draft to the course and the next training run. Replays retain the map used when they were evaluated.
 

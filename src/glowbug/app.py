@@ -37,7 +37,9 @@ from .training import (
     ReactivePolicy,
     TrainingConfig,
     TrainingRun,
+    policy_for_result,
 )
+from .comparison_ui import CompareViewState
 
 INITIAL_SIZE = (1440, 900)
 HEADER_HEIGHT = 72
@@ -128,7 +130,7 @@ FUTURE_COPY = {
     "compare": (
         "Compare",
         "Compare evolved agents with random movement under equal limits",
-        "Baseline runs are not available in this build",
+        "Configure a batch in Training, then start it in Compare",
     ),
     "runs": (
         "Run records",
@@ -410,6 +412,8 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
         items.append(("training", "view"))
         if training_state.population_view:
             items.extend(("training", key) for key in ("generation_previous", "generation_next", "agent_previous", "playback", "agent_next", "slower", "faster", "all_specimens"))
+    elif page == "compare":
+        items.extend(("compare", key) for key in ("start", "stop", "evolved", "random", "replay"))
     return tuple(items)
 
 
@@ -797,7 +801,11 @@ def _draw_inspector(
     _center_text(surface, "Restart · R", restart, fonts["small"], TEXT if hovering else SECONDARY)
 
     is_training_replay = episode.policy is not None
-    title = "Best policy" if is_training_replay else "Episode"
+    is_random_baseline = is_training_replay and (
+        getattr(episode.policy, "baseline_action_seed", None) is not None
+        or type(episode.policy).__name__ == "RandomMovementPolicy"
+    )
+    title = ("Random baseline" if is_random_baseline else "Evolved policy") if is_training_replay else "Episode"
     subtitle = (
         f"Generation {episode.policy_generation} · Seed {episode.policy_seed}"
         if is_training_replay
@@ -821,7 +829,10 @@ def _draw_inspector(
     _draw_mode_buttons(surface, layout, None if is_training_replay else episode.scenario, fonts, mouse, focus)
 
     note_y = panel.y + 220
-    if is_training_replay:
+    if is_random_baseline:
+        _text(surface, "Random actions; rays do not steer movement.", (left, note_y), fonts["small"], TEXT)
+        _text(surface, "Score is route progress, not training fitness.", (left, note_y + 18), fonts["small"], SECONDARY)
+    elif is_training_replay:
         _text(surface, "Policy movement uses ray readings only.", (left, note_y), fonts["small"], TEXT)
         _text(surface, "Score is route progress, not training fitness.", (left, note_y + 18), fonts["small"], SECONDARY)
     elif episode.scenario is Scenario.SCRIPTED:
@@ -1905,29 +1916,6 @@ def _draw_training_page(
         _text(surface, f"Fitness {best.fitness:.1f} · {best.steps} steps", (details.x + 16, separator_y + 64), fonts["small"], TEXT)
 
 
-def _draw_compare_preview(surface: pygame.Surface, layout: Layout, fonts: dict[str, pygame.font.Font]) -> None:
-    left, top, right, bottom = _future_header(surface, layout, "compare", fonts)
-    table = pygame.Rect(left, top, right - left, bottom - top)
-    _panel(surface, table, fill=RAISED, radius=8)
-    columns = (
-        (table.x + 20, "Metric"),
-        (table.x + table.width * 0.45, "Evolved"),
-        (table.x + table.width * 0.67, "Random baseline"),
-        (table.x + table.width * 0.88, "Budget"),
-    )
-    header_y = table.y + 20
-    for x, label in columns:
-        _text(surface, label, (int(x), header_y), fonts["small"], SECONDARY)
-    pygame.draw.line(surface, EDGE, (table.x + 16, table.y + 48), (table.right - 16, table.y + 48), 1)
-    metrics = ("Successes and rate", "Median fitness", "Steps to goal", "Collisions", "Timeouts", "Episodes and step limit")
-    for index, metric in enumerate(metrics):
-        y = table.y + 64 + index * 48
-        _text(surface, metric, (table.x + 20, y), fonts["body"])
-        for x, _ in columns[1:]:
-            _text(surface, "—", (int(x), y), fonts["body"], MUTED)
-        pygame.draw.line(surface, EDGE, (table.x + 16, y + 28), (table.right - 16, y + 28), 1)
-
-
 def _draw_runs_preview(surface: pygame.Surface, layout: Layout, fonts: dict[str, pygame.font.Font]) -> None:
     left, top, right, bottom = _future_header(surface, layout, "runs", fonts)
     table = pygame.Rect(left, top, right - left, bottom - top)
@@ -1957,6 +1945,7 @@ def _draw(
     playback_speed: float,
     training_state: TrainingViewState,
     map_editor: MapEditor | None = None,
+    comparison_state: CompareViewState | None = None,
 ) -> None:
     width, height = surface.get_size()
     layout = Layout.for_size(width, height)
@@ -1976,7 +1965,8 @@ def _draw(
     elif page == "maps" and map_editor is not None:
         map_editor.draw(surface, layout.content_rect, fonts, mouse)
     elif page == "compare":
-        _draw_compare_preview(surface, layout, fonts)
+        if comparison_state is not None:
+            comparison_state.draw(surface, layout, fonts, mouse, focus)
     else:
         _draw_runs_preview(surface, layout, fonts)
 
@@ -1996,6 +1986,7 @@ def _run_app() -> None:
     fonts = _make_fonts()
     episode = Episode()
     training_state = TrainingViewState()
+    comparison_state = CompareViewState()
     map_editor = MapEditor(training_state.map_definition)
     page = "course"
     focus: tuple[str, str] | None = ("nav", "course")
@@ -2003,6 +1994,23 @@ def _run_app() -> None:
     paused = False
     speed_index = PLAYBACK_SPEEDS.index(1.0)
     running = True
+
+    def open_comparison_result(result: EpisodeResult) -> None:
+        nonlocal episode, page, paused, accumulator, focus
+        episode = Episode(
+            Scenario.SCRIPTED,
+            policy=policy_for_result(result),
+            policy_generation=result.generation,
+            policy_seed=result.seed,
+            fuel_config=result.fuel_config,
+            map_definition=result.map_definition,
+            sensor_config=result.sensor_config,
+            step_limit=result.step_limit,
+        )
+        page = "course"
+        paused = True
+        accumulator = 0.0
+        focus = ("nav", "course")
 
     def activate_training_control(target: str) -> None:
         nonlocal episode, page, paused, accumulator, focus
@@ -2066,12 +2074,16 @@ def _run_app() -> None:
             _begin_training_field(training_state, target)
             focus = ("training", target)
         elif target == "start" and not _training_active(training_state):
-            if training_state.editing_seed:
-                _finish_seed_edit(training_state, commit=True)
-            if training_state.editing_field:
-                _finish_training_field(training_state, commit=True)
-            _start_training(training_state)
-            focus = ("training", "stop")
+            if comparison_state.active:
+                training_state.status = "error"
+                training_state.status_detail = "Stop the comparison before starting training."
+            else:
+                if training_state.editing_seed:
+                    _finish_seed_edit(training_state, commit=True)
+                if training_state.editing_field:
+                    _finish_training_field(training_state, commit=True)
+                _start_training(training_state)
+                focus = ("training", "stop")
         elif target == "stop" and _training_active(training_state):
             training_state.status = "stopping"
             training_state.status_detail = "Stopping now; completed episodes and generations will be kept."
@@ -2141,6 +2153,30 @@ def _run_app() -> None:
     while running:
         elapsed = clock.tick(60) / 1000.0
         _update_training_state(training_state)
+        comparison_state.update()
+        if comparison_state.start_requested:
+            comparison_state.start_requested = False
+            if _training_active(training_state):
+                comparison_state.status = "error"
+                comparison_state.detail = "Stop training before starting a comparison."
+            else:
+                try:
+                    seed = random_seed() if training_state.seed_mode == "random" else int(training_state.seed_text or training_state.seed)
+                    config = TrainingConfig(
+                        seed=seed,
+                        population_size=training_state.population_size,
+                        generation_limit=training_state.generation_limit,
+                        fuel_config=training_state.fuel_config,
+                        map_definition=training_state.map_definition,
+                        kill_percentage=training_state.kill_percentage,
+                        sensor_config=training_state.sensor_config,
+                        step_limit=training_state.step_limit,
+                        mutation_percentage=training_state.mutation_percentage,
+                    )
+                    comparison_state.start(config)
+                except (TypeError, ValueError) as error:
+                    comparison_state.status = "error"
+                    comparison_state.detail = str(error)
         if page == "training" and training_state.population_view:
             if training_state.inspector is not None:
                 training_state.inspector.update(elapsed)
@@ -2150,6 +2186,18 @@ def _run_app() -> None:
         layout = Layout.for_size(*screen.get_size())
 
         for event in pygame.event.get():
+            if page == "compare" and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
+                header_click = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[1] < HEADER_HEIGHT
+                global_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_TAB, pygame.K_ESCAPE)
+                if not header_click and not global_key and not (event.type == pygame.KEYDOWN and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)):
+                    result = comparison_state.handle_event(event, layout)
+                    if result is not None:
+                        open_comparison_result(result)
+                    elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                        action = next((key for key, rect in comparison_state._rects(layout).items() if rect.collidepoint(event.pos)), None)
+                        if action in ("start", "stop", "evolved", "random", "replay"):
+                            focus = ("compare", action)
+                    continue
             if page == "training" and training_state.inspector is not None and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 if training_state.inspector.handle_event(event):
                     training_state.inspector = None
@@ -2163,8 +2211,8 @@ def _run_app() -> None:
                 if not header_click:
                     action = map_editor.handle_event(event, layout.content_rect)
                     if action == "apply":
-                        if _training_active(training_state):
-                            map_editor.status = "Stop training before applying a different map"
+                        if _training_active(training_state) or comparison_state.active:
+                            map_editor.status = "Stop the active run before applying a different map"
                         else:
                             training_state.map_definition = map_editor.draft
                             episode = Episode(map_definition=map_editor.draft, fuel_config=training_state.fuel_config)
@@ -2234,7 +2282,7 @@ def _run_app() -> None:
                     index = items.index(focus) if focus in items else -1
                     step = -1 if event.mod & pygame.KMOD_SHIFT else 1
                     focus = items[(index + step) % len(items)]
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and focus is not None:
+                elif (event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) or (event.key == pygame.K_SPACE and focus is not None and focus[0] == "compare")) and focus is not None:
                     kind, target = focus
                     if kind == "nav":
                         page = target
@@ -2263,6 +2311,10 @@ def _run_app() -> None:
                         accumulator = 0.0
                     elif kind == "training":
                         activate_training_control(target)
+                    elif kind == "compare":
+                        result = comparison_state._activate(target)
+                        if result is not None:
+                            open_comparison_result(result)
                 elif event.key == pygame.K_SPACE and page == "course":
                     if not episode.terminal:
                         paused = not paused
@@ -2397,9 +2449,14 @@ def _run_app() -> None:
             PLAYBACK_SPEEDS[speed_index],
             training_state,
             map_editor,
+            comparison_state,
         )
         pygame.display.flip()
 
+    if training_state.run is not None and training_state.run.running:
+        training_state.run.stop()
+    if comparison_state.run is not None and comparison_state.run.running:
+        comparison_state.run.stop()
     pygame.quit()
 
 

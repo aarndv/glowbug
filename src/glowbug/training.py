@@ -72,6 +72,64 @@ class EpisodeResult:
     codename: str
     parent_codes: tuple[str, ...] = ()
     step_limit: int = EPISODE_LIMIT
+    baseline_action_seed: int | None = None
+
+
+@dataclass(frozen=True)
+class ResultsSummary:
+    completed: int
+    success_count: int | None
+    success_rate: float | None
+    best_fitness: float | None
+    median_fitness: float | None
+    mean_steps_to_goal: float | None
+    collision_count: int | None
+    out_of_fuel_count: int | None
+    timeout_count: int | None
+
+
+def summarize_results(results) -> ResultsSummary:
+    """Aggregate completed episodes; outcome metrics are None when empty."""
+    values = tuple(results)
+    if not values:
+        return ResultsSummary(0, None, None, None, None, None, None, None, None)
+    fitnesses = sorted(result.fitness for result in values)
+    middle = len(fitnesses) // 2
+    median = fitnesses[middle] if len(fitnesses) % 2 else (fitnesses[middle - 1] + fitnesses[middle]) / 2
+    successes = sum(result.outcome is Outcome.SUCCESS for result in values)
+    return ResultsSummary(
+        len(values), successes, successes / len(values), fitnesses[-1], median,
+        (sum(r.steps for r in values if r.outcome is Outcome.SUCCESS) / successes) if successes else None,
+        sum(r.outcome is Outcome.COLLISION for r in values),
+        sum(r.outcome is Outcome.OUT_OF_FUEL for r in values),
+        sum(r.outcome is Outcome.TIMEOUT for r in values),
+    )
+
+
+class RandomMovementPolicy:
+    """Uniform random steering and speed, replayable from an independent seed."""
+
+    def __init__(self, seed: int, ray_angles: tuple[float, ...] | None = None) -> None:
+        self.seed = seed
+        self.ray_angles = ray_angles if ray_angles is not None else tuple(index * 2 * pi / 12 for index in range(12))
+        self._step = 0
+
+    def set_step(self, step: int) -> None:
+        self._step = step
+
+    def act(self, readings) -> tuple[float, float]:
+        rng = random.Random((self.seed + self._step) & ((1 << 64) - 1))
+        return rng.uniform(-1.0, 1.0), rng.uniform(60.0, 210.0)
+
+    def reset(self) -> None:
+        self._step = 0
+
+
+def policy_for_result(result: EpisodeResult):
+    """Create a policy reproducing the recorded episode, including random actions."""
+    if result.baseline_action_seed is not None:
+        return RandomMovementPolicy(result.baseline_action_seed, result.genome.ray_angles)
+    return ReactivePolicy(result.genome, result.sensor_config)
 
 
 @dataclass(frozen=True)
@@ -124,6 +182,39 @@ class ReactivePolicy:
         speed_signal = w[1+n] + sum(weight * value for weight, value in zip(w[2+n:2+2*n], proximity))
         speed_signal = max(-8.0, min(8.0, speed_signal))
         return steering, 60.0 + 150.0 / (1.0 + exp(-speed_signal))
+
+
+def evaluate_policy(config: TrainingConfig, policy, genome: PolicyGenome, generation: int,
+                    candidate: int, family_name: str, codename: str,
+                    parent_codes: tuple[str, ...] = (), stop_event: Event | None = None,
+                    baseline_action_seed: int | None = None) -> EpisodeResult | None:
+    """Run one policy through the shared simulator and fitness path."""
+    episode = Episode(Scenario.SCRIPTED, policy=policy, fuel_config=config.fuel_config,
+                      map_definition=config.map_definition, sensor_config=config.sensor_config,
+                      step_limit=config.step_limit)
+    while not episode.terminal and episode.steps < episode.step_limit:
+        if stop_event is not None and stop_event.is_set():
+            return None
+        episode.step()
+    if not episode.terminal:
+        episode.outcome = Outcome.TIMEOUT
+    if episode.outcome is Outcome.SUCCESS:
+        fitness = 2000.0 + (episode.step_limit - episode.steps) / episode.step_limit * 1000.0
+    else:
+        penalty = 100.0 if episode.outcome is Outcome.COLLISION else 150.0 if episode.outcome is Outcome.OUT_OF_FUEL else 0.0
+        fitness = max(0.0, episode.progress * 1000.0 - penalty)
+    return EpisodeResult(config.seed, generation, candidate, episode.outcome, episode.steps,
+                         episode.score, fitness, genome, tuple(episode.path),
+                         tuple(episode.path_steps), tuple(episode.path_headings),
+                         tuple(episode.path_fuel), episode.fuel, episode.fuel_consumed,
+                         episode.fuel_recharged, episode.fuel_config, episode.map_definition,
+                         config.sensor_config, episode.detector_fuel_consumed, family_name,
+                         codename, parent_codes, episode.step_limit, baseline_action_seed)
+
+
+def baseline_seed(seed: int) -> int:
+    """Return a deterministic seed in a stream independent from evolution."""
+    return (seed ^ 0xB45311E) & ((1 << 64) - 1)
 
 
 class TrainingRun:
@@ -202,17 +293,8 @@ class TrainingRun:
         family_name = family_name or _FAMILIES[(candidate - 1) % len(_FAMILIES)]
         codename = codename or f"{family_name} G{generation:02d}-{candidate:02d}"
         policy = ReactivePolicy(genome, self.config.sensor_config)
-        episode = Episode(Scenario.SCRIPTED, policy=policy, fuel_config=self.config.fuel_config, map_definition=self.config.map_definition, sensor_config=self.config.sensor_config, step_limit=self.config.step_limit)
-        while not episode.terminal and episode.steps < episode.step_limit:
-            if self._stop_event.is_set(): return None
-            episode.step()
-        if not episode.terminal: episode.outcome = Outcome.TIMEOUT
-        if episode.outcome is Outcome.SUCCESS:
-            fitness = 2000.0 + (episode.step_limit - episode.steps) / episode.step_limit * 1000.0
-        else:
-            penalty = 100.0 if episode.outcome is Outcome.COLLISION else 150.0 if episode.outcome is Outcome.OUT_OF_FUEL else 0.0
-            fitness = max(0.0, episode.progress * 1000.0 - penalty)
-        return EpisodeResult(self.config.seed, generation, candidate, episode.outcome, episode.steps, episode.score, fitness, genome, tuple(episode.path), tuple(episode.path_steps), tuple(episode.path_headings), tuple(episode.path_fuel), episode.fuel, episode.fuel_consumed, episode.fuel_recharged, episode.fuel_config, episode.map_definition, self.config.sensor_config, episode.detector_fuel_consumed, family_name, codename, parent_codes, episode.step_limit)
+        return evaluate_policy(self.config, policy, genome, generation, candidate,
+                               family_name, codename, parent_codes, self._stop_event)
 
     @staticmethod
     def _summarize(generation: int, results: list[EpisodeResult], kill_percentage: float = 95.0) -> GenerationSummary:

@@ -120,17 +120,20 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 
 ## Slice 5 — Compare equal-budget batches
 
+**Status:** Implemented in Python/Pygame.
+
 **Outcome:** A visitor can compare evolution with random movement across declared, equal-budget batches and understand the results.
 
 **Domains crossed:** batch orchestration, independent random streams, shared evaluator, baseline policy, aggregate metrics, dashboard visualization.
 
 **Acceptance:**
 
-- The visitor can configure a bounded batch and run evolved and random agents using the same course, start, action space, collision rules, and episode limit.
-- The comparison uses equal episode counts and reports its configured episode and step budgets.
-- The dashboard shows completed count, success count/rate, best and median fitness, steps to goal, and collision/timeout counts or rates for both groups.
-- Seeds and configuration are visible; the baseline action seed is recorded separately.
-- Results preserve individual outcomes so visitors can inspect failures and successful examples.
+- The visitor configures population, generations, seed behavior/value, step limit, evolution, fuel, and detectors in Training before starting Compare. Training and Compare do not run concurrently.
+- Compare captures the applied map and current Training settings in an immutable snapshot. It evaluates population × generations episodes per group, using the same step, action, fuel, detector, collision, and evaluator rules for evolved and random movement.
+- Each comparison reports its episode count and step/action budgets. The dashboard shows completed count, success count/rate, best and median fitness, steps to goal, and collision/timeout counts or rates side by side.
+- The evolved run seed and an independent random-baseline action seed are visible. Random mode draws a fresh baseline action seed for a comparison; selecting a seed repeats that baseline sequence.
+- Results preserve per-episode outcomes for selection and replay, including failures and successful examples.
+- Stopping preserves completed results; an unfinished episode is not presented as completed.
 - A single episode is labeled as a sample; aggregate results are not described as proof of general navigation ability.
 
 ## Slice 6 — Replay and exchange a run record
@@ -180,4 +183,4 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 
 ## Suggested delivery order
 
-Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Batch comparison, run records, and packaging follow as slices 5, 6, and 7.
+Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Batch comparison, run records, and packaging follow as slices 5, 6, and 7. Slice 5 is implemented; Run Records remains pending Slice 6.
