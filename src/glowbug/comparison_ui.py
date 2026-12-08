@@ -20,6 +20,7 @@ class CompareViewState:
     selected_group: str = "evolved"
     selected_index: int = 0
     scroll: int = 0
+    backend_detail: str = ""
 
     @property
     def active(self) -> bool:
@@ -33,6 +34,7 @@ class CompareViewState:
         self.results = {"evolved": [], "random": []}
         self.selected_group, self.selected_index, self.scroll = "evolved", 0, 0
         self.status = "running"
+        self.backend_detail = ""
         self.detail = "Starting equal episode batches. Completed outcomes are retained."
         self.run = ComparisonRun(config)
         self.run.start()
@@ -50,6 +52,9 @@ class CompareViewState:
                 self.selected_index = min(self.selected_index, max(0, len(self.results[self.selected_group]) - 1))
             elif kind == "generation":
                 continue
+            elif kind == "backend":
+                requested, actual, message = payload
+                self.backend_detail = f"Evolved: {actual}; random baseline: cpu. {message}"
             elif kind == "finished":
                 self.status = str(payload)
                 self.detail = ("Stopped. Completed episodes are retained; totals may differ for a partial pair."
@@ -161,7 +166,7 @@ class CompareViewState:
 
         for key, label in (("evolved", f"Evolved ({len(self.results['evolved'])})"), ("random", f"Random ({len(self.results['random'])})")):
             self._button(surface, rects[key], label, fonts["small"], mouse, True, focus, key, app, selected=self.selected_group == key)
-        text("Select a sample | Up/Down or scroll", (x + 336, r.y + 405), app.MUTED, width=text_width - 336)
+        text(self.backend_detail or "Select a sample | Up/Down or scroll", (x + 336, r.y + 405), app.MUTED, width=text_width - 336)
         list_rect = rects["list"]
         app._panel(surface, list_rect, fill=app.SURFACE, radius=8)
         vals = self.results[self.selected_group]

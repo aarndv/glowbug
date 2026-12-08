@@ -7,9 +7,11 @@ import random
 from threading import Event, Thread
 
 from .training import (
-    EpisodeResult, RandomMovementPolicy, ReactivePolicy,
+    EpisodeResult, RandomMovementPolicy,
     TrainingConfig, TrainingRun, baseline_seed, evaluate_policy, summarize_results,
 )
+
+from .families import founder_family
 
 
 class ComparisonRun:
@@ -71,35 +73,25 @@ class ComparisonRun:
         action_rng = random.Random(baseline_seed(config.seed))
         population = [TrainingRun._new_genome(population_rng, config.sensor_config)
                       for _ in range(config.population_size)]
-        families = [f"{name_rng.choice(('Copper Moth', 'Glass Mantis', 'Amber Wasp', 'Cobalt Beetle', 'Moss Cicada', 'Silver Firefly', 'Ochre Cricket', 'Indigo Lacewing'))}-{index:02d}"
-                    for index in range(1, config.population_size + 1)]
+        families = [founder_family(index, name_rng) for index in range(1, config.population_size + 1)]
         parents: list[tuple[str, ...]] = [() for _ in population]
+        evaluator = TrainingRun(config)
+        evaluator._stop_event = self._stop_event
+        evaluator._events = self._events
+        evaluator._configure_backend()
         for generation in range(1, config.generation_limit + 1):
-            generation_results: list[EpisodeResult] = []
-            for candidate, genome in enumerate(population, start=1):
-                if self._stop_event.is_set():
-                    break
-                family = families[candidate - 1]
-                codename = f"{family} G{generation:02d}-{candidate:02d}"
-                evolved = evaluate_policy(
-                    config, ReactivePolicy(genome, config.sensor_config),
-                    genome, generation, candidate, family, codename, parents[candidate - 1], self._stop_event,
-                )
-                if evolved is None:
-                    break
+            action_seeds = [action_rng.getrandbits(64) for _ in population]
+            def completed(evolved):
                 self._events.put(("episode", ("evolved", evolved)))
-                generation_results.append(evolved)
-
-                action_seed = action_rng.getrandbits(64)
+                action_seed = action_seeds[evolved.candidate - 1]
                 random_result = evaluate_policy(
-                    config, RandomMovementPolicy(action_seed, genome.ray_angles), genome,
-                    generation, candidate, "Random movement", f"Random G{generation:02d}-{candidate:02d}",
+                    config, RandomMovementPolicy(action_seed, evolved.genome.ray_angles), evolved.genome,
+                    generation, evolved.candidate, "Random movement", f"Random G{generation:02d}-{evolved.candidate:02d}",
                     stop_event=self._stop_event, baseline_action_seed=action_seed,
                 )
-                if random_result is None:
-                    break
-                self._events.put(("episode", ("random", random_result)))
-
+                if random_result is not None:
+                    self._events.put(("episode", ("random", random_result)))
+            generation_results = evaluator._evaluate_generation(population, generation, families, parents, completed)
             if len(generation_results) != config.population_size or self._stop_event.is_set():
                 break
             self._events.put(("generation", TrainingRun._summarize(generation, generation_results, config.kill_percentage)))

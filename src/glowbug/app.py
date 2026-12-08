@@ -34,12 +34,13 @@ from .training import (
     FITNESS_VERSION,
     EpisodeResult,
     GenerationSummary,
-    ReactivePolicy,
     TrainingConfig,
     TrainingRun,
     policy_for_result,
 )
 from .comparison_ui import CompareViewState
+from .families import family_color
+from .run_records_ui import RunRecordsView
 
 INITIAL_SIZE = (1440, 900)
 HEADER_HEIGHT = 72
@@ -108,6 +109,8 @@ def _fuel_settings_rects(layout, state=None):
         rects["section_" + label] = pygame.Rect(panel.x + 24 + index * 150, panel.y + 84, 142, 32)
     for index, key in enumerate(SETTINGS_SECTIONS[section]):
         rects[key] = pygame.Rect(panel.right - 164, panel.y + 136 + index * 60, 140, 36)
+    if section == "Evolution":
+        rects["evaluation_backend"] = pygame.Rect(panel.right - 164, panel.y + 136 + len(SETTINGS_SECTIONS[section]) * 60, 140, 36)
     if section == "Presets":
         rects["preset_name"] = pygame.Rect(panel.x + 24, panel.y + 156, 408, 36)
         rects["preset_save"] = pygame.Rect(panel.right - 184, panel.y + 156, 160, 36)
@@ -280,6 +283,8 @@ class TrainingViewState:
     preset_name_replace: bool = False
     preset_scroll: int = 0
     preset_message: str = ""
+    evaluation_backend: str = "cpu"
+    backend_status: str = ""
 
     def __post_init__(self) -> None:
         if not self.seed_text:
@@ -385,7 +390,8 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
     if page == "training" and training_state is not None and training_state.fuel_settings_open:
         if training_state.settings_section == "Presets":
             return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), "preset_name", "preset_save", *(f"preset_load_{index}" for index in range(training_state.preset_scroll, min(len(training_state.saved_presets), training_state.preset_scroll + 5))), "fuel_close"))
-        return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), *SETTINGS_SECTIONS[training_state.settings_section], "fuel_close"))
+        extra = ("evaluation_backend",) if training_state.settings_section == "Evolution" else ()
+        return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), *SETTINGS_SECTIONS[training_state.settings_section], *extra, "fuel_close"))
     items = [("nav", key) for key, _ in NAV_ITEMS]
     if page == "course":
         items.extend(("scenario", scenario.value) for scenario in Scenario)
@@ -414,6 +420,8 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
             items.extend(("training", key) for key in ("generation_previous", "generation_next", "agent_previous", "playback", "agent_next", "slower", "faster", "all_specimens"))
     elif page == "compare":
         items.extend(("compare", key) for key in ("start", "stop", "evolved", "random", "replay"))
+    elif page == "runs":
+        items.extend(("runs", key) for key in RunRecordsView.ACTIONS)
     return tuple(items)
 
 
@@ -681,9 +689,10 @@ def _draw_course(
     _text(surface, "Start", (start_point[0] - 18, start_point[1] + 12), fonts["small"], SECONDARY)
     _text(surface, "Goal", (goal_point[0] - 16, goal_point[1] + 12), fonts["small"], AMBER)
 
+    agent_color = family_color(getattr(episode, "family_name", "")) if getattr(episode, "family_name", "") else AMBER
     if len(episode.path) > 1:
         points = [layout.point(point) for point in episode.path]
-        pygame.draw.lines(surface, AMBER, False, points, max(2, round(3 * layout.world_scale)))
+        pygame.draw.lines(surface, agent_color, False, points, max(2, round(3 * layout.world_scale)))
 
     position = layout.point(episode.position)
     for reading in episode.sensors():
@@ -695,7 +704,7 @@ def _draw_course(
 
     radius = max(7, round(AGENT_RADIUS * layout.world_scale))
     pygame.draw.circle(surface, BG, position, radius + 2)
-    pygame.draw.circle(surface, AMBER, position, radius)
+    pygame.draw.circle(surface, agent_color, position, radius)
     eye = layout.point(
         (
             episode.position[0] + 5 * cos(episode.heading),
@@ -706,8 +715,8 @@ def _draw_course(
 
     legend_y = layout.course_rect.bottom - 24
     x = layout.course_rect.x + 16
-    pygame.draw.line(surface, AMBER, (x, legend_y + 7), (x + 20, legend_y + 7), 2)
-    _text(surface, "Agent path / sensor hit", (x + 28, legend_y), fonts["small"], SECONDARY)
+    pygame.draw.line(surface, agent_color, (x, legend_y + 7), (x + 20, legend_y + 7), 2)
+    _text(surface, "Agent path", (x + 28, legend_y), fonts["small"], SECONDARY)
     pygame.draw.line(surface, RAY_MISS, (x + 190, legend_y + 7), (x + 210, legend_y + 7), 1)
     _text(surface, "No hit", (x + 218, legend_y), fonts["small"], SECONDARY)
 
@@ -983,7 +992,9 @@ def _update_training_state(state: TrainingViewState) -> None:
             state.current_generation = result.generation
             state.current_candidate = result.candidate
             state.episodes_completed = completed
-            state.population_results.setdefault(result.generation, []).append(result)
+            generation_results = state.population_results.setdefault(result.generation, [])
+            generation_results.append(result)
+            generation_results.sort(key=lambda item: item.candidate)
             if state.best_episode is None or result.fitness > state.best_episode.fitness:
                 state.best_episode = result
         elif kind == "generation":
@@ -1005,10 +1016,17 @@ def _update_training_state(state: TrainingViewState) -> None:
                     f"Stopped · {episodes_completed} completed episodes and "
                     f"{generations_completed} complete generations retained."
                 )
+            if state.backend_status:
+                state.status_detail += f" · {state.backend_status}"
+        elif kind == "backend":
+            requested, actual, message = payload
+            state.backend_status = f"Evaluation backend: {actual}" + (f" · {message}" if message else "")
+            if state.status not in ("completed", "stopped", "error"):
+                state.status_detail = state.backend_status
         elif kind == "error":
             state.status = "error"
             state.error = str(payload)
-            state.status_detail = f"Training stopped: {payload}"
+            state.status_detail = f"Training failed: {state.error}"
 
     if state.status in ("running", "stopping") and not state.run.running:
         state.status = "stopped"
@@ -1035,6 +1053,7 @@ def _start_training(state: TrainingViewState) -> None:
     state.seed_text = str(seed)
     state.seed_used = True
     state.error = None
+    state.backend_status = ""
     state.current_generation = 0
     state.current_candidate = 0
     state.episodes_completed = 0
@@ -1057,7 +1076,7 @@ def _start_training(state: TrainingViewState) -> None:
         f"{state.generation_limit} generations."
     )
     state.run = TrainingRun(
-        TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, sensor_config=state.sensor_config, step_limit=state.step_limit, mutation_percentage=state.mutation_percentage)
+        TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, sensor_config=state.sensor_config, step_limit=state.step_limit, mutation_percentage=state.mutation_percentage, evaluation_backend=state.evaluation_backend)
     )
     state.run.start()
 
@@ -1201,6 +1220,11 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
         )
         value = state.field_text + "|" if editing else str(current) if key == "step_limit" else f"{current:g}"
         _text(surface, _fitted_text(value, fonts["number"], rect.width - 24), (rect.x + 12, rect.y + 9), fonts["number"])
+    if state.settings_section == "Evolution":
+        rect = rects["evaluation_backend"]
+        _text(surface, "Evaluation backend", (panel.x + 24, rect.y), fonts["body"])
+        _text(surface, "GPU uses OpenCL when available; otherwise it falls back to CPU", (panel.x + 24, rect.y + 22), fonts["small"], SECONDARY)
+        _draw_control_button(surface, rect, state.evaluation_backend.upper(), fonts, mouse, focus, "evaluation_backend")
     if state.fuel_input_error:
         _text(surface, state.fuel_input_error[:85], (panel.x + 24, panel.bottom - 84), fonts["small"], CORAL)
     else:
@@ -1223,7 +1247,8 @@ def _save_run_preset(state):
             generation_limit=state.generation_limit, step_limit=state.step_limit,
             kill_percentage=state.kill_percentage, mutation_percentage=state.mutation_percentage,
             fuel_config=state.fuel_config,
-            sensor_config=state.sensor_config, seed_mode=state.seed_mode, seed=state.seed)
+            sensor_config=state.sensor_config, seed_mode=state.seed_mode, seed=state.seed,
+            evaluation_backend=state.evaluation_backend)
         save_preset(preset)
         _reload_run_presets(state)
         state.preset_message = f"Saved {state.preset_name.strip()}"
@@ -1237,7 +1262,7 @@ def _load_run_preset(state, index):
     if _training_active(state) or not 0 <= index < len(state.saved_presets):
         return
     preset = state.saved_presets[index]
-    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage", "fuel_config", "sensor_config"):
+    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend"):
         setattr(state, name, getattr(preset, name))
     state.seed_mode = "random" if preset.seed_mode == "random" else "manual"
     state.seed = random_seed() if state.seed_mode == "random" else preset.seed
@@ -1361,7 +1386,7 @@ def _draw_population_trails(surface, rect, population, selected, step, point, pa
         previous = cache["indices"].get(identity, 0)
         if last > previous:
             focused = selected is not None and selected.candidate == specimen.candidate
-            color = palette[(specimen.candidate - 1) % len(palette)]
+            color = family_color(specimen.family_name)
             if selected is not None and not focused:
                 color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * .12) for i in range(3))
             pygame.draw.lines(cache["layer"], color, False, points[previous:last + 1], 3 if focused else 1)
@@ -1391,7 +1416,7 @@ def _draw_population_map(
         _draw_map_shape(surface, obstacle, point, scale)
     pygame.draw.circle(surface, SECONDARY, point(definition.start), 4, 1)
     pygame.draw.circle(surface, AMBER, point(definition.waypoints[-1]), 5, 1)
-    palette = (AMBER, GREEN, (119, 174, 220), (207, 151, 211), (224, 147, 102), (113, 194, 187))
+    palette = tuple(family_color(specimen.family_name) for specimen in population)
     if not population:
         _center_text(surface, "Evaluated specimens appear here", rect, _font(13), MUTED)
         return
@@ -1402,13 +1427,13 @@ def _draw_population_map(
             continue
         focused = result is not None and specimen.candidate == result.candidate
         dimmed = result is not None and not focused
-        color = palette[(specimen.candidate - 1) % len(palette)]
+        color = family_color(specimen.family_name)
         if dimmed:
             color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * 0.12) for i in range(3))
         last_index = _population_path_index(specimen, playback_position)
         position = specimen.path[last_index]
         dead = playback_position >= specimen.steps and specimen.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
-        marker_color = CORAL if dead and not dimmed else color
+        marker_color = color
         if focused:
             heading = specimen.path_headings[last_index]
             for ray_index in specimen.genome.ray_angles:
@@ -1421,6 +1446,7 @@ def _draw_population_map(
         pygame.draw.circle(surface, BG, center, radius + 2)
         pygame.draw.circle(surface, marker_color, center, radius)
         if dead and not dimmed:
+            pygame.draw.circle(surface, CORAL, center, radius + 2, 2)
             pygame.draw.line(surface, BG, (center[0]-3, center[1]-3), (center[0]+3, center[1]+3), 2)
             pygame.draw.line(surface, BG, (center[0]-3, center[1]+3), (center[0]+3, center[1]-3), 2)
         if focused:
@@ -1610,6 +1636,7 @@ def _draw_population_workspace(
         is_selected = not state.all_specimens and item.candidate == state.selected_candidate
         pygame.draw.rect(surface, HOVER if is_selected else RAISED, card, border_radius=6)
         pygame.draw.rect(surface, AMBER if is_selected else EDGE, card, width=1, border_radius=6)
+        pygame.draw.rect(surface, family_color(item.family_name), pygame.Rect(card.x + 2, card.y + 6, 3, card.height - 12), border_radius=2)
         ended = state.playback_position >= item.steps
         dead = ended and item.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
         outcome_color = CORAL if dead else GREEN if ended and item.outcome is Outcome.SUCCESS else SECONDARY
@@ -1946,6 +1973,7 @@ def _draw(
     training_state: TrainingViewState,
     map_editor: MapEditor | None = None,
     comparison_state: CompareViewState | None = None,
+    runs_view: RunRecordsView | None = None,
 ) -> None:
     width, height = surface.get_size()
     layout = Layout.for_size(width, height)
@@ -1967,6 +1995,8 @@ def _draw(
     elif page == "compare":
         if comparison_state is not None:
             comparison_state.draw(surface, layout, fonts, mouse, focus)
+    elif page == "runs" and runs_view is not None:
+        runs_view.draw(surface, layout, fonts, mouse, focus)
     else:
         _draw_runs_preview(surface, layout, fonts)
 
@@ -1987,6 +2017,7 @@ def _run_app() -> None:
     episode = Episode()
     training_state = TrainingViewState()
     comparison_state = CompareViewState()
+    runs_view = RunRecordsView()
     map_editor = MapEditor(training_state.map_definition)
     page = "course"
     focus: tuple[str, str] | None = ("nav", "course")
@@ -2007,10 +2038,19 @@ def _run_app() -> None:
             sensor_config=result.sensor_config,
             step_limit=result.step_limit,
         )
+        episode.family_name = result.family_name if result.baseline_action_seed is None else ""
         page = "course"
         paused = True
         accumulator = 0.0
         focus = ("nav", "course")
+
+    def activate_runs_control(target: str):
+        if target == "export":
+            selected = runs_view.selected()
+            if selected is None or not any(selected[0].results.values()):
+                runs_view.message = "This record has no completed outcomes to export."
+                return None
+        return runs_view.activate(target, training_state, comparison_state)
 
     def activate_training_control(target: str) -> None:
         nonlocal episode, page, paused, accumulator, focus
@@ -2070,6 +2110,9 @@ def _run_app() -> None:
             )
             training_state.fuel_input_error = None
             focus = ("training", target)
+        elif target == "evaluation_backend" and not _training_active(training_state):
+            training_state.evaluation_backend = "gpu" if training_state.evaluation_backend == "cpu" else "cpu"
+            focus = ("training", target)
         elif target in ("population", "generations", *RUN_FIELDS):
             _begin_training_field(training_state, target)
             focus = ("training", target)
@@ -2094,7 +2137,7 @@ def _run_app() -> None:
             best = training_state.best_episode
             episode = Episode(
                 Scenario.SCRIPTED,
-                policy=ReactivePolicy(best.genome, best.sensor_config),
+                policy=policy_for_result(best),
                 policy_generation=best.generation,
                 policy_seed=best.seed,
                 fuel_config=best.fuel_config,
@@ -2102,6 +2145,7 @@ def _run_app() -> None:
                 sensor_config=best.sensor_config,
                 step_limit=best.step_limit,
             )
+            episode.family_name = best.family_name
             page = "course"
             paused = True
             accumulator = 0.0
@@ -2154,6 +2198,7 @@ def _run_app() -> None:
         elapsed = clock.tick(60) / 1000.0
         _update_training_state(training_state)
         comparison_state.update()
+        runs_view.update()
         if comparison_state.start_requested:
             comparison_state.start_requested = False
             if _training_active(training_state):
@@ -2172,6 +2217,7 @@ def _run_app() -> None:
                         sensor_config=training_state.sensor_config,
                         step_limit=training_state.step_limit,
                         mutation_percentage=training_state.mutation_percentage,
+                        evaluation_backend=training_state.evaluation_backend,
                     )
                     comparison_state.start(config)
                 except (TypeError, ValueError) as error:
@@ -2197,6 +2243,18 @@ def _run_app() -> None:
                         action = next((key for key, rect in comparison_state._rects(layout).items() if rect.collidepoint(event.pos)), None)
                         if action in ("start", "stop", "evolved", "random", "replay"):
                             focus = ("compare", action)
+                    continue
+            if page == "runs" and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
+                header_click = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[1] < HEADER_HEIGHT
+                global_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_TAB, pygame.K_ESCAPE)
+                activation_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
+                if not header_click and not global_key and not activation_key:
+                    action = runs_view.handle_event(event, layout)
+                    if action:
+                        focus = ("runs", action)
+                        result = activate_runs_control(action)
+                        if result is not None:
+                            open_comparison_result(result)
                     continue
             if page == "training" and training_state.inspector is not None and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 if training_state.inspector.handle_event(event):
@@ -2282,7 +2340,7 @@ def _run_app() -> None:
                     index = items.index(focus) if focus in items else -1
                     step = -1 if event.mod & pygame.KMOD_SHIFT else 1
                     focus = items[(index + step) % len(items)]
-                elif (event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) or (event.key == pygame.K_SPACE and focus is not None and focus[0] == "compare")) and focus is not None:
+                elif (event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) or (event.key == pygame.K_SPACE and focus is not None and focus[0] in ("compare", "runs"))) and focus is not None:
                     kind, target = focus
                     if kind == "nav":
                         page = target
@@ -2313,6 +2371,10 @@ def _run_app() -> None:
                         activate_training_control(target)
                     elif kind == "compare":
                         result = comparison_state._activate(target)
+                        if result is not None:
+                            open_comparison_result(result)
+                    elif kind == "runs":
+                        result = activate_runs_control(target)
                         if result is not None:
                             open_comparison_result(result)
                 elif event.key == pygame.K_SPACE and page == "course":
@@ -2450,6 +2512,7 @@ def _run_app() -> None:
             training_state,
             map_editor,
             comparison_state,
+            runs_view,
         )
         pygame.display.flip()
 

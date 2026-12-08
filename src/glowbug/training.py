@@ -10,9 +10,9 @@ from threading import Event, Thread
 
 from .simulation import EPISODE_LIMIT, Episode, FuelConfig, Outcome, SENSOR_RANGE, Scenario, SensorConfig
 from .maps import MapDefinition, default_map
+from .fitness import FITNESS_VERSION, score_episode
+from .families import founder_family, specimen_name
 
-FITNESS_VERSION = "ray-only-route-progress-v4"
-_FAMILIES = ("Copper Moth", "Glass Mantis", "Amber Wasp", "Cobalt Beetle", "Moss Cicada", "Silver Firefly", "Ochre Cricket", "Indigo Lacewing")
 
 
 @dataclass(frozen=True)
@@ -35,8 +35,11 @@ class TrainingConfig:
     sensor_config: SensorConfig = field(default_factory=SensorConfig)
     step_limit: int = EPISODE_LIMIT
     mutation_percentage: float = 0.0
+    evaluation_backend: str = "cpu"
 
     def __post_init__(self) -> None:
+        if self.evaluation_backend not in ("cpu", "gpu"):
+            raise ValueError("Evaluation backend must be cpu or gpu")
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in (self.population_size, self.generation_limit)):
             raise ValueError("Population and generation limit must be positive whole numbers")
         if isinstance(self.step_limit, bool) or not isinstance(self.step_limit, int) or self.step_limit < 1:
@@ -73,6 +76,9 @@ class EpisodeResult:
     parent_codes: tuple[str, ...] = ()
     step_limit: int = EPISODE_LIMIT
     baseline_action_seed: int | None = None
+    fitness_version: str = FITNESS_VERSION
+    evaluation_backend: str = "cpu"
+    action_trace: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,9 +133,34 @@ class RandomMovementPolicy:
 
 def policy_for_result(result: EpisodeResult):
     """Create a policy reproducing the recorded episode, including random actions."""
+    if result.action_trace:
+        return RecordedPolicy(result.action_trace, result.genome.ray_angles, result.sensor_config)
     if result.baseline_action_seed is not None:
         return RandomMovementPolicy(result.baseline_action_seed, result.genome.ray_angles)
     return ReactivePolicy(result.genome, result.sensor_config)
+
+
+class RecordedPolicy:
+    """Replay evaluated GPU actions through the authoritative CPU dynamics."""
+
+    def __init__(self, actions, ray_angles, sensor_config):
+        self.actions = actions
+        self.ray_angles = ray_angles
+        self.sensor_config = sensor_config
+        self._step = 0
+
+    def set_step(self, step):
+        self._step = step
+
+    def act(self, readings):
+        # Episode increments steps before requesting its action and passes steps+1.
+        index = max(0, self._step - 2)
+        if index >= len(self.actions):
+            raise ValueError("Recorded action trace ended before the episode")
+        return self.actions[index]
+
+    def reset(self):
+        self._step = 0
 
 
 @dataclass(frozen=True)
@@ -198,18 +229,23 @@ def evaluate_policy(config: TrainingConfig, policy, genome: PolicyGenome, genera
         episode.step()
     if not episode.terminal:
         episode.outcome = Outcome.TIMEOUT
-    if episode.outcome is Outcome.SUCCESS:
-        fitness = 2000.0 + (episode.step_limit - episode.steps) / episode.step_limit * 1000.0
-    else:
-        penalty = 100.0 if episode.outcome is Outcome.COLLISION else 150.0 if episode.outcome is Outcome.OUT_OF_FUEL else 0.0
-        fitness = max(0.0, episode.progress * 1000.0 - penalty)
+    return result_from_episode(config, episode, genome, generation, candidate,
+                               family_name, codename, parent_codes, baseline_action_seed)
+
+
+def result_from_episode(config, episode, genome, generation, candidate, family_name,
+                        codename, parent_codes=(), baseline_action_seed=None,
+                        evaluation_backend="cpu", action_trace=(), fitness_version=FITNESS_VERSION):
+    """Freeze an evaluated episode using the same versioned scoring for every backend."""
+    fitness = score_episode(episode, version=fitness_version)
     return EpisodeResult(config.seed, generation, candidate, episode.outcome, episode.steps,
                          episode.score, fitness, genome, tuple(episode.path),
                          tuple(episode.path_steps), tuple(episode.path_headings),
                          tuple(episode.path_fuel), episode.fuel, episode.fuel_consumed,
                          episode.fuel_recharged, episode.fuel_config, episode.map_definition,
                          config.sensor_config, episode.detector_fuel_consumed, family_name,
-                         codename, parent_codes, episode.step_limit, baseline_action_seed)
+                         codename, parent_codes, episode.step_limit, baseline_action_seed,
+                         fitness_version, evaluation_backend, tuple(action_trace))
 
 
 def baseline_seed(seed: int) -> int:
@@ -254,20 +290,17 @@ class TrainingRun:
         variation_rng = random.Random(self.config.seed + 1_592_645_503)
         name_rng = random.Random(self.config.seed ^ 0x5EEDC0DE)
         population = [self._new_genome(population_rng, self.config.sensor_config) for _ in range(self.config.population_size)]
-        family = [f"{name_rng.choice(_FAMILIES)}-{index:02d}" for index in range(1, len(population) + 1)]
+        family = [founder_family(index, name_rng) for index in range(1, len(population) + 1)]
         parents: list[tuple[str, ...]] = [() for _ in population]
         episodes_completed = generations_completed = 0
         self._events.put(("started", self.config))
+        self._configure_backend()
         for generation in range(1, self.config.generation_limit + 1):
-            generation_results = []
-            for candidate, genome in enumerate(population, start=1):
-                if self._stop_event.is_set(): break
-                self._events.put(("candidate", (generation, candidate)))
-                codename = f"{family[candidate-1]} G{generation:02d}-{candidate:02d}"
-                result = self._evaluate(genome, generation, candidate, family[candidate-1], codename, parents[candidate-1])
-                if result is None: break
-                generation_results.append(result); episodes_completed += 1
+            def completed(result):
+                nonlocal episodes_completed
+                episodes_completed += 1
                 self._events.put(("episode", (result, episodes_completed)))
+            generation_results = self._evaluate_generation(population, generation, family, parents, completed)
             if len(generation_results) != self.config.population_size: break
             summary = self._summarize(generation, generation_results, self.config.kill_percentage)
             generations_completed += 1; self._events.put(("generation", summary))
@@ -278,6 +311,40 @@ class TrainingRun:
                 )
         status = "stopped" if self._stop_event.is_set() else "completed"
         self._events.put(("finished", (status, episodes_completed, generations_completed)))
+
+    def _configure_backend(self):
+        from .acceleration import resolve_backend
+        self.actual_backend, message = resolve_backend(self.config.evaluation_backend)
+        self._events.put(("backend", (self.config.evaluation_backend, self.actual_backend, message)))
+
+    def _evaluate_generation(self, population, generation, families, parents, on_result):
+        names = [specimen_name(family, generation, candidate, parents[candidate-1])
+                 for candidate, family in enumerate(families, 1)]
+        results = []
+        def completed(result):
+            results.append(result)
+            on_result(result)
+        if getattr(self, "actual_backend", "cpu") == "opencl":
+            from .acceleration import evaluate_batch
+            try:
+                evaluate_batch(self.config, population, generation, families, names, parents,
+                               self._stop_event, completed)
+            except Exception as error:
+                if results:
+                    raise RuntimeError(f"GPU evaluation failed after completed episodes were retained: {error}") from error
+                self.actual_backend = "cpu"
+                self._events.put(("backend", (self.config.evaluation_backend, "cpu", f"GPU unavailable; using CPU: {error}")))
+            else:
+                return sorted(results, key=lambda result: result.candidate)
+        for candidate, genome in enumerate(population, 1):
+            if self._stop_event.is_set():
+                break
+            self._events.put(("candidate", (generation, candidate)))
+            result = self._evaluate(genome, generation, candidate, families[candidate-1], names[candidate-1], parents[candidate-1])
+            if result is None:
+                break
+            completed(result)
+        return results
 
     @staticmethod
     def _new_genome(rng: random.Random, sensor_config: SensorConfig | None = None) -> PolicyGenome:
@@ -290,8 +357,8 @@ class TrainingRun:
     def _evaluate(self, genome: PolicyGenome | tuple[float, ...], generation: int, candidate: int, family_name: str | None = None, codename: str | None = None, parent_codes: tuple[str, ...] = ()) -> EpisodeResult | None:
         if not isinstance(genome, PolicyGenome):
             genome = PolicyGenome(tuple(genome), tuple(i*2*pi/12 for i in range(12)))
-        family_name = family_name or _FAMILIES[(candidate - 1) % len(_FAMILIES)]
-        codename = codename or f"{family_name} G{generation:02d}-{candidate:02d}"
+        family_name = family_name or founder_family(candidate, random.Random(self.config.seed ^ candidate ^ 0x5EEDC0DE))
+        codename = codename or specimen_name(family_name, generation, candidate, parent_codes)
         policy = ReactivePolicy(genome, self.config.sensor_config)
         return evaluate_policy(self.config, policy, genome, generation, candidate,
                                family_name, codename, parent_codes, self._stop_event)

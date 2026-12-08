@@ -138,6 +138,8 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 
 ## Slice 6 — Replay and exchange a run record
 
+**Status:** Implemented for run snapshots, records, replay verification, family naming/colors, and optional GPU acceleration. Family tree exploration and release packaging remain outstanding.
+
 **Outcome:** A visitor can save a run, reopen it later, and verify that its recorded results match replay.
 
 **Domains crossed:** versioned run schema, serialization/validation, policy and seed retention, evaluator, replay controls, error presentation.
@@ -145,10 +147,13 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 **Acceptance:**
 
 - A run can be exported to and imported from versioned JSON.
-- The record includes course, algorithm, and configuration versions; relevant seeds; generation and batch summaries; selected policies; and baseline outcomes.
-- Imported records are validated before replay. Incompatible or malformed records produce a clear explanation.
-- Replaying a recorded episode matches its terminal outcome, step count, and fitness.
+- The Runs tab captures training and comparison snapshots. Native file pickers import and export versioned JSON containing map/configuration, algorithm and fitness versions, seeds, policies, outcomes, lineage, family colors, selected backend, and GPU action traces for replay.
+- Imported records receive structural validation before replay. Malformed or incompatible records produce a clear explanation and are never silently substituted.
+- Visitors can replay an individual episode and explicitly start background Verify replay against the recorded outcome, steps, and fitness.
 - Import/export does not discard completed results or silently replace a policy or configuration.
+- Readable family names use a stable founder-family prefix with generation/member/branch identifiers. Family colors are consistent across map, grid, inspector, and records; no family tree view is included.
+- Optional GPU acceleration is selectable in Run settings > Evolution > CPU/GPU. PyOpenCL and NumPy are optional (`python -m pip install -e '.[gpu]'`); CPU fallback remains available and the actual backend is visible. GPU workload is ray sensing and policy inference; collision and fuel remain on CPU. No unmeasured speedup or bit-identical CPU/GPU result is promised. Policy inputs remain rays alone.
+- Fitness version `ray-only-exploration-v5` removes incomplete next-waypoint-distance shaping. For incomplete episodes, coverage is unique 30 px grid cells whose path points are at least one agent radius from obstacles, excluding the spawn cell and capped at 12% of arena cells; coverage contributes up to 800 points. Final straight-line displacement from spawn contributes up to 100 points, normalized by 35% of the arena diagonal. Collision multiplies that subtotal by 0.85, out-of-fuel by 0.90, and timeout has no multiplier penalty; totals cap at 999. There is no bonus for time alive, unused fuel, or recharging. Success remains 2,000 to 3,000 based on speed and always outranks failure. Replays retain v4 `ray-only-route-progress-v4` where applicable. Grid coverage is a coarse arena-relative proxy, and final displacement cannot distinguish routes with different path shapes or effort.
 
 ## Slice 7 — Package and release the desktop demonstration
 
@@ -164,9 +169,9 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - The release documents supported runtime/platform, default batch budget, known limitations, and how to export/import run records.
 - The experience makes no claims beyond the fixed course and tested configuration.
 
-## Future version - Explore family lineages
+## Remaining future work - Explore family lineages
 
-**Status:** Backlog; requested for a future version.
+**Status:** The stable family naming and colors are implemented; family tree exploration remains outstanding.
 
 **Outcome:** Visitors can recognize related specimens by name and color and explore their ancestry in a family tree view or tab.
 
@@ -183,4 +188,4 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 
 ## Suggested delivery order
 
-Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Batch comparison, run records, and packaging follow as slices 5, 6, and 7. Slice 5 is implemented; Run Records remains pending Slice 6.
+Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Slices 5 and 6 are implemented; family tree exploration and Slice 7 release packaging remain.

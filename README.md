@@ -4,11 +4,11 @@ Glowbug is a local desktop experiment that makes evolutionary learning visible. 
 
 ## V1
 
-The first version targets Python/Pygame with one built-in course and editable maps. Visitors can inspect generations, replay specimens, draw basic obstacle shapes, and save/load maps as JSON. Visitors can also compare evolved and random movement batches; versioned run records are upcoming.
+The first version targets Python/Pygame with one built-in course and editable maps. Visitors can inspect generations, replay specimens, draw basic obstacle shapes, and save/load maps as JSON. Visitors can also compare evolved and random movement batches and save, import, and replay versioned run records.
 
 ## Status
 
-Slices 1–5 cover the course, controls, seeded training, editable JSON maps, and equal-budget batch comparison. Run Records remains a preview pending Slice 6.
+Slices 1–6 cover the course, controls, seeded training, editable JSON maps, equal-budget batch comparison, and versioned run records. Family tree exploration and release packaging remain outstanding.
 
 ## Run locally
 
@@ -17,8 +17,10 @@ Requires Python 3.10 or newer. From the repository root:
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -e .
-.venv\Scripts\python -m glowbug
+.\run.ps1
 ```
+
+After the initial setup, use `.\run.ps1` each time. It recompiles all Python files in `src` to bytecode before launching Glowbug, and stops if compilation fails. The launcher uses the project's `.venv` and works when invoked from another directory.
 
 The window starts with the scripted route. Press `1`, `2`, or `3` to select a scenario; `Space` to pause/resume; `N` to advance one fixed step; `[` or `]` to adjust speed; `R` to restart; and `Esc` to quit. The on-screen Speed control cycles through 0.125x through 64x.
 
@@ -32,7 +34,7 @@ Population and generation counts have no application maximum (both must be posit
 
 Use **Run settings > Fuel** to toggle charging from the course border walls (on by default). Border charging follows the same range and rate as obstacle charging, measured from the specimen's edge; contact does not recharge. You can also set starting fuel, capacity, movement cost, recharge multiplier, and charging range. The Evolution section sets **Cull bottom %** (default 95%) and **Mutation %** (default 0%). Mutation percentage is the per-trait chance that a child gene or detector angle changes; at 0%, evolution uses selection and crossover without mutations. At least one parent is retained; only retained specimens supply the next generation. Selecting a specimen shows its fuel amount, capacity, percentage, and recharge rate above the map.
 
-The **Detectors** section sets ray length, minimum/maximum detector count, and sensing fuel cost per detector per second. Initial counts and angles are random; both can evolve. Family codenames identify related specimens, and grid cards show their detector count.
+The **Detectors** section sets ray length, minimum/maximum detector count, and sensing fuel cost per detector per second. Initial counts and angles are random; both can evolve. Family names use a stable, readable founder-family prefix with generation, member, and branch labels. Family colors stay consistent across the map, grid, inspector, and saved records. A family tree view is not included.
 
 Click **...** on a specimen card for a zoomed inspector with rays, playback controls, fuel and detector readings, lineage, configuration, and policy details. Close it to return to the same population viewing time.
 
@@ -47,6 +49,10 @@ Fitness and fuel chart axes scale to the observed data, with a zero baseline and
 Configure population, generations, seed mode/value, step limit, evolution, fuel, and detectors in Training before starting Compare. Compare captures the applied map and settings as an immutable snapshot and runs population × generations episodes in each group under the same simulation, action, fuel, detector, collision, and evaluator rules. Random movement uses its own action seed; random mode draws a fresh seed for each comparison, while selecting a seed repeats that baseline sequence. Side-by-side aggregates include per-episode selection and replay. Stopping preserves completed results. A single episode is a sample, not evidence of superiority. Training and Compare cannot run at the same time.
 
 In **Maps**, drag to draw rectangles, circles, triangles, or diamonds. Use Select to move objects, and Start/Goal/Waypoint tools to change the route. **Save JSON** and **Load JSON** open native device file pickers. **Use map** applies a validated draft to the course and the next training run. Replays retain the map used when they were evaluated.
+
+The **Runs** tab captures training and comparison snapshots. Import and export versioned JSON through native file pickers; records retain map and configuration, algorithm and fitness versions, seeds and policies, outcomes, lineage, family colors, and GPU action traces used for replay. A record supports individual episode replay and an explicit background Verify replay. Structural validation rejects malformed or incompatible records without silently substituting values. The v5 fitness version, `ray-only-exploration-v5`, scores incomplete episodes from unique spatial coverage and final displacement; collision and out-of-fuel outcomes apply multiplicative penalties. It adds no reward for time alive, unused fuel, or recharging. Success always outranks failure, with faster goal completion preferred. Policy inputs remain ray readings alone.
+
+Optional GPU acceleration can be requested under **Run settings > Evolution > CPU/GPU**. Install the optional dependencies with `python -m pip install -e '.[gpu]'` (PyOpenCL and NumPy). CPU fallback is available, and the selected backend is shown. GPU work covers ray sensing and policy inference; collision and fuel simulation remain on the CPU. CPU and GPU runs are not promised to be bit-identical, and no speedup claim is made without measurement.
 
 See the [Glowbug PRD](docs/prd.md) for the finalized v1 scope, requirements, acceptance criteria, and delivery milestones.
 

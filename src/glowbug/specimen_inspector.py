@@ -7,6 +7,7 @@ from math import cos, pi, sin
 import pygame
 
 from .geometry import Circle, Polygon, Rect
+from .families import family_color
 from .simulation import Outcome
 from .training import EpisodeResult
 
@@ -130,7 +131,12 @@ class SpecimenInspector:
         pad = 22
         header_h = 64
         title = self.result.codename
-        self._text(surface, title_font, title, INK, (rect.x+pad, rect.y+15), rect.width-170)
+        family_name = getattr(self.result, "family_name", "")
+        is_baseline = (self.result.baseline_action_seed is not None) or not family_name
+        identity_color = MUTED if is_baseline else family_color(family_name)
+        pygame.draw.rect(surface, identity_color, pygame.Rect(rect.x + 8, rect.y + 12, 5, header_h - 22), border_radius=2)
+        pygame.draw.rect(surface, identity_color, pygame.Rect(rect.x + pad, rect.y + 15, 12, 24), border_radius=3)
+        self._text(surface, title_font, title, INK, (rect.x+pad+20, rect.y+15), rect.width-190)
         self._close_rect = pygame.Rect(rect.right-pad-38, rect.y+14, 38, 34)
         pygame.draw.rect(surface, CARD, self._close_rect, border_radius=7)
         self._text(surface, body_font, "×", INK, self._close_rect.center, center=True)
@@ -168,6 +174,7 @@ class SpecimenInspector:
 
     def _draw_course(self, surface, viewport, font):
         result = self.result
+        identity_color = MUTED if result.baseline_action_seed is not None else family_color(result.family_name)
         definition = result.map_definition
         course = definition.course
         surface.set_clip(viewport)
@@ -190,7 +197,7 @@ class SpecimenInspector:
         for point in definition.waypoints:
             pygame.draw.circle(surface, AMBER, p(point), max(3,int(4*scale)))
         path = result.path
-        if len(path)>1: pygame.draw.lines(surface,(106,165,143),False,[p(point) for point in path],max(1,int(2*scale)))
+        if len(path)>1: pygame.draw.lines(surface,identity_color,False,[p(point) for point in path],max(1,int(2*scale)))
         current = self._state()
         pos, heading, fuel = current
         rays=[]
@@ -200,7 +207,7 @@ class SpecimenInspector:
             pygame.draw.line(surface,(203,157,77) if hit.hit else (113,124,119),p(pos),p(hit.end),1)
             if hit.hit: pygame.draw.circle(surface,(239,191,100),p(hit.end),2)
         center=p(pos); radius=max(7,int(12*scale))
-        pygame.draw.circle(surface,(235,207,155),center,radius)
+        pygame.draw.circle(surface,identity_color,center,radius)
         pygame.draw.circle(surface,(44,48,47),center,radius,2)
         tip=p((pos[0]+cos(heading)*18,pos[1]+sin(heading)*18))
         pygame.draw.line(surface,(44,48,47),center,tip,max(2,int(2*scale)))
@@ -223,7 +230,9 @@ class SpecimenInspector:
 
     def _draw_details(self,surface,rect,body,small):
         r=self.result
-        rows=[("Identity",None),("Name",r.codename),("Family",r.family_name),("Generation / candidate",f"{r.generation} / {r.candidate}"),("Seed",str(r.seed)),("Map",r.map_definition.name),("Selection",self.selection_status),
+        family_name=getattr(r,"family_name","")
+        is_baseline=(r.baseline_action_seed is not None) or not family_name
+        rows=[("Identity",None),("Name",r.codename),("Family",family_name if not is_baseline else "Baseline / unassigned"),("Generation / candidate",f"{r.generation} / {r.candidate}"),("Seed",str(r.seed)),("Map",r.map_definition.name),("Selection",self.selection_status),
               ("Current state",None),("Step",f"{self.elapsed:.2f} / {r.steps}"),("Position",f"{self._state()[0][0]:.2f}, {self._state()[0][1]:.2f}"),("Heading",f"{self._state()[1]*180/pi:.2f}°"),("Fuel",f"{self._state()[2]:.3f} / {r.fuel_config.capacity:g}"),("Sensor readings",self._sensor_summary()),
               ("Final result",None),("Outcome",self._outcome_label()),("Episode duration",f"{r.steps} / {r.step_limit} steps · {r.steps/60:.2f}s of {r.step_limit/60:.2f}s limit"),("Fitness",f"{r.fitness:.4f}"),("Progress score",str(r.progress_score)),("Steps",str(r.steps)),("Fuel remaining at end",f"{r.fuel_remaining:.4f}"),("Episode fuel consumed",f"{r.fuel_consumed:.4f}"),("Episode fuel recharged",f"{r.fuel_recharged:.4f}"),("Episode detector cost",f"{r.detector_fuel_consumed:.4f}"),
               ("Configuration",None),("Fuel config",f"start {r.fuel_config.start_amount:g}; capacity {r.fuel_config.capacity:g}; movement {r.fuel_config.movement_cost:g}; recharge ×{r.fuel_config.recharge_multiplier:g}; range {r.fuel_config.charge_range:g}; border walls {'on' if r.fuel_config.recharge_at_walls else 'off'}"),("Sensor config",f"length {r.sensor_config.ray_length:g}; allowed rays {r.sensor_config.min_rays}–{r.sensor_config.max_rays}; cost/ray/s {r.sensor_config.fuel_per_ray_second:g}"),("Parent codes",", ".join(r.parent_codes) or "None"),
@@ -232,6 +241,10 @@ class SpecimenInspector:
             hit=r.map_definition.course.raycast(self._state()[0],self._state()[1]+angle,r.sensor_config.ray_length)
             rows.append((f"Ray {i+1} · {angle*180/pi:.1f}° rel",f"{hit.hit_label or 'no hit'} · {hit.distance:.2f}px" if hit.hit else f"no hit · {r.sensor_config.ray_length:.2f}px"))
         rows.extend([("Policy weights",None)])
+        backend=getattr(r,"evaluation_backend",None)
+        fitness_version=getattr(r,"fitness_version",None)
+        if backend is not None: rows.append(("Evaluation backend",str(backend)))
+        if fitness_version is not None: rows.append(("Fitness version",str(fitness_version)))
         rows.extend((f"w{i}",f"{v:.6f}") for i,v in enumerate(r.genome.weights))
         surface.set_clip(rect.inflate(-12,-12))
         y=rect.y+12-self.detail_scroll

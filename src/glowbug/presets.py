@@ -25,6 +25,7 @@ class RunPreset:
     seed_mode: str = "random"
     seed: int = 0
     mutation_percentage: float = 0.0
+    evaluation_backend: str = "cpu"
 
 
 def default_preset_path() -> Path:
@@ -35,7 +36,7 @@ def default_preset_path() -> Path:
 _TOP_FIELDS = {"version", "presets"}
 _PRESET_FIELDS = {
     "name", "population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage",
-    "fuel_config", "sensor_config", "seed_mode", "seed",
+    "fuel_config", "sensor_config", "seed_mode", "seed", "evaluation_backend",
 }
 
 
@@ -64,6 +65,7 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
             fuel_config=preset.fuel_config,
             sensor_config=preset.sensor_config,
             mutation_percentage=preset.mutation_percentage,
+            evaluation_backend=preset.evaluation_backend,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid run settings: {exc}") from exc
@@ -73,6 +75,7 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
         kill_percentage=preset.kill_percentage, fuel_config=preset.fuel_config,
         sensor_config=preset.sensor_config, mutation_percentage=preset.mutation_percentage,
         seed_mode=preset.seed_mode, seed=preset.seed,
+        evaluation_backend=preset.evaluation_backend,
     )
 
 
@@ -80,7 +83,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
     label = f"preset {index}"
     if not isinstance(record, dict):
         raise ValueError(f"{label} must be an object")
-    missing = (_PRESET_FIELDS - {"mutation_percentage"}) - record.keys()
+    missing = (_PRESET_FIELDS - {"mutation_percentage", "evaluation_backend"}) - record.keys()
     extra = record.keys() - _PRESET_FIELDS
     if missing or extra:
         details = []
@@ -113,6 +116,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
             fuel_config=FuelConfig(**record["fuel_config"]),
             sensor_config=SensorConfig(**record["sensor_config"]),
             mutation_percentage=record.get("mutation_percentage", 0.0),
+            evaluation_backend=record.get("evaluation_backend", "cpu"),
             seed_mode=record["seed_mode"], seed=record["seed"],
         )
         return _valid_preset(preset)
@@ -163,6 +167,7 @@ def save_preset(preset: RunPreset, path: str | Path | None = None) -> RunPreset:
                 "step_limit": entry.step_limit,
                 "kill_percentage": entry.kill_percentage,
                 "mutation_percentage": entry.mutation_percentage,
+                "evaluation_backend": entry.evaluation_backend,
                 "fuel_config": asdict(entry.fuel_config),
                 "sensor_config": asdict(entry.sensor_config),
                 "seed_mode": entry.seed_mode,
