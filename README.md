@@ -4,11 +4,11 @@ Glowbug is a local desktop experiment that makes evolutionary learning visible. 
 
 ## V1
 
-The first version targets Python/Pygame with one built-in course and editable maps. Visitors can inspect generations, replay specimens, draw basic obstacle shapes, and save/load maps as JSON. Batch comparison and versioned run records are upcoming.
+The first version targets Python/Pygame with one built-in course and editable maps. Visitors can inspect generations, replay specimens, draw basic obstacle shapes, and save/load maps as JSON. Visitors can also compare evolved and random movement batches and save, import, and replay versioned run records.
 
 ## Status
 
-Slices 1–3 cover the course, controls, and seeded training. Slice 4 adds editable JSON maps. Compare and run-record screens remain previews.
+Slices 1–6 cover the course, controls, seeded training, editable JSON maps, equal-budget batch comparison, and versioned run records. Family tree exploration and release packaging remain outstanding.
 
 ## Run locally
 
@@ -17,8 +17,10 @@ Requires Python 3.10 or newer. From the repository root:
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -e .
-.venv\Scripts\python -m glowbug
+.\run.ps1
 ```
+
+After the initial setup, use `.\run.ps1` each time. It recompiles all Python files in `src` to bytecode before launching Glowbug, and stops if compilation fails. The launcher uses the project's `.venv` and works when invoked from another directory.
 
 The window starts with the scripted route. Press `1`, `2`, or `3` to select a scenario; `Space` to pause/resume; `N` to advance one fixed step; `[` or `]` to adjust speed; `R` to restart; and `Esc` to quit. The on-screen Speed control cycles through 0.125x through 64x.
 
@@ -30,9 +32,9 @@ Seeds are random for each new run by default. The disk icon beside the seed save
 
 Population and generation counts have no application maximum (both must be positive whole numbers). Population and course playback support 0.125x, 0.25x, 0.5x, 1x, 2x, 4x, 8x, 16x, 32x, and 64x. The specimen inspector's [ / ] controls also reach 64x.
 
-Use **Run settings > Fuel** to toggle charging from the course border walls (on by default). Border charging follows the same range and rate as obstacle charging, measured from the specimen's edge; contact does not recharge. You can also set starting fuel, capacity, movement cost, recharge multiplier, and charging range. The Evolution section sets **Cull bottom %** (default 95%) and **Mutation %** (default 0%). Mutation percentage is the per-trait chance that a child gene or detector angle changes; at 0%, evolution uses selection and crossover without mutations. At least one parent is retained; only retained specimens supply the next generation. Selecting a specimen shows its fuel amount, capacity, percentage, and recharge rate above the map.
+Use **Run settings > Fuel** to toggle charging from the course border walls (on by default). Border charging follows the same range and rate as obstacle charging, measured from the specimen's edge; contact does not recharge. You can also set starting fuel, capacity, movement cost, recharge multiplier, and charging range. The Evolution section sets **Purge %** (default 95%), **Protect top X contenders** (default 0), and **Mutation %** (default 20%). Mutation percentage is the per-trait chance that a child gene or detector angle changes; at 0%, evolution uses selection and crossover without mutations. Purge uses rank-weighted random sampling without replacement: lower fitness increases eviction chance, equal fitness gives equal odds, and every unprotected specimen can be evicted. The requested purge count is rounded down and capped to keep all protected contenders and at least one survivor. Only survivors supply the next generation. Selecting a specimen shows its fuel amount, capacity, percentage, and recharge rate above the map.
 
-The **Detectors** section sets ray length, minimum/maximum detector count, and sensing fuel cost per detector per second. Initial counts and angles are random; both can evolve. Family codenames identify related specimens, and grid cards show their detector count.
+The **Detectors** section sets ray length, minimum/maximum detector count, and sensing fuel cost per detector per second. Initial counts and angles are random; both can evolve. Family names use a stable, readable founder-family prefix with generation, member, and branch labels. Family colors stay consistent across the map, grid, inspector, and saved records. A family tree view is not included.
 
 Click **...** on a specimen card for a zoomed inspector with rays, playback controls, fuel and detector readings, lineage, configuration, and policy details. Close it to return to the same population viewing time.
 
@@ -44,10 +46,22 @@ Fitness and fuel chart axes scale to the observed data, with a zero baseline and
 
 **Start run** opens the population map and plays every generation in order at the selected viewing speed, even when background training finishes sooner. Pause, slow down, or manually browse generations to inspect their paths.
 
+Configure population, generations, seed mode/value, step limit, evolution, fuel, and detectors in Training before starting Compare. Compare captures the applied map and settings as an immutable snapshot and runs population × generations episodes in each group under the same simulation, action, fuel, detector, collision, and evaluator rules. Random movement uses its own action seed; random mode draws a fresh seed for each comparison, while selecting a seed repeats that baseline sequence. Side-by-side aggregates include per-episode selection and replay. Stopping preserves completed results. A single episode is a sample, not evidence of superiority. Training and Compare cannot run at the same time.
+
 In **Maps**, drag to draw rectangles, circles, triangles, or diamonds. Use Select to move objects, and Start/Goal/Waypoint tools to change the route. **Save JSON** and **Load JSON** open native device file pickers. **Use map** applies a validated draft to the course and the next training run. Replays retain the map used when they were evaluated.
+
+The **Runs** tab captures training and comparison snapshots. Import and export versioned JSON through native file pickers; records retain map and configuration, algorithm and fitness versions, seeds and policies, outcomes, lineage, family colors, and GPU action traces used for replay. A record supports individual episode replay and an explicit background Verify replay. Structural validation rejects malformed or incompatible records without silently substituting values. New runs use `ray-goal-overlap-v6`: partial body coverage of the visible goal platform earns up to 1,500 points, plus a smaller exploration score. Peak coverage is counted once, so waiting or circling does not accumulate goal points. Full body containment wins and scores 2,000-3,000 based on completion speed. The platform is a passable 36 px radius pad; rays distinguish its visible surface from obstacles, and walls can occlude it. No goal-direction vector or waypoint snapping steers specimens. Older records retain their original physics and fitness versions.
+
+Optional GPU acceleration can be requested under **Run settings > Evolution > CPU/GPU**. Install the optional dependencies with `python -m pip install -e '.[gpu]'` (PyOpenCL and NumPy). CPU fallback is available, and the selected backend is shown. GPU evaluation keeps map, genomes, and simulation state on the device. Sensing, policy inference, movement, swept collision, recharge, detector fuel, and terminal outcomes run in chunks on the GPU; bounded traces return between chunks for playback, stop handling, and saved records. Small populations may still underuse the GPU. CPU and GPU runs are not promised to be bit-identical, and no speedup claim is made without measurement.
 
 See the [Glowbug PRD](docs/prd.md) for the finalized v1 scope, requirements, acceptance criteria, and delivery milestones.
 
 The [vertical task slices](docs/tasks.md) break the PRD into end-to-end implementation increments across simulation, presentation, evaluation, and run data.
 
 The earlier [raytest playground](https://github.com/aarndv/raytest) informs the ray geometry and visual feel. It is not a dependency.
+
+The population view includes a family composition color bar for the viewed generation. **Review generation** opens a compact fitness-sorted specimen grid with at least eight columns and family-colored cards showing actual Protected, Retained, and Evicted results; click a card for the detailed inspector. Closing the inspector returns to the same review position.
+
+Mutation is enabled at 20% per trait for new runs, with larger weight and detector-angle changes, occasional weight resets, and detector-count changes of up to three. An explicit 0% setting still disables mutation. Parent selection first chooses a surviving family uniformly, then favors fitter members within it, giving surviving small families a fair share of offspring without changing the purge draw.
+
+Families now share a reference detector layout. A changed detector count or a substantial angular change creates a related `R` branch with a distinct name/color. Crossover of identical parents at 0% mutation preserves their detector layout. The compact review has a **Purged only** toggle (keyboard `P`); Fitness trends shows a family-colored **100% stacked area chart** by completed generation, with hover details. The fuel chart remains available through **Show fuel**.

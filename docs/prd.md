@@ -46,7 +46,7 @@ Evolution can be difficult to understand from code or a final score alone. Glowb
 - Training results do not depend on animation speed or display refresh rate.
 - Visitors can name, save, and load run-setting presets containing population, generation count, seed behavior/value, culling, step limit, fuel, and detector configuration. The versioned local JSON preset library validates settings before applying them and replaces existing names case-insensitively.
 - Start run opens the population map and plays complete generations in order at the selected viewing speed. Faster background evaluation does not skip visible generations.
-- Visitors can set Cull bottom % (0–99; default 95). After ranking by fitness, the top remaining candidates are retained and supply all parents. Survivor count is rounded up, with at least one parent. Culling is separate from collision/fuel death during an episode.
+- Visitors can set Purge % (0-100; default 95) and Protect top X contenders (default 0). A separate seeded stream samples evictions without replacement using worst-to-best rank weights N through 1; equal-fitness ties share the mean rank weight. Every unprotected specimen can be evicted. The draw removes floor(N x percentage / 100), capped to preserve protected contenders and at least one parent. Protection is clamped to population size. Summaries and breeding reuse the same draw. Purging is separate from collision and fuel death.
 
 ### Seed library and playback speed
 
@@ -60,7 +60,9 @@ Evolution can be difficult to understand from code or a final score alone. Glowb
 - Detector count and body-relative angles are inherited and can mutate, together with steering and speed weights. Added or removed detectors carry matching policy weights.
 - Visitors configure ray length before a run (default 155 px, maximum 1,000 px). Length is shared by detectors in that run.
 - Every detector consumes fuel continuously while its specimen is active: detector count multiplied by the configurable fuel-per-detector-per-second factor (default 0.01). Movement fuel cost remains additional. Generation fuel charts report detector cost separately.
-- Founders receive seeded random family names and unique generation/specimen codes. Descendants retain the primary parent's family and record immediate parent codes. Displayed names do not change simulation random streams.
+- Founders receive seeded random family names and unique generation/specimen codes. Descendants retain a family only while their detector layout remains similar to its reference; substantial changes create a related branch. Immediate parent codes preserve ancestry. Displayed names do not change simulation random streams.
+- Family naming uses a stable, readable founder-family prefix with generation, member, and branch identifiers. A helper assigns family colors consistently across maps, grids, inspectors, and saved run records. This scope does not include a family tree view.
+- Run settings > Evolution offers CPU/GPU selection for optional acceleration. Install GPU dependencies with `python -m pip install -e '.[gpu]'` (PyOpenCL and NumPy). CPU fallback remains available and the actual backend is visible. GPU work includes sensing, inference, movement, swept collision, fuel/recharge, and terminal outcomes with resident device state and bounded multi-step dispatches. Genomes and map buffers upload once per evaluation tile. The CPU assembles completed records and playback traces; it does not simulate each evaluation step. No speedup claim is made without measurement, and CPU/GPU results are not promised bit-identical. The policy receives ray readings alone.
 
 ### Dashboard and comparison
 
@@ -74,16 +76,19 @@ The dashboard summarizes the active or completed batch and makes failed outcomes
 - Collision and timeout counts/rates.
 - Evolved and random-baseline results side by side, including their episode counts and step budgets.
 
-A single episode is labeled as an example, not evidence of superiority. Aggregate comparisons use the same number of episodes and the same course, start, action space, collision rules, evaluator, and step limit. The dashboard identifies the seeds and configuration used.
+Before starting Compare, visitors configure population, generations, seed behavior/value, step limit, evolution, fuel, and detectors in Training. Compare snapshots those settings and the applied map immutably, then evaluates population × generations episodes in each group. Both groups use the same step, action, fuel, detector, collision, and evaluator rules. Training and Compare cannot run concurrently. The comparison makes the episode and step/action budgets explicit and identifies the evolved seed and independent random-baseline action seed. Random mode draws a fresh baseline seed for each comparison; selecting a seed repeats the baseline sequence.
+
+Visitors can select and replay individual comparison episodes. Stopping preserves completed results; incomplete episodes are not counted as completed. A single episode is labeled as an example, not evidence of superiority. Results describe this course and configuration and do not imply general navigation ability.
 
 ### Replay and run records
 
 - Visitors can replay any completed episode and the best completed policy, with path and sensor rays visible.
 - An ellipsis action on each population card opens a zoomed specimen inspector with ray sensing, independent playback, current fuel/state, final outcome and fitness, parent lineage, recorded run settings, and detector/policy parameters. The population viewing clock pauses while the inspector is open and resumes from the same point when closed.
 - Replay reports terminal outcome, steps, and fitness and matches the corresponding headless evaluation.
-- Visitors can export and import a versioned JSON run record containing course/configuration/algorithm versions, seeds, generation and batch summaries, selected policies, and baseline outcomes.
-- Invalid or incompatible records produce a clear error; Glowbug does not silently substitute a different result.
-- The same seeds, course, configuration, algorithm version, and supported build reproduce the recorded metrics and outcomes.
+- The Runs tab captures training and comparison snapshots. Native file pickers import and export versioned JSON records containing the map, configuration, algorithm and fitness versions, seeds and policies, episode outcomes, summaries, lineage, family-color assignments, selected backend, and GPU action traces for replay.
+- A visitor can replay an individual recorded episode and explicitly launch background Verify replay.
+- Structural validation rejects malformed or incompatible records with a clear error; Glowbug does not silently substitute a different policy, configuration, or result.
+- The same seeds, course, configuration, algorithm version, supported build, and backend reproduce the recorded metrics and outcomes; CPU and GPU results are not promised bit-identical.
 
 ### Presentation and distribution
 
@@ -99,16 +104,20 @@ A single episode is labeled as an example, not evidence of superiority. Aggregat
 
 ## Fitness and evaluation rules
 
-The evaluator runs without graphics or animation timing and returns a trajectory, terminal outcome, fuel trace, step count, course-progress score, and fitness. The frozen ray-only fitness version is `ray-only-route-progress-v4`:
+The evaluator runs without graphics or animation timing and returns a trajectory, terminal outcome, fuel trace, step count, course-progress score, and fitness. Historical v4 records use `ray-only-route-progress-v4`. Historical v5 training used `ray-only-exploration-v5`, which removes incomplete next-waypoint-distance shaping. For incomplete episodes, it sums up to 800 points for unique spatial coverage and 100 points for final displacement, then applies outcome multipliers. Coverage uses unique 30 px grid cells for path points at least one agent radius from obstacles, excludes the spawn cell, and caps meaningful coverage at 12% of arena cells. The displacement fraction is final straight-line distance from spawn normalized by 35% of the arena diagonal, capped at 1. Collision multiplies the subtotal by 0.85; out-of-fuel multiplies by 0.90; timeout has no penalty multiplier. Incomplete fitness is capped at 999. No reward is added for time alive, unused fuel, or recharging. Success scores from 2,000 to 3,000 based on completion speed, so every success outranks every failure and faster successful goal completion ranks higher. Repeat loops, parking, fuel hoarding, and recharge farming must not improve reward.
+
+V5 coverage is a coarse, arena-relative proxy: a 30 px grid cannot distinguish all nearby trajectories, and the 12% cap stops rewarding additional coverage after its threshold. Final displacement ignores route shape and effort, so two paths ending at the same point receive the same displacement component. Run records preserve the fitness version; v4 scoring remains supported for historical replay.
+
+The policy still receives only its ray readings. Waypoints define the route and success condition but do not provide steering direction or other policy inputs. The retained v4 scoring rules are:
 
 - Progress is the fraction of the ordered fixed-course waypoint route completed, from 0 to 1. The displayed progress score is the rounded fraction multiplied by 1,000.
 - A successful episode scores `2,000 + 1,000 × (step limit − steps) / step limit`, so every success outranks every incomplete episode and faster successes rank higher.
 - Fuel starts at 100 and is capped at 100. Movement spends 0.025 fuel per pixel. Within 90 px of an obstacle's surface, after accounting for specimen radius, an agent recharges at `30 × (1 − clearance / 90)` fuel per second. Border-wall charging uses the same rate and range, is enabled by default, and can be turned off in Run settings > Fuel. Contact never recharges; collision ends the episode.
-- Waypoints define the ordered route, success condition, and progress score. They do not steer or otherwise inform specimen movement. The evolved policy receives only its evolved ray readings; it receives no waypoint direction, map layout, or fuel level. Charging over a fixed step uses the average of the start and end proximity rates.
+- For v4, waypoints define the ordered route, success condition, and progress score. Charging over a fixed step uses the average of the start and end proximity rates.
 - Before starting a run, visitors can configure starting fuel, fuel capacity, movement cost per pixel, recharge multiplier, charging range, and whether border walls recharge. Starting fuel must be between zero and capacity; capacity and charging range must be positive; cost and multiplier can be zero. These values are stored with evaluated specimens and reused on replay. The values in the preceding rules are defaults; recharge rate scales by the configured multiplier.
 - Collision fitness is `max(0, 1,000 × progress − 100)`; running out of fuel is `max(0, 1,000 × progress − 150)`; timeout fitness is `1,000 × progress`.
-- Equal-fitness candidates keep their original order in generation summaries. The configured cull percentage limits the parent pool; tournament selection, crossover, and mutation use the seeded variation stream. Surviving genomes are copied unchanged before the rest of the next generation is bred.
-- Mutation percentage is configurable from 0 to 100, defaults to 0, and sets the independent mutation chance for each child gene, detector angle, or detector count. At 0%, child creation still uses selection and crossover but performs no mutations.
+- Equal-fitness candidates keep their original order in generation summaries. The actual seeded weighted-purge survivors supply the parent pool; tournament selection, crossover, and mutation use the seeded variation stream. Surviving genomes are copied unchanged before the rest of the next generation is bred.
+- Mutation percentage is configurable from 0 to 100, defaults to 20 for new runs, and sets the independent mutation chance for each child gene, detector angle, or detector count. At 0%, child creation still uses selection and crossover but performs no mutations.
 
 Training evaluation does not use graphics timing. Population creation and genetic variation use separate seeded random streams. Fitness-version changes must be recorded before results are compared across versions.
 
@@ -149,9 +158,9 @@ An increasing best-fitness curve alone is not evidence of learning or general na
 4. **Interactive desktop experience:** add dashboard, controls, inspection, and replay; confirm replay matches evaluation and conduct a first-use walkthrough.
 5. **Public release:** add JSON export/import, download or run instructions, and measured target-device limits.
 
-## Future version - Family lineage and identity
+## Remaining future work - Family tree exploration
 
-**Status:** Requested for a future version; not part of the current implementation.
+**Status:** Stable family naming and colors are implemented; the tree view remains out of scope for this slice.
 
 - Improve specimen naming so family membership and descendant branches are apparent across generations.
 - Preserve stable family/specimen IDs and explicit parent relationships independently of display names, enabling a family tree view or dedicated tab.
@@ -159,12 +168,9 @@ An increasing best-fitness curve alone is not evidence of learning or general na
 - Grid cells include a visible family color treatment alongside readable names and state labels. Family colors remain separate from selection, collision, fuel-death, and culling indicators.
 - Retain lineage, naming, and color assignments in saved run records so a reopened run displays the same families and tree.
 
-## Future version - GPU training acceleration
+## Delivery status
 
-**Status:** Requested for a future version; not part of the current implementation.
-
-- Explore optional GPU acceleration for evaluating many specimens in parallel, while retaining a CPU path for systems without compatible hardware.
-- Keep random seeds, run settings, fitness rules, and result reporting explicit so GPU and CPU runs can be compared and reproducibility limits are clear.
+Slice 6 run records, family naming/colors, optional GPU acceleration, and v5 exploration-fitness behavior are implemented. Family tree exploration and Slice 7 release packaging remain outstanding. GPU and CPU execution retain the same declared evaluator rules, while bit-identical results are not guaranteed.
 
 ## Known risks
 
@@ -172,3 +178,19 @@ An increasing best-fitness curve alone is not evidence of learning or general na
 - **Overclaiming from small samples:** show sample counts, equal budgets, and failures; avoid claims beyond this course and configuration.
 - **Training blocks interaction:** keep evaluation independent of rendering and move long-running work off the UI thread if measurements show the interface becoming unresponsive.
 - **Run incompatibility:** version course, algorithm, and configuration and validate imported records before replay.
+
+## Generation review and family composition
+
+The viewed generation has a family composition color bar. A dedicated review view sorts every specimen by descending fitness and labels actual Protected, Retained, and Evicted decisions from the generation summary. Individual cards open the existing detailed inspector and preserve review scroll when closed. A pending generation is not assigned invented eviction outcomes.
+
+## Goal platform and diversity update
+
+New episodes use a passable circular goal platform (radius 36 px). Rays report the nearest visible surface, including the platform with a distinct signed goal signal; obstacles occlude it. This supplies local vision rather than a target vector. Autonomous specimens move freely without waypoint snapping and win when their whole radius-12 body is inside the pad. Scripted demonstrations and historical records keep their recorded behavior.
+
+Fitness `ray-goal-overlap-v6` awards 1,500 times the maximum exact body-area overlap fraction reached, plus one quarter of the v5 exploration component for unfinished episodes. The overlap is the exact intersection area of two circles divided by body area. Time on the pad does not add rewards. Success retains the 2,000-3,000 speed-based score. V4 and V5 remain supported for recorded replay; schema/config version 3 saves platform settings and peak overlap.
+
+New runs default to 20% mutation per trait. Weight changes use standard deviation 0.9 with occasional full resampling, angular changes use 0.6 radians, and detector counts can change by up to three within configured bounds. Zero mutation remains an explicit opt-out. Crossover does not drop/duplicate detectors when cloning identical parents. Each parent draw chooses a surviving family uniformly and then favors fitness within that family; no extra family protection overrides the weighted purge.
+
+Family membership requires the same detector count and a layout close to a persistent family reference (up to 15 degrees per matched ray and 8 degrees RMS). Substantial morphology changes create a related named/color branch. Parent links remain independent of these morphology labels.
+
+Generation review offers All/Purged-only filtering with original fitness ranks preserved. Fitness trends includes a normalized 100% stacked area chart of family population shares over completed generations, using the same family colors and exact hover shares; fuel trends remain selectable.

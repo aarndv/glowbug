@@ -64,7 +64,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 **Acceptance:**
 
 - Population and generation counts accept any positive whole number without application maximums. Defaults remain population 16 and 8 generations. Each new run gets a fresh random seed unless a saved or custom seed is selected; the default episode limit is 900 simulation steps and is editable in Run settings > Evolution.
-- The evolved policy uses ray readings alone to choose steering and speed. Waypoints set the ordered course objective and fitness, not movement guidance; the policy does not receive waypoint direction or remaining fuel.
+- The evolved policy uses local ray readings, distinguishing visible goal platform from obstacles, to choose steering and speed. Policies receive no target vector, map coordinates, or fuel input. Intermediate route points remain for scripted demos and legacy replay.
 - The dashboard updates completed episodes and shows completed generations, best and median fitness trends, and per-generation goal/collision/out-of-fuel/timeout counts and distribution.
 - The dashboard can browse completed generations one by one, animate candidates sequentially at adjustable speed, and show the full population in a scrollable grid beside the enlarged map. Selecting a specimen highlights its path and evolved ray detectors while dimming other paths.
 - An All specimens mode animates the generation on one simulation clock. Selecting a grid card focuses that specimen at the current playback time and displays its fuel; All specimens restores the group view.
@@ -77,7 +77,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - Stopping retains every completed episode and the last complete generation; an interrupted episode is not counted as complete.
 - Run settings > Evolution includes an uncapped positive Step limit. The chosen limit is stored with each specimen and preserved for replay; reaching it produces timeout even if fuel remains.
 - Start run opens all-specimen playback automatically. Each generation plays to its final simulation step at the selected speed, then advances in order; background evaluation cannot skip the viewed generation.
-- Run settings include Cull bottom % (0-99; default 95). Only retained candidates can supply parents; their genomes are copied before filling the next population.
+- Run settings include Purge % (0-100; default 95) and Protect top X contenders (default 0). A separate seeded stream samples evictions without replacement with worst-to-best rank weights N..1 and equal weights for fitness ties. Protected contenders are excluded; every other candidate remains eligible. The actual survivor draw is shown and reused for breeding, with at least one parent.
 - Run settings include Mutation % (0-100; default 0). The value is the per-trait chance of mutating a child gene, detector angle, or detector count; at 0%, breeding uses selection and crossover without mutation. Named presets preserve this setting.
 - Fitness and fuel charts scale the y-axis to observed values with headroom, readable ticks, and a zero baseline; empty and all-zero data use a safe fallback.
 - Run settings > Presets saves and loads named configurations containing population, generation count, seed behavior/value, culling, mutation rate, step limit, fuel, and detector settings. A versioned local JSON library replaces matching names case-insensitively and validates data before applying it.
@@ -120,20 +120,25 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 
 ## Slice 5 — Compare equal-budget batches
 
+**Status:** Implemented in Python/Pygame.
+
 **Outcome:** A visitor can compare evolution with random movement across declared, equal-budget batches and understand the results.
 
 **Domains crossed:** batch orchestration, independent random streams, shared evaluator, baseline policy, aggregate metrics, dashboard visualization.
 
 **Acceptance:**
 
-- The visitor can configure a bounded batch and run evolved and random agents using the same course, start, action space, collision rules, and episode limit.
-- The comparison uses equal episode counts and reports its configured episode and step budgets.
-- The dashboard shows completed count, success count/rate, best and median fitness, steps to goal, and collision/timeout counts or rates for both groups.
-- Seeds and configuration are visible; the baseline action seed is recorded separately.
-- Results preserve individual outcomes so visitors can inspect failures and successful examples.
+- The visitor configures population, generations, seed behavior/value, step limit, evolution, fuel, and detectors in Training before starting Compare. Training and Compare do not run concurrently.
+- Compare captures the applied map and current Training settings in an immutable snapshot. It evaluates population × generations episodes per group, using the same step, action, fuel, detector, collision, and evaluator rules for evolved and random movement.
+- Each comparison reports its episode count and step/action budgets. The dashboard shows completed count, success count/rate, best and median fitness, steps to goal, and collision/timeout counts or rates side by side.
+- The evolved run seed and an independent random-baseline action seed are visible. Random mode draws a fresh baseline action seed for a comparison; selecting a seed repeats that baseline sequence.
+- Results preserve per-episode outcomes for selection and replay, including failures and successful examples.
+- Stopping preserves completed results; an unfinished episode is not presented as completed.
 - A single episode is labeled as a sample; aggregate results are not described as proof of general navigation ability.
 
 ## Slice 6 — Replay and exchange a run record
+
+**Status:** Implemented for run snapshots, records, replay verification, family naming/colors, and optional GPU acceleration. Family tree exploration and release packaging remain outstanding.
 
 **Outcome:** A visitor can save a run, reopen it later, and verify that its recorded results match replay.
 
@@ -142,10 +147,13 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 **Acceptance:**
 
 - A run can be exported to and imported from versioned JSON.
-- The record includes course, algorithm, and configuration versions; relevant seeds; generation and batch summaries; selected policies; and baseline outcomes.
-- Imported records are validated before replay. Incompatible or malformed records produce a clear explanation.
-- Replaying a recorded episode matches its terminal outcome, step count, and fitness.
+- The Runs tab captures training and comparison snapshots. Native file pickers import and export versioned JSON containing map/configuration, algorithm and fitness versions, seeds, policies, outcomes, lineage, family colors, selected backend, and GPU action traces for replay.
+- Imported records receive structural validation before replay. Malformed or incompatible records produce a clear explanation and are never silently substituted.
+- Visitors can replay an individual episode and explicitly start background Verify replay against the recorded outcome, steps, and fitness.
 - Import/export does not discard completed results or silently replace a policy or configuration.
+- Readable family names use a stable founder-family prefix with generation/member/branch identifiers. Family colors are consistent across map, grid, inspector, and records; no family tree view is included.
+- Optional GPU acceleration is selectable in Run settings > Evolution > CPU/GPU. PyOpenCL and NumPy are optional (`python -m pip install -e '.[gpu]'`); CPU fallback remains available and the actual backend is visible. GPU evaluation keeps state, map, and genomes resident and runs sensing, policy inference, movement, swept collision, recharge/fuel, and terminal outcomes in bounded multi-step chunks. CPU work assembles records and playback traces. No unmeasured speedup or bit-identical CPU/GPU result is promised. Policy inputs remain rays alone.
+- Fitness version `ray-only-exploration-v5` removes incomplete next-waypoint-distance shaping. For incomplete episodes, coverage is unique 30 px grid cells whose path points are at least one agent radius from obstacles, excluding the spawn cell and capped at 12% of arena cells; coverage contributes up to 800 points. Final straight-line displacement from spawn contributes up to 100 points, normalized by 35% of the arena diagonal. Collision multiplies that subtotal by 0.85, out-of-fuel by 0.90, and timeout has no multiplier penalty; totals cap at 999. There is no bonus for time alive, unused fuel, or recharging. Success remains 2,000 to 3,000 based on speed and always outranks failure. Replays retain v4 `ray-only-route-progress-v4` where applicable. Grid coverage is a coarse arena-relative proxy, and final displacement cannot distinguish routes with different path shapes or effort.
 
 ## Slice 7 — Package and release the desktop demonstration
 
@@ -161,9 +169,9 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - The release documents supported runtime/platform, default batch budget, known limitations, and how to export/import run records.
 - The experience makes no claims beyond the fixed course and tested configuration.
 
-## Future version - Explore family lineages
+## Remaining future work - Explore family lineages
 
-**Status:** Backlog; requested for a future version.
+**Status:** The stable family naming and colors are implemented; family tree exploration remains outstanding.
 
 **Outcome:** Visitors can recognize related specimens by name and color and explore their ancestry in a family tree view or tab.
 
@@ -180,4 +188,16 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 
 ## Suggested delivery order
 
-Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Batch comparison, run records, and packaging follow as slices 5, 6, and 7.
+Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Slices 5 and 6 are implemented; family tree exploration and Slice 7 release packaging remain.
+
+## Population inspection extension
+
+- A family composition bar identifies current-generation families with stable colors and counts.
+- Review generation opens a separate fitness-sorted specimen grid using actual eviction/protection decisions, and each card opens the detailed inspector.
+- Closing an inspector restores review position; pending generation summaries do not imply completed eviction decisions.
+
+## Goal and family learning extension
+
+- Render and ray-sense a passable goal platform; reward peak body-area overlap and finish when fully contained. Preserve historical recorded physics and fitness.
+- Enable stronger mutation by default, balance parent draws across surviving families, fix identical-parent detector crossover, and split substantially changed detector layouts into named/color family branches.
+- Add a purged-only review toggle and a 100% stacked family-share area chart to Fitness trends.
