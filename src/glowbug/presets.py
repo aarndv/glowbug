@@ -1,0 +1,179 @@
+"""Persistent named run settings."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from .seeds import default_seed_path
+from .simulation import FuelConfig, SensorConfig
+from .training import TrainingConfig
+
+
+@dataclass(frozen=True)
+class RunPreset:
+    name: str
+    population_size: int
+    generation_limit: int
+    step_limit: int
+    kill_percentage: float
+    fuel_config: FuelConfig
+    sensor_config: SensorConfig
+    seed_mode: str = "random"
+    seed: int = 0
+
+
+def default_preset_path() -> Path:
+    """Return the per-user location used for saved run presets."""
+    return default_seed_path().parent / "run-presets.json"
+
+
+_TOP_FIELDS = {"version", "presets"}
+_PRESET_FIELDS = {
+    "name", "population_size", "generation_limit", "step_limit", "kill_percentage",
+    "fuel_config", "sensor_config", "seed_mode", "seed",
+}
+
+
+def _valid_preset(preset: RunPreset) -> RunPreset:
+    if not isinstance(preset, RunPreset):
+        raise ValueError("preset must be a RunPreset")
+    if not isinstance(preset.name, str) or not preset.name.strip():
+        raise ValueError("preset name must not be empty")
+    if "\r" in preset.name or "\n" in preset.name:
+        raise ValueError("preset name must fit on one line")
+    if preset.seed_mode not in ("random", "manual", "saved"):
+        raise ValueError("seed_mode must be 'random', 'manual', or 'saved'")
+    if isinstance(preset.seed, bool) or not isinstance(preset.seed, int) or preset.seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    if not isinstance(preset.fuel_config, FuelConfig):
+        raise ValueError("fuel_config must be a FuelConfig")
+    if not isinstance(preset.sensor_config, SensorConfig):
+        raise ValueError("sensor_config must be a SensorConfig")
+    try:
+        TrainingConfig(
+            seed=preset.seed,
+            population_size=preset.population_size,
+            generation_limit=preset.generation_limit,
+            step_limit=preset.step_limit,
+            kill_percentage=preset.kill_percentage,
+            fuel_config=preset.fuel_config,
+            sensor_config=preset.sensor_config,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid run settings: {exc}") from exc
+    return RunPreset(
+        preset.name.strip(), preset.population_size, preset.generation_limit, preset.step_limit,
+        preset.kill_percentage, preset.fuel_config, preset.sensor_config, preset.seed_mode, preset.seed,
+    )
+
+
+def _from_record(record: Any, index: int) -> RunPreset:
+    label = f"preset {index}"
+    if not isinstance(record, dict):
+        raise ValueError(f"{label} must be an object")
+    missing = _PRESET_FIELDS - record.keys()
+    extra = record.keys() - _PRESET_FIELDS
+    if missing or extra:
+        details = []
+        if missing:
+            details.append("missing fields: " + ", ".join(sorted(missing)))
+        if extra:
+            details.append("unknown fields: " + ", ".join(sorted(extra)))
+        raise ValueError(f"{label} has " + "; ".join(details))
+    for key in ("fuel_config", "sensor_config"):
+        if not isinstance(record[key], dict):
+            raise ValueError(f"{label} {key} must be an object")
+    fuel_fields = set(FuelConfig.__dataclass_fields__)
+    sensor_fields = set(SensorConfig.__dataclass_fields__)
+    for key, expected in (("fuel_config", fuel_fields), ("sensor_config", sensor_fields)):
+        fields = record[key]
+        missing_inner, extra_inner = expected - fields.keys(), fields.keys() - expected
+        if missing_inner or extra_inner:
+            details = []
+            if missing_inner:
+                details.append("missing fields: " + ", ".join(sorted(missing_inner)))
+            if extra_inner:
+                details.append("unknown fields: " + ", ".join(sorted(extra_inner)))
+            raise ValueError(f"{label} {key} has " + "; ".join(details))
+    try:
+        preset = RunPreset(
+            name=record["name"], population_size=record["population_size"],
+            generation_limit=record["generation_limit"], step_limit=record["step_limit"],
+            kill_percentage=record["kill_percentage"],
+            fuel_config=FuelConfig(**record["fuel_config"]),
+            sensor_config=SensorConfig(**record["sensor_config"]),
+            seed_mode=record["seed_mode"], seed=record["seed"],
+        )
+        return _valid_preset(preset)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{label} is invalid: {exc}") from exc
+
+
+def load_presets(path: str | Path | None = None) -> list[RunPreset]:
+    source = Path(path) if path is not None else default_preset_path()
+    if not source.exists():
+        return []
+    try:
+        with source.open("r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not read run presets from {source}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Run preset file must contain a JSON object")
+    missing, extra = _TOP_FIELDS - data.keys(), data.keys() - _TOP_FIELDS
+    if missing or extra:
+        details = []
+        if missing:
+            details.append("missing fields: " + ", ".join(sorted(missing)))
+        if extra:
+            details.append("unknown fields: " + ", ".join(sorted(extra)))
+        raise ValueError("Run preset file has " + "; ".join(details))
+    if isinstance(data["version"], bool) or not isinstance(data["version"], int) or data["version"] != 1:
+        raise ValueError(f"Unsupported run preset file version: {data['version']!r}")
+    if not isinstance(data["presets"], list):
+        raise ValueError("Run preset file 'presets' must be an array")
+    return [_from_record(record, index) for index, record in enumerate(data["presets"], 1)]
+
+
+def save_preset(preset: RunPreset, path: str | Path | None = None) -> RunPreset:
+    saved = _valid_preset(preset)
+    destination = Path(path) if path is not None else default_preset_path()
+    entries = load_presets(destination)
+    folded = saved.name.casefold()
+    entries = [entry for entry in entries if entry.name.casefold() != folded]
+    entries.append(saved)
+    data = {
+        "version": 1,
+        "presets": [
+            {
+                "name": entry.name,
+                "population_size": entry.population_size,
+                "generation_limit": entry.generation_limit,
+                "step_limit": entry.step_limit,
+                "kill_percentage": entry.kill_percentage,
+                "fuel_config": asdict(entry.fuel_config),
+                "sensor_config": asdict(entry.sensor_config),
+                "seed_mode": entry.seed_mode,
+                "seed": entry.seed,
+            }
+            for entry in entries
+        ],
+    }
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=destination.parent, delete=False) as stream:
+            temporary = stream.name
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+    return saved

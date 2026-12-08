@@ -38,33 +38,86 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 
 ## Slice 2 — Pause, step, and inspect an episode
 
+**Status:** Implemented in Python/Pygame.
+
 **Outcome:** A visitor can control an episode and understand what the agent sensed and did at a chosen step.
 
 **Domains crossed:** simulation snapshots, observation/action inspection, Pygame controls, trajectory display, score/outcome presentation.
 
 **Acceptance:**
 
-- The visitor can pause, resume, and advance one simulation step at a time.
-- The selected agent’s current sensor values, chosen action, position, path, and episode status are inspectable.
-- Rendering at different speeds produces the same terminal outcome, step count, and score for the same inputs.
-- Controls and status remain understandable without relying on color alone.
+- The visitor can pause/resume with Space or the visible control, and advance exactly one fixed simulation step with N or the Step control.
+- The visitor can restart with R and change playback speed from 0.125x through 16x using controls or [ and ].
+- The current sensor values, position, traveled path, next waypoint action and target, step count, outcome, and progress score are visible.
+- The 0–1000 score reports course progress for the moving demos and stays at zero for the stationary timeout demo; it is not the training fitness used in later slices.
+- Playback speed changes wall-clock time only. For the same scenario and number of simulation steps, position, path, outcome, and score are identical.
+- Controls and status remain understandable without relying on color alone and are reachable with keyboard focus.
 
 ## Slice 3 — Train one seeded evolution run
 
-**Outcome:** A visitor can configure and start one bounded evolution run, watch generations progress, and stop without losing completed work.
+**Status:** Implemented in Python/Pygame.
 
-**Domains crossed:** policy, seeded randomness, headless evaluation, evolution, run configuration, responsive desktop presentation, generation dashboard.
+**Outcome:** A visitor can configure and start a bounded evolution run, watch generations progress, stop without losing completed work, and replay the best evaluated ray-based policy.
+
+**Domains crossed:** reactive policy, seeded evolution, deterministic evaluation, run configuration, worker-thread orchestration, generation dashboard, best-policy replay.
 
 **Acceptance:**
 
-- The visitor can set or accept a seed and bounded run settings before starting.
-- Generation count, completed episodes, best and median fitness, and outcome counts update as work completes.
-- The best completed policy can be selected for inspection and replay.
-- Stopping preserves all completed episodes and the last complete generation.
-- Repeating the same seed and settings on the supported build reproduces generation summaries and the selected policy.
-- Training does not make the interface unresponsive on the target laptop.
+- Population and generation counts accept any positive whole number without application maximums. Defaults remain population 16 and 8 generations. Each new run gets a fresh random seed unless a saved or custom seed is selected; the default episode limit is 900 simulation steps and is editable in Run settings > Evolution.
+- The evolved policy uses ray readings, target heading error, and normalized remaining fuel to choose steering and speed while navigating the fixed waypoint course.
+- The dashboard updates completed episodes and shows completed generations, best and median fitness trends, and per-generation goal/collision/out-of-fuel/timeout counts and distribution.
+- The dashboard can browse completed generations one by one, animate candidates sequentially at adjustable speed, and show the full population in a scrollable grid beside the enlarged map. Selecting a specimen highlights its path and evolved ray detectors while dimming other paths.
+- An All specimens mode animates the generation on one simulation clock. Selecting a grid card focuses that specimen at the current playback time and displays its fuel; All specimens restores the group view.
+- Generation charts show average fuel spent, accepted recharge, and remaining fuel for every completed generation. The generation summary also reports total fuel spent and regained across its population.
+- The grid reports each specimen's alive/dead outcome; collisions and fuel depletion kill a specimen. After generation playback, it marks retained parents and culled candidates using the configured cull percentage (default 95%; at least one parent).
+- Each specimen starts with 100 fuel, spends 0.025 fuel per pixel moved, and recharges inside 90 px of an obstacle surface without contact. Charging rises linearly to 30 fuel per second at zero clearance. The map shows the selected specimen's fuel during playback.
+- Run settings configure starting amount, capacity, movement cost per pixel, recharge multiplier, and charging range before a run. Defaults preserve the values above. Reducing capacity also caps starting fuel. Replays preserve the run's configuration; selection shows a fixed fuel amount/capacity gauge and recharge rate above the map.
+- The deterministic evaluator uses `route-progress-detectors-v3`: successes outrank unfinished episodes, faster successes rank higher, and collisions and fuel depletion use explicit penalties.
+- A visitor can replay the best completed policy in the course view with its rays, path, actions, and state visible.
+- Stopping retains every completed episode and the last complete generation; an interrupted episode is not counted as complete.
+- Run settings > Evolution includes an uncapped positive Step limit. The chosen limit is stored with each specimen and preserved for replay; reaching it produces timeout even if fuel remains.
+- Start run opens all-specimen playback automatically. Each generation plays to its final simulation step at the selected speed, then advances in order; background evaluation cannot skip the viewed generation.
+- Run settings include Cull bottom % (0-99; default 95). Only retained candidates can supply parents; their genomes are copied before filling the next population.
+- Fitness and fuel charts scale the y-axis to observed values with headroom, readable ticks, and a zero baseline; empty and all-zero data use a safe fallback.
+- Run settings > Presets saves and loads named configurations containing population, generation count, seed behavior/value, culling, step limit, fuel, and detector settings. A versioned local JSON library replaces matching names case-insensitively and validates data before applying it.
+- The same seed and settings reproduce the same generation summaries and selected best policy. Evaluation runs off the UI thread, and playback speed does not affect training results.
 
-## Slice 4 — Compare equal-budget batches
+### Slice 3 extension - Named seed library
+
+- The save icon beside the seed opens a naming dialog; the adjacent dropdown reloads the library and selects a saved seed or Random each run.
+- The library is a UTF-8 CSV with no header: one name and numeric seed per line. Quoted names support commas and quotes; embedded newlines are rejected.
+- Reusing a name replaces its entry case-insensitively. CSV errors are shown without discarding the existing library.
+- A new seed is generated for each new random-mode run. Explicitly selected seeds remain selected for reproducibility.
+
+### Slice 3 extension - Evolving detectors and families
+
+- Run settings has Evolution, Fuel, and Detectors sections. Detectors configure length, initial/evolution count bounds, and fuel cost per detector per second.
+- Founders have random counts and directions; descendants can add/remove detectors and mutate their angles and corresponding policy weights.
+- More active detectors consume more fuel, including when stationary. Evaluation and replay preserve sensing configuration and morphology.
+- Grid cards show family codenames and detector counts; related descendants share a family and record immediate parent codes. Selected specimens show every actual detector direction and the run's configured range.
+- Each specimen card has an ellipsis button opening a zoomed inspector with its rays, independent playback, scrollable readings, family/parent identity, recorded outcome and fitness, fuel totals, run configuration, and complete detector angles/policy weights. Closing returns to the same population viewing time.
+- Generation charts include detector fuel use and mean detector count.
+
+## Slice 4 - Edit and exchange maps
+
+**Status:** Implemented in Python/Pygame.
+
+**Outcome:** A visitor can change the course, save it as JSON anywhere on the device, load it later, and train specimens on the same geometry.
+
+**Domains crossed:** shape geometry, ray sensing, swept collision, proximity charging, map editing, native file dialogs, JSON validation, training and replay configuration.
+
+**Acceptance:**
+
+- The Maps tab offers rectangles, circles, triangles, and diamonds with drag-to-draw, selection, dragging, and deletion.
+- Start, goal, and intermediate route points can be placed and moved; a blank map and the built-in course are available.
+- Save JSON and Load JSON use device file pickers. Cancellation preserves the draft; malformed, unsupported, or invalid maps explain the error without replacing it.
+- JSON has an explicit schema version and stores canvas, course bounds, obstacles, start, and ordered waypoints.
+- Shapes use their actual geometry for rendering, ray hits, swept collision, and charging clearance.
+- Applying a map updates the course and the next training run. Evaluated specimens retain their original map so replay and old population views remain faithful.
+- Unsaved draft replacement asks before discarding edits. A map cannot be applied while training is active.
+- No automatic reachability guarantee is made for custom maps.
+
+## Slice 5 — Compare equal-budget batches
 
 **Outcome:** A visitor can compare evolution with random movement across declared, equal-budget batches and understand the results.
 
@@ -79,7 +132,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - Results preserve individual outcomes so visitors can inspect failures and successful examples.
 - A single episode is labeled as a sample; aggregate results are not described as proof of general navigation ability.
 
-## Slice 5 — Replay and exchange a run record
+## Slice 6 — Replay and exchange a run record
 
 **Outcome:** A visitor can save a run, reopen it later, and verify that its recorded results match replay.
 
@@ -93,7 +146,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - Replaying a recorded episode matches its terminal outcome, step count, and fitness.
 - Import/export does not discard completed results or silently replace a policy or configuration.
 
-## Slice 6 — Package and release the desktop demonstration
+## Slice 7 — Package and release the desktop demonstration
 
 **Outcome:** A new user can obtain Glowbug, launch it locally, complete the default demonstration, and understand its limits.
 
@@ -107,6 +160,23 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - The release documents supported runtime/platform, default batch budget, known limitations, and how to export/import run records.
 - The experience makes no claims beyond the fixed course and tested configuration.
 
+## Future version - Explore family lineages
+
+**Status:** Backlog; requested for a future version.
+
+**Outcome:** Visitors can recognize related specimens by name and color and explore their ancestry in a family tree view or tab.
+
+**Domains crossed:** lineage IDs and parent relationships, naming, family color assignment, population grid/map presentation, tree navigation, run persistence.
+
+**Acceptance:**
+
+- Naming reveals family membership and descendant branches across generations.
+- Stable IDs and explicit parent links support a family tree view or dedicated tab.
+- Families receive distinct colors that remain consistent across generations and views.
+- Specimen grid cells visibly carry their family color; population maps, inspectors, and family trees use the same assignment.
+- Selection and life/death/culling states remain clear alongside family colors.
+- Saved run records preserve lineage, names, and color assignments.
+
 ## Suggested delivery order
 
-Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. User-drawn courses remain outside v1 and should be planned only after the fixed-course release is evaluated.
+Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Batch comparison, run records, and packaging follow as slices 5, 6, and 7.

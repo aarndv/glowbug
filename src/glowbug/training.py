@@ -1,0 +1,277 @@
+"""Seeded, bounded evolution and headless episode evaluation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from math import ceil, exp, isfinite, pi, tanh
+from queue import Empty, Queue
+import random
+from threading import Event, Thread
+
+from .simulation import EPISODE_LIMIT, Episode, FuelConfig, Outcome, SENSOR_RANGE, Scenario, SensorConfig
+from .maps import MapDefinition, default_map
+
+FITNESS_VERSION = "route-progress-detectors-v3"
+_FAMILIES = ("Copper Moth", "Glass Mantis", "Amber Wasp", "Cobalt Beetle", "Moss Cicada", "Silver Firefly", "Ochre Cricket", "Indigo Lacewing")
+
+
+@dataclass(frozen=True)
+class PolicyGenome:
+    weights: tuple[float, ...]
+    ray_angles: tuple[float, ...]
+
+    def __len__(self) -> int:
+        return len(self.weights)
+
+
+@dataclass(frozen=True)
+class TrainingConfig:
+    seed: int
+    population_size: int
+    generation_limit: int
+    fuel_config: FuelConfig = FuelConfig()
+    map_definition: MapDefinition = field(default_factory=default_map)
+    kill_percentage: float = 95.0
+    sensor_config: SensorConfig = field(default_factory=SensorConfig)
+    step_limit: int = EPISODE_LIMIT
+
+    def __post_init__(self) -> None:
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in (self.population_size, self.generation_limit)):
+            raise ValueError("Population and generation limit must be positive whole numbers")
+        if isinstance(self.step_limit, bool) or not isinstance(self.step_limit, int) or self.step_limit < 1:
+            raise ValueError("step_limit must be a positive whole number")
+        if not isfinite(self.kill_percentage) or not 0.0 <= self.kill_percentage <= 99.0:
+            raise ValueError("kill_percentage must be finite and between 0 and 99")
+
+
+@dataclass(frozen=True)
+class EpisodeResult:
+    seed: int
+    generation: int
+    candidate: int
+    outcome: Outcome
+    steps: int
+    progress_score: int
+    fitness: float
+    genome: PolicyGenome
+    path: tuple[tuple[float, float], ...]
+    path_steps: tuple[int, ...]
+    path_headings: tuple[float, ...]
+    path_fuel: tuple[float, ...]
+    fuel_remaining: float
+    fuel_consumed: float
+    fuel_recharged: float
+    fuel_config: FuelConfig
+    map_definition: MapDefinition
+    sensor_config: SensorConfig
+    detector_fuel_consumed: float
+    family_name: str
+    codename: str
+    parent_codes: tuple[str, ...] = ()
+    step_limit: int = EPISODE_LIMIT
+
+
+@dataclass(frozen=True)
+class GenerationSummary:
+    generation: int
+    best_fitness: float
+    median_fitness: float
+    success_count: int
+    collision_count: int
+    out_of_fuel_count: int
+    timeout_count: int
+    mean_fuel_consumed: float
+    mean_fuel_recharged: float
+    mean_fuel_remaining: float
+    best_episode: EpisodeResult
+    survivor_candidates: tuple[int, ...] = ()
+    kill_percentage: float = 95.0
+    mean_ray_count: float = 0.0
+    mean_detector_fuel_consumed: float = 0.0
+
+
+class ReactivePolicy:
+    """Linear steering/speed policy whose sensor directions evolve with its weights."""
+
+    def __init__(self, genome: PolicyGenome | tuple[float, ...], sensor_config: SensorConfig | None = None) -> None:
+        # Accept the old fixed 29-value form for callers constructing policies directly.
+        if not isinstance(genome, PolicyGenome):
+            n = 12
+            if len(genome) != 2 * n + 5:
+                raise ValueError(f"Expected {2*n+5} policy values, got {len(genome)}")
+            genome = PolicyGenome(tuple(genome), tuple(i * 2 * pi / n for i in range(n)))
+        n = len(genome.ray_angles)
+        if len(genome.weights) != 2 * n + 5:
+            raise ValueError("Policy weights must contain 2N+5 values for N ray angles")
+        self.genome = genome
+        self.ray_angles = genome.ray_angles
+        self.sensor_config = sensor_config if sensor_config is not None else SensorConfig()
+
+    def act(self, readings, heading_error: float, fuel_level: float) -> tuple[float, float]:
+        n = len(self.ray_angles)
+        proximity = [
+            max(0.0, min(1.0, (self.sensor_config.ray_length - reading.result.distance) / self.sensor_config.ray_length))
+            if reading.result.distance is not None else 0.0
+            for reading in readings
+        ]
+        w = self.genome.weights
+        fuel_signal = 2.0 * max(0.0, min(1.0, fuel_level)) - 1.0
+        turn_signal = w[0] * heading_error + w[1]
+        turn_signal += sum(weight * value for weight, value in zip(w[2:2+n], proximity))
+        turn_signal += w[2+n] * fuel_signal
+        steering = tanh(turn_signal)
+        speed_signal = w[3+n] + sum(weight * value for weight, value in zip(w[4+n:4+2*n], proximity))
+        speed_signal += w[4+2*n] * fuel_signal
+        speed_signal = max(-8.0, min(8.0, speed_signal))
+        return steering, 60.0 + 150.0 / (1.0 + exp(-speed_signal))
+
+
+class TrainingRun:
+    """Runs evaluations on a worker thread and publishes immutable progress events."""
+
+    def __init__(self, config: TrainingConfig) -> None:
+        self.config = config
+        self._events: Queue[tuple[str, object]] = Queue()
+        self._stop_event = Event()
+        self._thread: Thread | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        if self.running:
+            raise RuntimeError("This training run is already active")
+        self._thread = Thread(target=self._run, name="glowbug-training", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def drain_events(self) -> list[tuple[str, object]]:
+        events: list[tuple[str, object]] = []
+        while True:
+            try: events.append(self._events.get_nowait())
+            except Empty: return events
+
+    def _run(self) -> None:
+        try: self._run_training()
+        except Exception as error: self._events.put(("error", f"{type(error).__name__}: {error}"))
+
+    def _run_training(self) -> None:
+        population_rng = random.Random(self.config.seed)
+        variation_rng = random.Random(self.config.seed + 1_592_645_503)
+        name_rng = random.Random(self.config.seed ^ 0x5EEDC0DE)
+        population = [self._new_genome(population_rng, self.config.sensor_config) for _ in range(self.config.population_size)]
+        family = [f"{name_rng.choice(_FAMILIES)}-{index:02d}" for index in range(1, len(population) + 1)]
+        parents: list[tuple[str, ...]] = [() for _ in population]
+        episodes_completed = generations_completed = 0
+        self._events.put(("started", self.config))
+        for generation in range(1, self.config.generation_limit + 1):
+            generation_results = []
+            for candidate, genome in enumerate(population, start=1):
+                if self._stop_event.is_set(): break
+                self._events.put(("candidate", (generation, candidate)))
+                codename = f"{family[candidate-1]} G{generation:02d}-{candidate:02d}"
+                result = self._evaluate(genome, generation, candidate, family[candidate-1], codename, parents[candidate-1])
+                if result is None: break
+                generation_results.append(result); episodes_completed += 1
+                self._events.put(("episode", (result, episodes_completed)))
+            if len(generation_results) != self.config.population_size: break
+            summary = self._summarize(generation, generation_results, self.config.kill_percentage)
+            generations_completed += 1; self._events.put(("generation", summary))
+            if generation < self.config.generation_limit:
+                population, family, parents = self._breed_named(generation_results, variation_rng, name_rng, self.config.kill_percentage, self.config.sensor_config, generation + 1)
+        status = "stopped" if self._stop_event.is_set() else "completed"
+        self._events.put(("finished", (status, episodes_completed, generations_completed)))
+
+    @staticmethod
+    def _new_genome(rng: random.Random, sensor_config: SensorConfig | None = None) -> PolicyGenome:
+        config = sensor_config if sensor_config is not None else SensorConfig()
+        n = rng.randint(config.min_rays, config.max_rays)
+        weights = (rng.uniform(.8, 3.5), rng.uniform(-.25, .25), *(rng.uniform(-.8,.8) for _ in range(n)), rng.uniform(-.8,.8), rng.uniform(-.5,.8), *(rng.uniform(-.35,.35) for _ in range(n)), rng.uniform(-.8,.8))
+        angles = tuple(sorted(rng.uniform(0.0, 2*pi) for _ in range(n)))
+        return PolicyGenome(tuple(weights), angles)
+
+    def _evaluate(self, genome: PolicyGenome | tuple[float, ...], generation: int, candidate: int, family_name: str | None = None, codename: str | None = None, parent_codes: tuple[str, ...] = ()) -> EpisodeResult | None:
+        if not isinstance(genome, PolicyGenome):
+            genome = PolicyGenome(tuple(genome), tuple(i*2*pi/12 for i in range(12)))
+        family_name = family_name or _FAMILIES[(candidate - 1) % len(_FAMILIES)]
+        codename = codename or f"{family_name} G{generation:02d}-{candidate:02d}"
+        policy = ReactivePolicy(genome, self.config.sensor_config)
+        episode = Episode(Scenario.SCRIPTED, policy=policy, fuel_config=self.config.fuel_config, map_definition=self.config.map_definition, sensor_config=self.config.sensor_config, step_limit=self.config.step_limit)
+        while not episode.terminal and episode.steps < episode.step_limit:
+            if self._stop_event.is_set(): return None
+            episode.step()
+        if not episode.terminal: episode.outcome = Outcome.TIMEOUT
+        if episode.outcome is Outcome.SUCCESS:
+            fitness = 2000.0 + (episode.step_limit - episode.steps) / episode.step_limit * 1000.0
+        else:
+            penalty = 100.0 if episode.outcome is Outcome.COLLISION else 150.0 if episode.outcome is Outcome.OUT_OF_FUEL else 0.0
+            fitness = max(0.0, episode.progress * 1000.0 - penalty)
+        return EpisodeResult(self.config.seed, generation, candidate, episode.outcome, episode.steps, episode.score, fitness, genome, tuple(episode.path), tuple(episode.path_steps), tuple(episode.path_headings), tuple(episode.path_fuel), episode.fuel, episode.fuel_consumed, episode.fuel_recharged, episode.fuel_config, episode.map_definition, self.config.sensor_config, episode.detector_fuel_consumed, family_name, codename, parent_codes, episode.step_limit)
+
+    @staticmethod
+    def _summarize(generation: int, results: list[EpisodeResult], kill_percentage: float = 95.0) -> GenerationSummary:
+        ordered = sorted(results, key=lambda result: result.fitness, reverse=True)
+        survivor_count = _survivor_count(len(results), kill_percentage)
+        values = sorted(result.fitness for result in results); middle = len(values)//2
+        median = values[middle] if len(values)%2 else (values[middle-1]+values[middle])/2
+        return GenerationSummary(generation, ordered[0].fitness, median, sum(r.outcome is Outcome.SUCCESS for r in results), sum(r.outcome is Outcome.COLLISION for r in results), sum(r.outcome is Outcome.OUT_OF_FUEL for r in results), sum(r.outcome is Outcome.TIMEOUT for r in results), sum(r.fuel_consumed for r in results)/len(results), sum(r.fuel_recharged for r in results)/len(results), sum(r.fuel_remaining for r in results)/len(results), ordered[0], tuple(r.candidate for r in ordered[:survivor_count]), kill_percentage, sum(len(r.genome.ray_angles) for r in results)/len(results), sum(r.detector_fuel_consumed for r in results)/len(results))
+
+    @staticmethod
+    def _breed(results: list[EpisodeResult], rng: random.Random, kill_percentage: float = 95.0, sensor_config: SensorConfig | None = None) -> list[PolicyGenome]:
+        config = sensor_config if sensor_config is not None else SensorConfig()
+        return TrainingRun._breed_named(results, rng, random.Random(0), kill_percentage, config, results[0].generation + 1)[0]
+
+    @staticmethod
+    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
+        ranked = sorted(results, key=lambda r:r.fitness, reverse=True)
+        survivors = ranked[:_survivor_count(len(ranked), kill_percentage)]
+        genomes = [r.genome for r in survivors]
+        families = [r.family_name for r in survivors]
+        parents: list[tuple[str,...]] = [(r.codename,) for r in survivors]
+        def select_parent():
+            return max(rng.sample(survivors, k=min(3,len(survivors))), key=lambda r:r.fitness)
+        while len(genomes) < len(results):
+            a, b = select_parent(), select_parent()
+            child = _crossbreed(a.genome, b.genome, rng, sensor_config)
+            genomes.append(child); families.append(a.family_name)
+            parents.append(tuple(dict.fromkeys((a.codename, b.codename))))
+        return genomes, families, parents
+
+
+def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: SensorConfig) -> PolicyGenome:
+    na, nb = len(a.ray_angles), len(b.ray_angles)
+    n = max(config.min_rays, min(config.max_rays, round((na+nb)/2)))
+    if rng.random() < 0.2:
+        n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1))))
+    # Keep each ray's angle and its steering/speed weights together through crossover.
+    def parts(genome):
+        count=len(genome.ray_angles); w=genome.weights
+        rays=[(angle,w[2+i],w[4+count+i]) for i,angle in enumerate(genome.ray_angles)]
+        return w[0], w[1], rays, w[2+count], w[3+count], w[4+2*count]
+    pa,pb=parts(a),parts(b)
+    def mix(x,y,lo=-4,hi=4,scale=.3):
+        v=(x if rng.random()<.5 else y)
+        if rng.random()<.18: v+=rng.gauss(0,scale)
+        return max(lo,min(hi,v))
+    available = pa[2] + pb[2]
+    rays=[]
+    while available and len(rays)<n:
+        ray=available.pop(rng.randrange(len(available)))
+        angle,turn_weight,speed_weight=ray
+        if rng.random()<.12: angle=(angle+rng.gauss(0,.18))%(2*pi)
+        rays.append((angle,mix(turn_weight,turn_weight),mix(speed_weight,speed_weight)))
+    while len(rays)<n:
+        rays.append((rng.uniform(0,2*pi),rng.uniform(-.8,.8),rng.uniform(-.35,.35)))
+    rays.sort(key=lambda ray: ray[0])
+    weights=(mix(pa[0],pb[0],.25,5),mix(pa[1],pb[1]),*(ray[1] for ray in rays),mix(pa[3],pb[3]),mix(pa[4],pb[4],-.5,.8),*(ray[2] for ray in rays),mix(pa[5],pb[5]))
+    return PolicyGenome(tuple(weights),tuple(ray[0] for ray in rays))
+
+
+def _survivor_count(population_size: int, kill_percentage: float) -> int:
+    if not isfinite(kill_percentage) or not 0.0 <= kill_percentage <= 99.0:
+        raise ValueError("kill_percentage must be finite and between 0 and 99")
+    if population_size < 1: raise ValueError("population must contain at least one result")
+    return max(1, ceil(population_size*(100-kill_percentage)/100))
