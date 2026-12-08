@@ -64,7 +64,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 **Acceptance:**
 
 - Population and generation counts accept any positive whole number without application maximums. Defaults remain population 16 and 8 generations. Each new run gets a fresh random seed unless a saved or custom seed is selected; the default episode limit is 900 simulation steps and is editable in Run settings > Evolution.
-- The evolved policy uses ray readings alone to choose steering and speed. Waypoints set the ordered course objective and fitness, not movement guidance; the policy does not receive waypoint direction or remaining fuel.
+- The evolved policy uses local ray readings, distinguishing visible goal platform from obstacles, to choose steering and speed. Policies receive no target vector, map coordinates, or fuel input. Intermediate route points remain for scripted demos and legacy replay.
 - The dashboard updates completed episodes and shows completed generations, best and median fitness trends, and per-generation goal/collision/out-of-fuel/timeout counts and distribution.
 - The dashboard can browse completed generations one by one, animate candidates sequentially at adjustable speed, and show the full population in a scrollable grid beside the enlarged map. Selecting a specimen highlights its path and evolved ray detectors while dimming other paths.
 - An All specimens mode animates the generation on one simulation clock. Selecting a grid card focuses that specimen at the current playback time and displays its fuel; All specimens restores the group view.
@@ -195,3 +195,9 @@ Deliver slices in order because each proves behavior needed by the next. Keep ea
 - A family composition bar identifies current-generation families with stable colors and counts.
 - Review generation opens a separate fitness-sorted specimen grid using actual eviction/protection decisions, and each card opens the detailed inspector.
 - Closing an inspector restores review position; pending generation summaries do not imply completed eviction decisions.
+
+## Goal and family learning extension
+
+- Render and ray-sense a passable goal platform; reward peak body-area overlap and finish when fully contained. Preserve historical recorded physics and fitness.
+- Enable stronger mutation by default, balance parent draws across surviving families, fix identical-parent detector crossover, and split substantially changed detector layouts into named/color family branches.
+- Add a purged-only review toggle and a 100% stacked family-share area chart to Fitness trends.

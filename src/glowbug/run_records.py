@@ -14,10 +14,12 @@ from .maps import map_from_dict, map_to_dict, validate_map
 from .simulation import FuelConfig, Outcome, SensorConfig
 from .training import ALGORITHM_VERSION, EpisodeResult, PolicyGenome, TrainingConfig
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 COURSE_VERSION = 1
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 LEGACY_ALGORITHM_VERSION = "glowbug-evolution-v1"
+WEIGHTED_ALGORITHM_VERSION = "glowbug-evolution-weighted-purge-v2"
+SUPPORTED_ALGORITHMS = (ALGORITHM_VERSION, WEIGHTED_ALGORITHM_VERSION, LEGACY_ALGORITHM_VERSION)
 MAX_FILE_BYTES = 128 * 1024 * 1024
 
 
@@ -67,6 +69,7 @@ def _config_dict(config: TrainingConfig) -> dict[str, Any]:
         "kill_percentage": config.kill_percentage, "mutation_percentage": config.mutation_percentage,
         "protect_top": getattr(config, "protect_top", 0),
         "evaluation_backend": getattr(config, "evaluation_backend", "cpu"),
+        "goal_platform_enabled": config.goal_platform_enabled,
         "fuel_config": {k: getattr(config.fuel_config, k) for k in FuelConfig.__dataclass_fields__},
         "sensor_config": {k: getattr(config.sensor_config, k) for k in SensorConfig.__dataclass_fields__},
         "map_definition": map_to_dict(config.map_definition),
@@ -76,8 +79,10 @@ def _config_dict(config: TrainingConfig) -> dict[str, Any]:
 def _config_from_dict(data: Any, config_version: int = CONFIG_VERSION) -> TrainingConfig:
     expected = {"seed", "population_size", "generation_limit", "step_limit", "kill_percentage",
                 "mutation_percentage", "evaluation_backend", "fuel_config", "sensor_config", "map_definition"}
-    if config_version == CONFIG_VERSION:
+    if config_version >= 2:
         expected.add("protect_top")
+    if config_version >= 3:
+        expected.add("goal_platform_enabled")
     if not isinstance(data, dict) or set(data) != expected:
         raise ValueError("invalid config fields")
     if not isinstance(data["fuel_config"], dict) or not isinstance(data["sensor_config"], dict):
@@ -97,6 +102,7 @@ def _config_from_dict(data: Any, config_version: int = CONFIG_VERSION) -> Traini
             kwargs["evaluation_backend"] = data["evaluation_backend"]
         if "protect_top" in TrainingConfig.__dataclass_fields__:
             kwargs["protect_top"] = _integer(data.get("protect_top", 0), "protect_top")
+        kwargs["goal_platform_enabled"] = data.get("goal_platform_enabled", False)
         return TrainingConfig(**kwargs)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid training config: {exc}") from exc
@@ -121,6 +127,8 @@ def _result_dict(r: EpisodeResult) -> dict[str, Any]:
         "evaluation_backend": getattr(r, "evaluation_backend", "cpu"),
         "action_trace": [list(a) for a in getattr(r, "action_trace", ())],
         "family_color": _family_color(r.family_name),
+        "goal_platform_enabled": r.goal_platform_enabled,
+        "peak_goal_overlap": r.peak_goal_overlap,
     }
 
 
@@ -145,8 +153,16 @@ def _result_from_dict(d: Any) -> EpisodeResult:
               "fuel_recharged", "fuel_config", "map_definition", "sensor_config", "detector_fuel_consumed",
               "family_name", "codename", "parent_codes", "step_limit", "baseline_action_seed",
               "fitness_version", "evaluation_backend", "action_trace", "family_color"}
-    if not isinstance(d, dict) or set(d) != fields:
+    if not isinstance(d, dict) or not fields <= set(d) or set(d) - fields - {"goal_platform_enabled", "peak_goal_overlap"}:
         raise ValueError("invalid episode result fields")
+    if d.get("fitness_version") == "ray-goal-overlap-v6" and not {"goal_platform_enabled", "peak_goal_overlap"} <= set(d):
+        raise ValueError("platform episodes require recorded platform settings and overlap")
+    enabled = d.get("goal_platform_enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("goal_platform_enabled must be boolean")
+    peak_overlap = _finite(d.get("peak_goal_overlap", 0.0), "peak_goal_overlap")
+    if not 0 <= peak_overlap <= 1 or (not enabled and peak_overlap):
+        raise ValueError("peak goal overlap must be a fraction for an enabled platform")
     for key in ("family_name", "codename", "evaluation_backend", "fitness_version"):
         if not isinstance(d[key], str) or not d[key]:
             raise ValueError(f"{key} must be a nonempty string")
@@ -220,7 +236,7 @@ def _result_from_dict(d: Any) -> EpisodeResult:
             map_definition=map_def, sensor_config=sensor,
             detector_fuel_consumed=fuel_values[3],
             family_name=d["family_name"], codename=d["codename"], parent_codes=tuple(parents), step_limit=_integer(d["step_limit"], "step_limit", 1),
-            baseline_action_seed=seed)
+            baseline_action_seed=seed, goal_platform_enabled=enabled, peak_goal_overlap=peak_overlap)
         result_fields = EpisodeResult.__dataclass_fields__
         if "fitness_version" in result_fields: kwargs["fitness_version"] = d["fitness_version"]
         if "evaluation_backend" in result_fields: kwargs["evaluation_backend"] = d["evaluation_backend"]
@@ -248,6 +264,8 @@ def _validated(record: RunRecord) -> RunRecord:
     if not isinstance(record.config, TrainingConfig): raise ValueError("config must be TrainingConfig")
     if record.algorithm_version == LEGACY_ALGORITHM_VERSION and record.config.protect_top:
         raise ValueError("legacy evolution records cannot claim protected contenders")
+    if record.algorithm_version != ALGORITHM_VERSION and record.config.goal_platform_enabled:
+        raise ValueError("legacy evolution records cannot claim the new goal platform")
     if not isinstance(record.results, Mapping) or set(record.results) != {"evolved", "random"}:
         raise ValueError("result groups do not match run kind")
     if record.kind == "training" and record.results["random"]:
@@ -255,7 +273,7 @@ def _validated(record: RunRecord) -> RunRecord:
     if getattr(record.config, "evaluation_backend", "cpu") not in ("cpu", "gpu"):
         raise ValueError("unsupported evaluation backend")
     if not isinstance(record.created_at, str): raise ValueError("created_at must be a string")
-    if record.algorithm_version not in (ALGORITHM_VERSION, LEGACY_ALGORITHM_VERSION): raise ValueError("unsupported algorithm version")
+    if record.algorithm_version not in SUPPORTED_ALGORITHMS: raise ValueError("unsupported algorithm version")
     try: datetime.fromisoformat(record.created_at.replace("Z", "+00:00"))
     except ValueError as exc: raise ValueError("created_at must be an ISO timestamp") from exc
     for group, values in record.results.items():
@@ -266,6 +284,8 @@ def _validated(record: RunRecord) -> RunRecord:
             if result.seed != record.config.seed or result.map_definition != record.config.map_definition: raise ValueError("result config does not match run config")
             if result.fuel_config != record.config.fuel_config or result.sensor_config != record.config.sensor_config or result.step_limit != record.config.step_limit:
                 raise ValueError("result settings do not match run config")
+            if result.goal_platform_enabled != record.config.goal_platform_enabled:
+                raise ValueError("result platform settings do not match run config")
             if result.generation > record.config.generation_limit or result.candidate > record.config.population_size:
                 raise ValueError("result identity exceeds run budget")
             if (group == "random") != (result.baseline_action_seed is not None):
@@ -312,7 +332,7 @@ def _batch_summary(results: tuple[EpisodeResult, ...]) -> dict[str, Any]:
 
 def _record_summaries(record, group, results):
     summaries = _summary(results)
-    if group != "evolved" or record.algorithm_version != ALGORITHM_VERSION:
+    if group != "evolved" or record.algorithm_version not in (ALGORITHM_VERSION, WEIGHTED_ALGORITHM_VERSION):
         return summaries
     # The independent purge stream and complete preceding generations make the
     # original selection reproducible without evaluating any policy again.
@@ -343,7 +363,8 @@ def record_from_dict(data: Any) -> RunRecord:
     course = _integer(data["course_version"], "course_version")
     config_version = _integer(data["config_version"], "config_version")
     algorithm = data["algorithm_version"]
-    supported = ((schema, config_version) == (SCHEMA_VERSION, CONFIG_VERSION) and algorithm in (ALGORITHM_VERSION, LEGACY_ALGORITHM_VERSION)
+    supported = ((schema, config_version) == (SCHEMA_VERSION, CONFIG_VERSION) and algorithm in SUPPORTED_ALGORITHMS
+                 or (schema, config_version) == (2, 2) and algorithm in (WEIGHTED_ALGORITHM_VERSION, LEGACY_ALGORITHM_VERSION)
                  or (schema, config_version, algorithm) == (1, 1, LEGACY_ALGORITHM_VERSION))
     if course != COURSE_VERSION or not supported:
         raise ValueError("unsupported run record, course, config, algorithm, or fitness version")
@@ -407,6 +428,8 @@ def verify_episode(result: EpisodeResult) -> None:
     expected_fitness = score_episode(ep, version=result.fitness_version)
     if ep.outcome is not result.outcome or ep.steps != result.steps or ep.score != result.progress_score or not math.isclose(expected_fitness, result.fitness, abs_tol=1e-8):
         raise ValueError("episode replay does not match saved outcome, steps, score, or fitness")
+    if not math.isclose(ep.peak_goal_overlap, result.peak_goal_overlap, abs_tol=1e-7):
+        raise ValueError("episode replay does not match saved platform overlap")
     path_tolerance = 1e-7 if result.evaluation_backend == "opencl" else 0.0
     same_path = len(ep.path) == len(result.path) and all(
         len(actual) == len(saved) and all(math.isclose(a, b, abs_tol=path_tolerance) for a, b in zip(actual, saved))

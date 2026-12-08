@@ -9,6 +9,7 @@ from typing import Protocol
 
 from .geometry import Course, RayResult, Rect, Vec2, shape_clearance
 from .maps import MapDefinition, default_map
+from .goal import PLATFORM_RADIUS, body_overlap, sensed_ray
 
 ARENA_WIDTH = 900
 ARENA_HEIGHT = 650
@@ -127,6 +128,7 @@ class Episode:
         sensor_config: SensorConfig | None = None,
         sensor_angles: tuple[float, ...] | None = None,
         step_limit: int | None = None,
+        goal_platform_enabled: bool | None = None,
     ) -> None:
         if step_limit is not None and (isinstance(step_limit, bool) or not isinstance(step_limit, int) or step_limit < 1):
             raise ValueError("step_limit must be a positive whole number")
@@ -140,11 +142,13 @@ class Episode:
         self.course = self.map_definition.course
         self.scenario = scenario
         self.policy = policy
+        self.goal_platform_enabled = (getattr(policy, "goal_platform_enabled", True) if goal_platform_enabled is None else goal_platform_enabled) and scenario is Scenario.SCRIPTED
         self.policy_generation = policy_generation
         self.policy_seed = policy_seed
         self.outcome = Outcome.RUNNING
         self.steps = 0
         self.position: Vec2 = self.map_definition.start
+        self.peak_goal_overlap = self.goal_overlap if self.goal_platform_enabled else 0.0
         self.heading = 0.0
         self.path: list[Vec2] = [self.position]
         self.path_steps: list[int] = [0]
@@ -197,7 +201,7 @@ class Episode:
             speed = max(0.0, min(AGENT_SPEED, speed))
             return ActionSnapshot(
                 label=f"Steer {steering:+.2f}",
-                target=target,
+                target=None if self.goal_platform_enabled else target,
                 heading=heading,
                 speed=speed,
                 steering=steering,
@@ -211,8 +215,14 @@ class Episode:
         )
 
     @property
+    def goal_overlap(self) -> float:
+        return body_overlap(self.position, self.map_definition.waypoints[-1], AGENT_RADIUS)
+
+    @property
     def progress(self) -> float:
         """Course-aware progress through this episode's fixed waypoint path."""
+        if self.goal_platform_enabled and self.policy is not None:
+            return self.goal_overlap
         if self.outcome is Outcome.SUCCESS:
             return 1.0
         if not self.waypoints:
@@ -259,6 +269,26 @@ class Episode:
             return
 
         self.steps += 1
+
+        if self.goal_platform_enabled and self.policy is not None:
+            # The pad is an objective, never a waypoint steering/snap target.
+            action = self.action
+            self.heading = action.heading
+            end = (self.position[0] + cos(self.heading) * action.speed * FIXED_STEP,
+                   self.position[1] + sin(self.heading) * action.speed * FIXED_STEP)
+            if not self.course.segment_is_clear(self.position, end, AGENT_RADIUS):
+                self.outcome = Outcome.COLLISION
+                return
+            moved = self._move_with_fuel(end, hypot(end[0] - self.position[0], end[1] - self.position[1]))
+            if moved:
+                self.position = end
+                if hypot(end[0] - self.path[-1][0], end[1] - self.path[-1][1]) >= 3.0:
+                    self.path.append(end)
+                    self._record_path_state()
+            self.peak_goal_overlap = max(self.peak_goal_overlap, self.goal_overlap)
+            if moved and hypot(self.position[0] - self.map_definition.waypoints[-1][0], self.position[1] - self.map_definition.waypoints[-1][1]) <= PLATFORM_RADIUS - AGENT_RADIUS:
+                self.outcome = Outcome.SUCCESS
+            return
 
         if self.scenario is Scenario.TIMEOUT:
             if not self._move_with_fuel(self.position, 0.0):
@@ -373,7 +403,8 @@ class Episode:
         return tuple(
             SensorReading(
                 angle=base + angle,
-                result=self.course.raycast(origin, base + angle, self.sensor_config.ray_length),
+                result=sensed_ray(self.course, origin, base + angle, self.sensor_config.ray_length,
+                                  self.map_definition.waypoints[-1] if self.goal_platform_enabled else None),
             )
             for angle in self.sensor_angles
         )
@@ -392,4 +423,5 @@ class Episode:
             sensor_config=self.sensor_config,
             sensor_angles=self.sensor_angles,
             step_limit=self.step_limit,
+            goal_platform_enabled=self.goal_platform_enabled,
         )

@@ -76,6 +76,7 @@ class ComparisonRun:
         population = [TrainingRun._new_genome(population_rng, config.sensor_config)
                       for _ in range(config.population_size)]
         families = [founder_family(index, name_rng) for index in range(1, config.population_size + 1)]
+        family_anchors = dict(zip(families, (genome.ray_angles for genome in population)))
         parents: list[tuple[str, ...]] = [() for _ in population]
         evaluator = TrainingRun(config)
         evaluator._stop_event = self._stop_event
@@ -104,5 +105,6 @@ class ComparisonRun:
                     generation_results, variation_rng, name_rng, config.kill_percentage,
                     config.sensor_config, generation + 1, config.mutation_percentage,
                     survivors,
+                    family_anchors,
                 )
         self._events.put(("finished", "stopped" if self._stop_event.is_set() else "completed"))

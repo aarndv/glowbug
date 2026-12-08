@@ -12,6 +12,7 @@ import pygame
 
 from .geometry import Circle, Polygon, Rect, shape_clearance, shape_vertices
 from .maps import MapDefinition, default_map, load_map, save_map, validate_map
+from .goal_drawing import draw_goal_platform
 
 BG = (20, 20, 21)
 PANEL = (27, 27, 29)
@@ -200,6 +201,8 @@ class MapEditor:
         brect = self._world_rect((bx, by, bworld, hworld))
         pygame.draw.rect(surface, (24, 24, 26), brect)
         pygame.draw.rect(surface, EDGE, brect, 2)
+        if self.draft.waypoints:
+            draw_goal_platform(surface, self._screen(self.draft.waypoints[-1]), self._canvas.width / self.draft.course.width)
         for index, (label, shape) in enumerate(self.draft.course.obstacles):
             color = AMBER if self.selected == ("shape", index) else OBSTACLE
             self._draw_shape(surface, shape, color)

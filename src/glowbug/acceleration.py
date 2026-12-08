@@ -110,10 +110,13 @@ def _evaluate_tile(runtime, config, genomes, generation, families, names, parent
         weights[i, 1:1+count] = genome.weights[1:1+count]
         weights[i, 33] = genome.weights[1+count]
         weights[i, 34:34+count] = genome.weights[2+count:]
-    ds = np.zeros((n, 9), np.float64)
+    ds = np.zeros((n, 10), np.float64)
     ds[:, :2] = config.map_definition.start
     ds[:, 3] = config.fuel_config.start_amount
     ds[:, 7:9] = config.map_definition.start
+    from .goal import body_overlap
+    if config.goal_platform_enabled:
+        ds[:, 9] = body_overlap(config.map_definition.start, config.map_definition.waypoints[-1], 12.0)
     ints = np.zeros((n, 3), np.int32)
     waypoints = np.array(config.map_definition.waypoints, np.float64).reshape(-1, 2)
     if not len(waypoints):
@@ -132,7 +135,7 @@ def _evaluate_tile(runtime, config, genomes, generation, families, names, parent
     bounds = cl.cltypes.make_double4(course.bounds.left, course.bounds.top, course.bounds.right, course.bounds.bottom)
     fuel, sensor = config.fuel_config, config.sensor_config
     kernel.set_args(bds, bis, *static, np.int32(len(obstacles)), bounds, bwps, np.int32(len(waypoints)),
-                    np.int32(config.step_limit), np.float64(fuel.capacity), np.float64(fuel.movement_cost),
+                    np.int32(config.step_limit), np.int32(config.goal_platform_enabled), np.float64(fuel.capacity), np.float64(fuel.movement_cost),
                     np.float64(fuel.recharge_multiplier), np.float64(fuel.charge_range), np.int32(fuel.recharge_at_walls),
                     np.float64(sensor.fuel_per_ray_second), np.float64(sensor.ray_length), np.int32(chunk_steps), bt, bn)
     paths = [[config.map_definition.start] for _ in genomes]
@@ -167,10 +170,11 @@ def _evaluate_tile(runtime, config, genomes, generation, families, names, parent
                 continue
             ep = Episode(Scenario.SCRIPTED, policy=ReactivePolicy(genomes[i], sensor),
                          fuel_config=fuel, map_definition=config.map_definition,
-                         sensor_config=sensor, step_limit=config.step_limit)
+                         sensor_config=sensor, step_limit=config.step_limit, goal_platform_enabled=config.goal_platform_enabled)
             ep.position = tuple(ds[i, :2]); ep.heading = float(ds[i, 2]); ep.fuel = float(ds[i, 3])
             ep.fuel_consumed = float(ds[i, 4]); ep.fuel_recharged = float(ds[i, 5])
             ep.detector_fuel_consumed = float(ds[i, 6])
+            ep.peak_goal_overlap = float(ds[i, 9])
             ep.steps, ep.waypoint_index = map(int, ints[i, :2])
             ep.outcome = outcomes[int(ints[i, 2])]
             ep.path, ep.path_steps, ep.path_headings, ep.path_fuel = paths[i], path_steps[i], headings[i], fuels[i]

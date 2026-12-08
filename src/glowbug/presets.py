@@ -10,7 +10,7 @@ from typing import Any
 
 from .seeds import default_seed_path
 from .simulation import FuelConfig, SensorConfig
-from .training import TrainingConfig
+from .training import DEFAULT_MUTATION_PERCENTAGE, TrainingConfig
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ class RunPreset:
     sensor_config: SensorConfig
     seed_mode: str = "random"
     seed: int = 0
-    mutation_percentage: float = 0.0
+    mutation_percentage: float = DEFAULT_MUTATION_PERCENTAGE
     evaluation_backend: str = "cpu"
     protect_top: int = 0
 

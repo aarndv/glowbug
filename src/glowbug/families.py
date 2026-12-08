@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import random
 import re
+from math import pi, sqrt
 
 
 _FOUNDER_WORDS = (
@@ -29,6 +30,31 @@ def specimen_name(family_name: str, generation: int, candidate: int,
     parent = re.search(r"\bG(\d+)-(\d+)", parent_codes[0]) if parent_codes else None
     branch = f" / P{parent[1]}-{parent[2]}" if parent else ""
     return f"{family} G{max(0, int(generation)):02d}-{max(0, int(candidate)):02d}{branch}"
+
+
+def similar_detectors(angles, reference):
+    """Keep a family close to its reference morphology, without angle drift."""
+    if len(angles) != len(reference):
+        return False
+    a, b = sorted(angles), sorted(reference)
+    n = len(a)
+    for offset in range(n):
+        differences = [abs((a[i] - b[(i + offset) % n] + pi) % (2*pi) - pi) for i in range(n)]
+        if max(differences, default=0) <= pi/12 and sqrt(sum(d*d for d in differences)/n) <= pi/22.5:
+            return True
+    return False
+
+
+def branch_family(family, generation, candidate):
+    return f"{family.partition(' / ')[0]} / R{generation}.{candidate:02d}"
+
+
+def short_family_name(family):
+    base, separator, branch = family.partition(" / ")
+    words = base.split()
+    if separator:
+        return f"{''.join(w[0] for w in words[:-1])}{words[-1]}/{branch}"
+    return f"{words[0][0]}. {words[-2]} {words[-1]}" if len(words) > 2 and words[-1].isdigit() else family
 
 
 def family_color(family_name: str) -> tuple[int, int, int]:

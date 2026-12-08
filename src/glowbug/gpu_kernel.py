@@ -19,22 +19,33 @@ int segment_clear_gpu(double2 a, double2 b, double radius, double4 bounds,
                       __global const double2 *verts);
 double bounds_exit_gpu(double2 o, double2 d, double4 bounds);
 
+double gb_goal_overlap(double2 pos, double2 goal) {
+    double d = hypot(pos.x-goal.x, pos.y-goal.y);
+    if (d >= 48.0) return 0.0;
+    if (d <= 24.0) return 1.0;
+    double a = acos(clamp((d*d+144.0-1296.0)/(24.0*d), -1.0, 1.0));
+    double b = acos(clamp((d*d+1296.0-144.0)/(72.0*d), -1.0, 1.0));
+    double lens = sqrt(fmax(0.0, (-d+48.0)*(d-24.0)*(d+24.0)*(d+48.0)));
+    return clamp((144.0*a+1296.0*b-0.5*lens)/(3.14159265358979323846*144.0), 0.0, 1.0);
+}
+
 __kernel void simulate_chunk(
     __global double *state, __global int *istate,
     __global const double *angles, __global const int *counts,
     __global const double *weights, __global const int *types,
     __global const double *geom, __global const int *vcounts,
     __global const double2 *verts, int nobs, double4 bounds,
-    __global const double2 *waypoints, int nwaypoints, int step_limit,
+    __global const double2 *waypoints, int nwaypoints, int step_limit, int goal_enabled,
     double capacity, double movement_cost, double recharge_multiplier,
     double charge_range, int recharge_at_walls, double sensing_cost,
     double ray_length, int chunk_steps, __global double *trace,
     __global int *written)
 {
     const int i = get_global_id(0);
-    const int s = i * 9;
+    const int s = i * 10;
     const int q = i * 3;
     const int n = counts[i];
+    double2 goal = waypoints[nwaypoints-1];
     int rows = 0;
     written[i] = 0;
     if (istate[q + 2] != 0) return;
@@ -61,8 +72,24 @@ __kernel void simulate_chunk(
                 double hit = ray_distance_gpu(pos, d, o, types, geom, vcounts, verts);
                 best = fmin(best, hit);
             }
+            int goal_seen = 0;
+            if (goal_enabled) {
+                double2 v = pos-goal;
+                double dist = INFINITY;
+                if (dot(v,v) <= 1296.0) dist = 0.0;
+                else {
+                    double b = 2.0*dot(v,d), c = dot(v,v)-1296.0;
+                    double disc = b*b-4.0*c;
+                    if (disc >= 0.0) {
+                        double root = sqrt(disc), a = (-b-root)/2.0, z = (-b+root)/2.0;
+                        dist = a >= 0.0 ? a : z >= 0.0 ? z : INFINITY;
+                    }
+                }
+                if (dist < best && dist <= ray_length) {best = dist; goal_seen = 1;}
+            }
             best = fmin(best, ray_length);
             double reading = clamp((ray_length - best) / ray_length, 0.0, 1.0);
+            if (goal_seen) reading = -reading;
             turn_signal += weights[i * 66 + 1 + r] * reading;
             speed_signal += weights[i * 66 + 34 + r] * reading;
         }
@@ -72,7 +99,7 @@ __kernel void simulate_chunk(
         double2 target = waypoints[wp];
         double2 delta = target - pos;
         double distance = hypot(delta.x, delta.y);
-        int arriving = distance <= 18.0;
+        int arriving = !goal_enabled && distance <= 18.0;
         double next_heading = arriving ? heading : heading + steering * 2.8 / 60.0;
         double2 dest;
         double travel;
@@ -151,6 +178,10 @@ __kernel void simulate_chunk(
             }
         }
         state[s] = dest.x; state[s + 1] = dest.y; state[s + 3] = fuel;
+        if (goal_enabled) {
+            state[s+9] = fmax(state[s+9], gb_goal_overlap(dest, goal));
+            if (istate[q+2] == 0 && hypot(dest.x-goal.x, dest.y-goal.y) <= 24.0) istate[q+2] = 1;
+        }
         if (path_record) { state[s + 7] = dest.x; state[s + 8] = dest.y; }
         __global double *t = trace + (i * chunk_steps + rows) * 8;
         t[0] = dest.x; t[1] = dest.y; t[2] = state[s + 2]; t[3] = fuel;

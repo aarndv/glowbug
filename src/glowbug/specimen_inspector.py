@@ -10,6 +10,8 @@ from .geometry import Circle, Polygon, Rect
 from .families import family_color
 from .simulation import Outcome
 from .training import EpisodeResult
+from .goal import GOAL_LABEL, sensed_ray
+from .goal_drawing import draw_goal_platform
 
 
 BG = (20, 20, 21)
@@ -188,6 +190,8 @@ class SpecimenInspector:
         b=course.bounds
         pygame.draw.rect(surface, (29, 29, 31), pygame.Rect(p((b.x,b.y)),(max(1,int(b.width*scale)),max(1,int(b.height*scale)))))
         pygame.draw.rect(surface, (78, 78, 82), pygame.Rect(p((b.x,b.y)),(max(1,int(b.width*scale)),max(1,int(b.height*scale)))), 2)
+        if result.goal_platform_enabled:
+            draw_goal_platform(surface, p(definition.waypoints[-1]), scale)
         for name,shape in course.obstacles:
             color=(96,105,104)
             if isinstance(shape,Rect): pygame.draw.rect(surface,color,pygame.Rect(p((shape.x,shape.y)),(max(1,int(shape.width*scale)),max(1,int(shape.height*scale)))))
@@ -202,10 +206,10 @@ class SpecimenInspector:
         pos, heading, fuel = current
         rays=[]
         for rel in result.genome.ray_angles:
-            hit=course.raycast(pos,heading+rel,result.sensor_config.ray_length)
+            hit=sensed_ray(course,pos,heading+rel,result.sensor_config.ray_length,definition.waypoints[-1] if result.goal_platform_enabled else None)
             rays.append(hit)
-            pygame.draw.line(surface,(203,157,77) if hit.hit else (113,124,119),p(pos),p(hit.end),1)
-            if hit.hit: pygame.draw.circle(surface,(239,191,100),p(hit.end),2)
+            pygame.draw.line(surface,(115,194,145) if hit.hit_label==GOAL_LABEL else (203,157,77) if hit.hit else (113,124,119),p(pos),p(hit.end),1)
+            if hit.hit: pygame.draw.circle(surface,(115,194,145) if hit.hit_label==GOAL_LABEL else (239,191,100),p(hit.end),2)
         center=p(pos); radius=max(7,int(12*scale))
         pygame.draw.circle(surface,identity_color,center,radius)
         pygame.draw.circle(surface,(44,48,47),center,radius,2)
@@ -238,13 +242,16 @@ class SpecimenInspector:
               ("Configuration",None),("Fuel config",f"start {r.fuel_config.start_amount:g}; capacity {r.fuel_config.capacity:g}; movement {r.fuel_config.movement_cost:g}; recharge ×{r.fuel_config.recharge_multiplier:g}; range {r.fuel_config.charge_range:g}; border walls {'on' if r.fuel_config.recharge_at_walls else 'off'}"),("Sensor config",f"length {r.sensor_config.ray_length:g}; allowed rays {r.sensor_config.min_rays}–{r.sensor_config.max_rays}; cost/ray/s {r.sensor_config.fuel_per_ray_second:g}"),("Parent codes",", ".join(r.parent_codes) or "None"),
               ("Ray readings · current heading",None)]
         for i,angle in enumerate(r.genome.ray_angles):
-            hit=r.map_definition.course.raycast(self._state()[0],self._state()[1]+angle,r.sensor_config.ray_length)
+            hit=sensed_ray(r.map_definition.course,self._state()[0],self._state()[1]+angle,r.sensor_config.ray_length,r.map_definition.waypoints[-1] if r.goal_platform_enabled else None)
             rows.append((f"Ray {i+1} · {angle*180/pi:.1f}° rel",f"{hit.hit_label or 'no hit'} · {hit.distance:.2f}px" if hit.hit else f"no hit · {r.sensor_config.ray_length:.2f}px"))
         rows.extend([("Policy weights",None)])
         backend=getattr(r,"evaluation_backend",None)
         fitness_version=getattr(r,"fitness_version",None)
         if backend is not None: rows.append(("Evaluation backend",str(backend)))
         if fitness_version is not None: rows.append(("Fitness version",str(fitness_version)))
+        if r.goal_platform_enabled:
+            fitness_row = next(i for i, row in enumerate(rows) if row[0] == "Fitness")
+            rows.insert(fitness_row + 1, ("Best body coverage on goal", f"{r.peak_goal_overlap:.1%}"))
         rows.extend((f"w{i}",f"{v:.6f}") for i,v in enumerate(r.genome.weights))
         surface.set_clip(rect.inflate(-12,-12))
         y=rect.y+12-self.detail_scroll
@@ -287,7 +294,7 @@ class SpecimenInspector:
     def _sensor_summary(self):
         pos,heading,_=self._state(); parts=[]
         for i,a in enumerate(self.result.genome.ray_angles):
-            hit=self.result.map_definition.course.raycast(pos,heading+a,self.result.sensor_config.ray_length)
+            hit=sensed_ray(self.result.map_definition.course,pos,heading+a,self.result.sensor_config.ray_length,self.result.map_definition.waypoints[-1] if self.result.goal_platform_enabled else None)
             parts.append(f"{i+1}: {hit.distance:.1f}px" if hit.hit else f"{i+1}: clear")
         return ", ".join(parts)
 

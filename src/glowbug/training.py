@@ -11,9 +11,11 @@ from threading import Event, Thread
 from .simulation import EPISODE_LIMIT, Episode, FuelConfig, Outcome, SENSOR_RANGE, Scenario, SensorConfig
 from .maps import MapDefinition, default_map
 from .fitness import FITNESS_VERSION, score_episode
-from .families import founder_family, specimen_name
+from .families import branch_family, founder_family, similar_detectors, specimen_name
+from .goal import GOAL_LABEL
 
-ALGORITHM_VERSION = "glowbug-evolution-weighted-purge-v2"
+ALGORITHM_VERSION = "glowbug-goal-morphology-v3"
+DEFAULT_MUTATION_PERCENTAGE = 20.0
 
 
 
@@ -36,11 +38,14 @@ class TrainingConfig:
     kill_percentage: float = 95.0
     sensor_config: SensorConfig = field(default_factory=SensorConfig)
     step_limit: int = EPISODE_LIMIT
-    mutation_percentage: float = 0.0
+    mutation_percentage: float = DEFAULT_MUTATION_PERCENTAGE
     evaluation_backend: str = "cpu"
     protect_top: int = 0
+    goal_platform_enabled: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.goal_platform_enabled, bool):
+            raise ValueError("goal_platform_enabled must be boolean")
         if self.evaluation_backend not in ("cpu", "gpu"):
             raise ValueError("Evaluation backend must be cpu or gpu")
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in (self.population_size, self.generation_limit)):
@@ -84,6 +89,8 @@ class EpisodeResult:
     fitness_version: str = FITNESS_VERSION
     evaluation_backend: str = "cpu"
     action_trace: tuple[tuple[float, float], ...] = ()
+    goal_platform_enabled: bool = True
+    peak_goal_overlap: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -139,10 +146,13 @@ class RandomMovementPolicy:
 def policy_for_result(result: EpisodeResult):
     """Create a policy reproducing the recorded episode, including random actions."""
     if result.action_trace:
-        return RecordedPolicy(result.action_trace, result.genome.ray_angles, result.sensor_config)
-    if result.baseline_action_seed is not None:
-        return RandomMovementPolicy(result.baseline_action_seed, result.genome.ray_angles)
-    return ReactivePolicy(result.genome, result.sensor_config)
+        policy = RecordedPolicy(result.action_trace, result.genome.ray_angles, result.sensor_config)
+    elif result.baseline_action_seed is not None:
+        policy = RandomMovementPolicy(result.baseline_action_seed, result.genome.ray_angles)
+    else:
+        policy = ReactivePolicy(result.genome, result.sensor_config)
+    policy.goal_platform_enabled = result.goal_platform_enabled
+    return policy
 
 
 class RecordedPolicy:
@@ -209,7 +219,7 @@ class ReactivePolicy:
     def act(self, readings) -> tuple[float, float]:
         n = len(self.ray_angles)
         proximity = [
-            max(0.0, min(1.0, (self.sensor_config.ray_length - reading.result.distance) / self.sensor_config.ray_length))
+            (-1.0 if reading.result.hit_label == GOAL_LABEL else 1.0) * max(0.0, min(1.0, (self.sensor_config.ray_length - reading.result.distance) / self.sensor_config.ray_length))
             if reading.result.distance is not None else 0.0
             for reading in readings
         ]
@@ -229,7 +239,7 @@ def evaluate_policy(config: TrainingConfig, policy, genome: PolicyGenome, genera
     """Run one policy through the shared simulator and fitness path."""
     episode = Episode(Scenario.SCRIPTED, policy=policy, fuel_config=config.fuel_config,
                       map_definition=config.map_definition, sensor_config=config.sensor_config,
-                      step_limit=config.step_limit)
+                      step_limit=config.step_limit, goal_platform_enabled=config.goal_platform_enabled)
     while not episode.terminal and episode.steps < episode.step_limit:
         if stop_event is not None and stop_event.is_set():
             return None
@@ -252,7 +262,8 @@ def result_from_episode(config, episode, genome, generation, candidate, family_n
                          episode.fuel_recharged, episode.fuel_config, episode.map_definition,
                          config.sensor_config, episode.detector_fuel_consumed, family_name,
                          codename, parent_codes, episode.step_limit, baseline_action_seed,
-                         fitness_version, evaluation_backend, tuple(action_trace))
+                         fitness_version, evaluation_backend, tuple(action_trace), episode.goal_platform_enabled,
+                         episode.peak_goal_overlap if episode.goal_platform_enabled else 0.0)
 
 
 def baseline_seed(seed: int) -> int:
@@ -299,6 +310,7 @@ class TrainingRun:
         name_rng = random.Random(self.config.seed ^ 0x5EEDC0DE)
         population = [self._new_genome(population_rng, self.config.sensor_config) for _ in range(self.config.population_size)]
         family = [founder_family(index, name_rng) for index in range(1, len(population) + 1)]
+        family_anchors = dict(zip(family, (genome.ray_angles for genome in population)))
         parents: list[tuple[str, ...]] = [() for _ in population]
         episodes_completed = generations_completed = 0
         self._events.put(("started", self.config))
@@ -319,6 +331,7 @@ class TrainingRun:
                     generation_results, variation_rng, name_rng, self.config.kill_percentage,
                     self.config.sensor_config, generation + 1, self.config.mutation_percentage,
                     survivors,
+                    family_anchors,
                 )
         status = "stopped" if self._stop_event.is_set() else "completed"
         self._events.put(("finished", (status, episodes_completed, generations_completed)))
@@ -391,7 +404,7 @@ class TrainingRun:
         return TrainingRun._breed_named(results, rng, random.Random(0), kill_percentage, config, results[0].generation + 1, mutation_percentage, survivor_candidates)[0]
 
     @staticmethod
-    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0, survivor_candidates: tuple[int, ...] | None = None) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
+    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0, survivor_candidates: tuple[int, ...] | None = None, family_anchors=None) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
         ranked = sorted(results, key=lambda r:r.fitness, reverse=True)
         if survivor_candidates is None:
             survivor_candidates = select_survivors(ranked, kill_percentage, 0, random.Random(0))
@@ -400,12 +413,24 @@ class TrainingRun:
         genomes = [r.genome for r in survivors]
         families = [r.family_name for r in survivors]
         parents: list[tuple[str,...]] = [(r.codename,) for r in survivors]
+        family_pools = {}
+        for specimen in survivors:
+            family_pools.setdefault(specimen.family_name, []).append(specimen)
+        pools = list(family_pools.values())
+        anchors = family_anchors if family_anchors is not None else {}
+        for specimen in results:
+            anchors.setdefault(specimen.family_name, specimen.genome.ray_angles)
         def select_parent():
-            return max(rng.sample(survivors, k=min(3,len(survivors))), key=lambda r:r.fitness)
+            pool = rng.choice(pools)
+            return max(rng.sample(pool, k=min(2, len(pool))), key=lambda r: r.fitness)
         while len(genomes) < len(results):
             a, b = select_parent(), select_parent()
             child = _crossbreed(a.genome, b.genome, rng, sensor_config, mutation_percentage)
-            genomes.append(child); families.append(a.family_name)
+            family = a.family_name
+            if not similar_detectors(child.ray_angles, anchors[family]):
+                family = branch_family(family, next_generation, len(genomes) + 1)
+                anchors[family] = child.ray_angles
+            genomes.append(child); families.append(family)
             parents.append(tuple(dict.fromkeys((a.codename, b.codename))))
         return genomes, families, parents
 
@@ -417,31 +442,44 @@ def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: Se
     na, nb = len(a.ray_angles), len(b.ray_angles)
     n = max(config.min_rays, min(config.max_rays, round((na+nb)/2)))
     if rng.random() < mutation_rate:
-        n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1))))
+        n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1)) * rng.randint(1, 3)))
     # Keep each ray's angle and its steering/speed weights together through crossover.
     def parts(genome):
         count=len(genome.ray_angles); w=genome.weights
         rays=[(angle,w[1+i],w[2+count+i]) for i,angle in enumerate(genome.ray_angles)]
         return w[0], rays, w[1+count]
     pa,pb=parts(a),parts(b)
-    def mix(x,y,lo=-4,hi=4,scale=.3):
+    def mix(x,y,lo=-4,hi=4,scale=.9):
         v = x if rng.random() < .5 else y
         if rng.random() < mutation_rate:
-            v += rng.gauss(0, scale)
+            v = rng.uniform(lo, hi) if rng.random() < .1 else v + rng.gauss(0, scale)
         return max(lo,min(hi,v))
 
     def mutate_angle(angle):
-        return (angle + rng.gauss(0, .18)) % (2*pi) if rng.random() < mutation_rate else angle
-    available = pa[1] + pb[1]
+        return (angle + rng.gauss(0, .6)) % (2*pi) if rng.random() < mutation_rate else angle
+    # Sampling a concatenated copy of identical layouts used to duplicate some
+    # detectors and drop others even with mutation disabled. Recombine each
+    # shared direction once; retain its policy weights as a matched trait.
+    if a == b:
+        available = list(pa[1])
+    else:
+        directions = {}
+        for ray in pa[1] + pb[1]:
+            if ray[0] not in directions or rng.random() < .5:
+                directions[ray[0]] = ray
+        available = list(directions.values())
     rays=[]
     while available and len(rays)<n:
         ray=available.pop(rng.randrange(len(available)))
         angle,turn_weight,speed_weight=ray
         rays.append((mutate_angle(angle), mix(turn_weight,turn_weight), mix(speed_weight,speed_weight)))
     while len(rays)<n:
-        rays.append((rng.uniform(0,2*pi),rng.uniform(-.8,.8),rng.uniform(-.35,.35)))
+        if mutation_rate == 0:
+            rays.append(rng.choice(pa[1] + pb[1]))
+        else:
+            rays.append((rng.uniform(0,2*pi),rng.uniform(-.8,.8),rng.uniform(-.35,.35)))
     rays.sort(key=lambda ray: ray[0])
-    weights=(mix(pa[0],pb[0]),*(ray[1] for ray in rays),mix(pa[2],pb[2],-.5,.8),*(ray[2] for ray in rays))
+    weights=(mix(pa[0],pb[0]),*(ray[1] for ray in rays),mix(pa[2],pb[2]),*(ray[2] for ray in rays))
     return PolicyGenome(tuple(weights),tuple(ray[0] for ray in rays))
 
 

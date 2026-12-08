@@ -31,6 +31,7 @@ from .simulation import (
     Scenario,
 )
 from .training import (
+    DEFAULT_MUTATION_PERCENTAGE,
     FITNESS_VERSION,
     EpisodeResult,
     GenerationSummary,
@@ -39,9 +40,12 @@ from .training import (
     policy_for_result,
 )
 from .comparison_ui import CompareViewState
-from .families import family_color
+from .families import family_color, short_family_name
 from .run_records_ui import RunRecordsView
 from .generation_review import GenerationReviewView
+from .goal import GOAL_LABEL, PLATFORM_RADIUS, sensed_ray
+from .goal_drawing import draw_goal_platform
+from .family_history import FamilyHistory
 
 INITIAL_SIZE = (1440, 900)
 HEADER_HEIGHT = 72
@@ -269,7 +273,7 @@ class TrainingViewState:
     map_definition: MapDefinition = field(default_factory=default_map)
     kill_percentage: float = 95.0
     protect_top: int = 0
-    mutation_percentage: float = 0.0
+    mutation_percentage: float = DEFAULT_MUTATION_PERCENTAGE
     step_limit: int = 900
     sensor_config: SensorConfig = SensorConfig()
     settings_section: str = "Evolution"
@@ -291,6 +295,8 @@ class TrainingViewState:
     preset_message: str = ""
     evaluation_backend: str = "cpu"
     backend_status: str = ""
+    family_history: FamilyHistory = field(default_factory=FamilyHistory)
+    show_family_trends: bool = True
 
     def __post_init__(self) -> None:
         if not self.seed_text:
@@ -425,6 +431,8 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
             items.append(("training", "replay"))
         items.append(("training", "seed_save"))
         items.append(("training", "view"))
+        if not training_state.population_view:
+            items.append(("training", "family_trends"))
         if training_state.population_view:
             items.extend(("training", key) for key in ("generation_previous", "generation_next", "agent_previous", "playback", "agent_next", "slower", "faster", "all_specimens", "review_generation"))
     elif page == "compare":
@@ -452,6 +460,7 @@ def _training_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "replay": pygame.Rect(left + 752, y, 120, 32),
         "fuel_settings": pygame.Rect(left + 884, y, 136, 32),
         "view": pygame.Rect(chart_right - 168, content.y + 318, 152, 32),
+        "family_trends": pygame.Rect(chart_right - 100, content.y + 308 + (content.height - 328) // 2 + 6, 84, 24),
     }
 
 
@@ -689,6 +698,8 @@ def _draw_course(
     # there is no decorative grid competing with either one.
     bounds = episode.course.bounds
     pygame.draw.rect(surface, EDGE_LIGHT, layout.rect(bounds.x, bounds.y, bounds.width, bounds.height), width=2)
+    if episode.goal_platform_enabled:
+        draw_goal_platform(surface, layout.point(episode.map_definition.waypoints[-1]), layout.world_scale)
 
     for _, obstacle in episode.course.obstacles:
         _draw_map_shape(surface, obstacle, layout.point, layout.world_scale)
@@ -696,7 +707,8 @@ def _draw_course(
     start_point = layout.point(episode.path[0])
     goal_point = layout.point(episode.waypoints[-1] if episode.waypoints else episode.map_definition.waypoints[-1])
     pygame.draw.circle(surface, SECONDARY, start_point, max(4, round(6 * layout.world_scale)), 2)
-    pygame.draw.circle(surface, AMBER, goal_point, max(8, round(10 * layout.world_scale)), 2)
+    if not episode.goal_platform_enabled:
+        pygame.draw.circle(surface, AMBER, goal_point, max(8, round(10 * layout.world_scale)), 2)
     _text(surface, "Start", (start_point[0] - 18, start_point[1] + 12), fonts["small"], SECONDARY)
     _text(surface, "Goal", (goal_point[0] - 16, goal_point[1] + 12), fonts["small"], AMBER)
 
@@ -708,7 +720,7 @@ def _draw_course(
     position = layout.point(episode.position)
     for reading in episode.sensors():
         end = layout.point(reading.result.end)
-        ray_color = AMBER if reading.result.hit else RAY_MISS
+        ray_color = GREEN if reading.result.hit_label == GOAL_LABEL else AMBER if reading.result.hit else RAY_MISS
         pygame.draw.line(surface, ray_color, position, end, 2 if reading.result.hit else 1)
         if reading.result.hit:
             pygame.draw.circle(surface, ray_color, end, max(2, round(3 * layout.world_scale)))
@@ -864,6 +876,9 @@ def _draw_inspector(
     else:
         _text(surface, "Stationary demo waits until its step limit.", (left, note_y), fonts["small"], TEXT)
         _text(surface, "Score stays at zero; it is not training fitness.", (left, note_y + 18), fonts["small"], SECONDARY)
+    if is_training_replay and episode.goal_platform_enabled:
+        pygame.draw.rect(surface, SURFACE, (left, note_y + 16, right - left, 20))
+        _text(surface, f"Goal coverage {episode.goal_overlap:.0%} | Best {episode.peak_goal_overlap:.0%}", (left, note_y + 18), fonts["small"], GREEN)
     fuel_label = f"Fuel · charging +{episode.charge_rate:.0f}/s" if episode.charge_rate > 0 else "Fuel"
     _text(surface, fuel_label, (left, note_y + 44), fonts["small"], GREEN if episode.charge_rate > 0 else SECONDARY)
     fuel_value = f"{episode.fuel:.1f}/{episode.fuel_config.capacity:g}"
@@ -1077,6 +1092,7 @@ def _start_training(state: TrainingViewState) -> None:
     state.population_scroll = 0
     state.family_scroll = 0
     state.generation_review = None
+    state.family_history = FamilyHistory()
     state.playback_position = 0
     state.playback_playing = True
     state.population_view = True
@@ -1434,6 +1450,8 @@ def _draw_population_map(
     course = definition.course
     bounds = course.bounds
     pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(round(ox + bounds.x * scale), round(oy + bounds.y * scale), round(bounds.width * scale), round(bounds.height * scale)), 1)
+    if not population or population[0].goal_platform_enabled:
+        draw_goal_platform(surface, point(definition.waypoints[-1]), scale)
     for _, obstacle in course.obstacles:
         _draw_map_shape(surface, obstacle, point, scale)
     pygame.draw.circle(surface, SECONDARY, point(definition.start), 4, 1)
@@ -1459,10 +1477,11 @@ def _draw_population_map(
         if focused:
             heading = specimen.path_headings[last_index]
             for ray_index in specimen.genome.ray_angles:
-                ray = specimen.map_definition.course.raycast(position, heading + ray_index, specimen.sensor_config.ray_length)
-                pygame.draw.line(surface, AMBER if ray.hit else RAY_MISS, point(position), point(ray.end), 2 if ray.hit else 1)
+                ray = sensed_ray(specimen.map_definition.course, position, heading + ray_index, specimen.sensor_config.ray_length,
+                                 specimen.map_definition.waypoints[-1] if specimen.goal_platform_enabled else None)
+                pygame.draw.line(surface, GREEN if ray.hit_label == GOAL_LABEL else AMBER if ray.hit else RAY_MISS, point(position), point(ray.end), 2 if ray.hit else 1)
                 if ray.hit:
-                    pygame.draw.circle(surface, AMBER, point(ray.end), 2)
+                    pygame.draw.circle(surface, GREEN if ray.hit_label == GOAL_LABEL else AMBER, point(ray.end), 2)
         center = point(position)
         radius = max(3, round(AGENT_RADIUS * scale))
         pygame.draw.circle(surface, BG, center, radius + 2)
@@ -1682,7 +1701,7 @@ def _draw_population_workspace(
         ended = state.playback_position >= item.steps
         dead = ended and item.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
         outcome_color = CORAL if dead else GREEN if ended and item.outcome is Outcome.SUCCESS else SECONDARY
-        codename = item.family_name
+        codename = short_family_name(item.family_name)
         while fonts["small"].size(codename)[0] > card.width - 48 and len(codename) > 5:
             codename = codename[:-4] + "..."
         _text(surface, codename, (card.x + 8, card.y + 6), fonts["small"], TEXT)
@@ -1949,7 +1968,12 @@ def _draw_training_page(
 
     fuel_rect = pygame.Rect(chart.x, chart.y + fitness_height, chart.width, chart.height - fitness_height)
     pygame.draw.line(surface, EDGE, (chart.x + 16, fuel_rect.y), (chart.right - 16, fuel_rect.y), 1)
-    _draw_generation_fuel(surface, fuel_rect, fonts, summaries)
+    if state.show_family_trends:
+        state.family_history.update(state.population_results or {}, summaries)
+        state.family_history.draw(surface, fuel_rect, fonts, mouse)
+    else:
+        _draw_generation_fuel(surface, fuel_rect, fonts, summaries)
+    _draw_control_button(surface, control_rects["family_trends"], "Show fuel" if state.show_family_trends else "Families", fonts, mouse, focus, "family_trends")
 
     _panel(surface, details, fill=RAISED, radius=8)
     _text(surface, "Latest generation", (details.x + 16, details.y + 14), fonts["section"])
@@ -2134,6 +2158,9 @@ def _run_app() -> None:
             training_state.generation_review = GenerationReviewView(
                 results, summary=summary, generation=generation
             )
+            focus = ("training", target)
+        elif target == "family_trends":
+            training_state.show_family_trends = not training_state.show_family_trends
             focus = ("training", target)
         elif target == "preset_name":
             training_state.editing_preset_name = True
@@ -2546,7 +2573,7 @@ def _run_app() -> None:
                         focus = ("training", "playback")
                     else:
                         selected_control = next(
-                            (key for key, rect in _training_rects(layout).items() if rect.collidepoint(event.pos)),
+                            (key for key, rect in _training_rects(layout).items() if rect.collidepoint(event.pos) and (key != "family_trends" or not training_state.population_view)),
                             None,
                         )
                         if training_state.population_view:
