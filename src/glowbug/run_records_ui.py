@@ -218,10 +218,11 @@ class RunRecordsView:
         for key, label in zip(self.ACTIONS, labels):
             enabled = key not in ("export", "replay", "verify") or (selected is not None and (key == "export" or selected[2] is not None) and (key != "verify" or not self.verifying))
             button_focus = ("training", key) if focus == ("runs", key) else None
-            app._draw_control_button(surface, rects[key], label, fonts, mouse, button_focus, key, enabled=enabled)
+            icon = "play" if key == "replay" else ("save" if key == "export" else None)
+            app._draw_control_button(surface, rects[key], label, fonts, mouse, button_focus, key, enabled=enabled, primary=(key == "replay"), icon=icon)
         left, middle = rects["records"], rects["outcomes"]
         for label, box in (("Records", left), ("Completed outcomes", middle)):
-            text(label, (box.x, box.y - 24))
+            text(label, (box.x, box.y - 26), app.TEXT, font="section")
             app._panel(surface, box, fill=app.RAISED, radius=8)
             if self.list_focus == ("records" if box is left else "outcomes"):
                 pygame.draw.rect(surface, app.EDGE_LIGHT, box, 1, border_radius=8)
@@ -235,7 +236,7 @@ class RunRecordsView:
             if index == self.selected_record:
                 pygame.draw.rect(surface, app.HOVER, (left.x + 4, y, left.width - 8, 34), border_radius=5)
             text(record.name, (left.x + 10, y + 3), app.TEXT, left.width - 20)
-            text(f"{record.kind.title()} | {sum(map(len, record.results.values()))} outcomes | {record.status}", (left.x + 10, y + 19), app.MUTED, left.width - 20)
+            text(f"{record.kind.title()} · {sum(map(len, record.results.values()))} outcomes · {record.status}", (left.x + 10, y + 19), app.MUTED, left.width - 20)
         surface.set_clip(middle.inflate(-8, -8))
         entries = self._entries()
         visible = max(1, (middle.height - 12) // 32)
@@ -246,8 +247,8 @@ class RunRecordsView:
             if index == self.selected_result:
                 pygame.draw.rect(surface, app.HOVER, (middle.x + 4, y, middle.width - 8, 28), border_radius=5)
             color = app.MUTED if group == "random" else family_color(result.family_name)
-            pygame.draw.rect(surface, color, (middle.x + 8, y + 5, 3, 18), border_radius=2)
-            text(f"{group.title()} | G{result.generation} #{result.candidate} | {result.outcome.value} | {result.fitness:.1f}", (middle.x + 18, y + 6), app.TEXT, middle.width - 28)
+            app._aa_circle(surface, color, (middle.x + 14, y + 14), 4)
+            text(f"{group.title()} · G{result.generation} #{result.candidate} · {result.outcome.value} · {result.fitness:.1f}", (middle.x + 26, y + 6), app.TEXT, middle.width - 36)
         surface.set_clip(clip)
         info_x = middle.right + 20
         width = r.right - 24 - info_x

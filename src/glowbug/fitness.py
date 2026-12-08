@@ -23,6 +23,8 @@ EXPLORATION_WEIGHT = 800.0
 DISPLACEMENT_WEIGHT = 100.0
 COLLISION_FACTOR = 0.85
 OUT_OF_FUEL_FACTOR = 0.90
+TIMEOUT_FACTOR = 0.92
+STAGNATION_MIN_FACTOR = 0.88
 SUCCESS_BASE = 2000.0
 SUCCESS_SPEED_WEIGHT = 1000.0
 
@@ -42,26 +44,35 @@ class FitnessBreakdown:
     goal_reward: float = 0.0
 
 
-def _path_points(episode: Episode) -> tuple[tuple[float, float], ...]:
-    points = list(episode.path)
-    if not points or points[-1] != episode.position:
-        points.append(episode.position)
-    return tuple(points)
+def _path_points_with_steps(episode: Episode) -> tuple[tuple[tuple[float, float], int], ...]:
+    steps_seq = getattr(episode, "path_steps", None)
+    if steps_seq and len(steps_seq) == len(episode.path):
+        items = list(zip(episode.path, steps_seq))
+    else:
+        items = [(point, idx) for idx, point in enumerate(episode.path)]
+    if not items or items[-1][0] != episode.position:
+        items.append((episode.position, episode.steps))
+    return tuple(items)
 
 
-def _coverage(episode: Episode) -> tuple[int, float]:
+def _coverage(episode: Episode) -> tuple[int, float, int]:
     bounds = episode.course.bounds
     cells: set[tuple[int, int]] = set()
-    for point in _path_points(episode):
+    last_discovery_step = 0
+    for point, step in _path_points_with_steps(episode):
         if any(shape_clearance(point, obstacle) < AGENT_RADIUS for _, obstacle in episode.course.obstacles):
             continue
         col = int((point[0] - bounds.left) // GRID_SIZE)
         row = int((point[1] - bounds.top) // GRID_SIZE)
-        cells.add((col, row))
+        cell = (col, row)
+        if cell not in cells:
+            cells.add(cell)
+            if len(cells) > 1:
+                last_discovery_step = int(step)
     arena_cells = max(1, int(bounds.width / GRID_SIZE) * int(bounds.height / GRID_SIZE))
     meaningful_cap = max(1, int(arena_cells * MAX_COVERAGE_FRACTION))
     # Occupying the spawn cell alone is not exploration.
-    return len(cells), min(1.0, max(0, len(cells) - 1) / meaningful_cap)
+    return len(cells), min(1.0, max(0, len(cells) - 1) / meaningful_cap), last_discovery_step
 
 
 def _v4(episode: Episode) -> float:
@@ -78,7 +89,7 @@ def fitness_breakdown(episode: Episode, version: str = FITNESS_VERSION) -> Fitne
         total = _v4(episode)
         return FitnessBreakdown(total, 0, 0.0, total, 0.0, 0.0, 0.0, 0.0, total if episode.outcome is Outcome.SUCCESS else 0.0)
 
-    unique_cells, coverage = _coverage(episode)
+    unique_cells, coverage, last_discovery_step = _coverage(episode)
     arena_diagonal = hypot(episode.course.bounds.width, episode.course.bounds.height)
     displacement_fraction = min(1.0, hypot(episode.position[0] - episode.path[0][0], episode.position[1] - episode.path[0][1]) / (arena_diagonal * 0.35))
     useful_movement = max(coverage, displacement_fraction)
@@ -91,10 +102,19 @@ def fitness_breakdown(episode: Episode, version: str = FITNESS_VERSION) -> Fitne
     displacement = DISPLACEMENT_WEIGHT * displacement_fraction
     # Time alive, unused fuel and repeated charging are not rewards. Survival
     # helps only by letting an agent discover additional space. Multiplicative
-    # failure costs preserve distinctions between early unsuccessful attempts.
+    # failure costs and a mild tail-stagnation discount gently discourage
+    # endless safe looping without constraining exploration paths.
     raw = exploration + displacement
-    factor = COLLISION_FACTOR if episode.outcome is Outcome.COLLISION else OUT_OF_FUEL_FACTOR if episode.outcome is Outcome.OUT_OF_FUEL else 1.0
-    penalty = raw * (1.0 - factor)
+    factor = (
+        COLLISION_FACTOR if episode.outcome is Outcome.COLLISION
+        else OUT_OF_FUEL_FACTOR if episode.outcome is Outcome.OUT_OF_FUEL
+        else TIMEOUT_FACTOR if episode.outcome is Outcome.TIMEOUT
+        else 1.0
+    )
+    stagnant_fraction = max(0.0, min(1.0, (episode.steps - last_discovery_step) / episode.steps)) if episode.steps > 0 else 0.0
+    stagnation_factor = 1.0 - (1.0 - STAGNATION_MIN_FACTOR) * stagnant_fraction
+    combined_factor = factor * stagnation_factor
+    penalty = raw * (1.0 - combined_factor)
     total = max(0.0, min(999.0, raw - penalty))
     if version == FITNESS_VERSION:
         overlap = max(0.0, min(1.0, getattr(episode, "peak_goal_overlap", 0.0)))

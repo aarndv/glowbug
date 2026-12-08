@@ -83,18 +83,24 @@ double shape_clearance_gpu(double2 p, int o, __global const int *types,
 inline double gb_ray_rect(double2 o, double2 d, double l, double t,
                           double r, double b) {
     double near_t = -INFINITY, far_t = INFINITY;
-    for (int axis = 0; axis < 2; ++axis) {
-        double origin = axis == 0 ? o.x : o.y;
-        double dir = axis == 0 ? d.x : d.y;
-        double lo = axis == 0 ? l : t, hi = axis == 0 ? r : b;
-        if (fabs(dir) < 1e-10) {
-            if (origin < lo || origin > hi) return INFINITY;
-            continue;
-        }
-        double first = (lo - origin) / dir, last = (hi - origin) / dir;
-        if (first > last) { double tmp = first; first = last; last = tmp; }
-        near_t = gb_max(near_t, first);
-        far_t = gb_min(far_t, last);
+    if (fabs(d.x) < 1e-10) {
+        if (o.x < l || o.x > r) return INFINITY;
+    } else {
+        double inv_x = 1.0 / d.x;
+        double t1 = (l - o.x) * inv_x;
+        double t2 = (r - o.x) * inv_x;
+        near_t = gb_max(near_t, gb_min(t1, t2));
+        far_t = gb_min(far_t, gb_max(t1, t2));
+        if (near_t > far_t) return INFINITY;
+    }
+    if (fabs(d.y) < 1e-10) {
+        if (o.y < t || o.y > b) return INFINITY;
+    } else {
+        double inv_y = 1.0 / d.y;
+        double t1 = (t - o.y) * inv_y;
+        double t2 = (b - o.y) * inv_y;
+        near_t = gb_max(near_t, gb_min(t1, t2));
+        far_t = gb_min(far_t, gb_max(t1, t2));
         if (near_t > far_t) return INFINITY;
     }
     if (near_t >= 0.0) return near_t;
@@ -190,9 +196,25 @@ int segment_clear_gpu(double2 a, double2 b, double radius, double4 bounds,
         a.y < bounds.y + radius || a.y > bounds.w - radius ||
         b.x < bounds.x + radius || b.x > bounds.z - radius ||
         b.y < bounds.y + radius || b.y > bounds.w - radius) return 0;
-    for (int o = 0; o < nobs; ++o)
+    double seg_min_x = gb_min(a.x, b.x) - radius;
+    double seg_max_x = gb_max(a.x, b.x) + radius;
+    double seg_min_y = gb_min(a.y, b.y) - radius;
+    double seg_max_y = gb_max(a.y, b.y) + radius;
+    for (int o = 0; o < nobs; ++o) {
+        int type = types[o];
+        if (type == 1) {
+            double l = geom[4 * o], t = geom[4 * o + 1];
+            double r = geom[4 * o + 2], bot = geom[4 * o + 3];
+            if (seg_max_x < l || seg_min_x > r || seg_max_y < t || seg_min_y > bot)
+                continue;
+        } else if (type == 2) {
+            double cx = geom[4 * o], cy = geom[4 * o + 1], cr = geom[4 * o + 2];
+            if (seg_max_x < cx - cr || seg_min_x > cx + cr || seg_max_y < cy - cr || seg_min_y > cy + cr)
+                continue;
+        }
         if (gb_segment_shape_distance(a, b, o, types, geom, vcounts, verts) <= radius)
             return 0;
+    }
     return 1;
 }
 

@@ -417,14 +417,21 @@ class TrainingRun:
         for specimen in survivors:
             family_pools.setdefault(specimen.family_name, []).append(specimen)
         pools = list(family_pools.values())
+        pool_weights = [max(1e-3, max(r.fitness for r in pool)) for pool in pools]
         anchors = family_anchors if family_anchors is not None else {}
         for specimen in results:
             anchors.setdefault(specimen.family_name, specimen.genome.ray_angles)
-        def select_parent():
-            pool = rng.choice(pools)
+        def pick_from(pool):
             return max(rng.sample(pool, k=min(2, len(pool))), key=lambda r: r.fitness)
+        def pick_pool():
+            return rng.choices(pools, weights=pool_weights, k=1)[0]
         while len(genomes) < len(results):
-            a, b = select_parent(), select_parent()
+            pool_a = pick_pool()
+            a = pick_from(pool_a)
+            # Prefer intra-family breeding (75%) to preserve compatible ray layouts,
+            # while keeping 25% cross-family crossover for exploration.
+            pool_b = pool_a if rng.random() < 0.75 else pick_pool()
+            b = pick_from(pool_b)
             child = _crossbreed(a.genome, b.genome, rng, sensor_config, mutation_percentage)
             family = a.family_name
             if not similar_detectors(child.ray_angles, anchors[family]):
@@ -442,21 +449,21 @@ def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: Se
     na, nb = len(a.ray_angles), len(b.ray_angles)
     n = max(config.min_rays, min(config.max_rays, round((na+nb)/2)))
     if rng.random() < mutation_rate:
-        n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1)) * rng.randint(1, 3)))
+        n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1))))
     # Keep each ray's angle and its steering/speed weights together through crossover.
     def parts(genome):
         count=len(genome.ray_angles); w=genome.weights
         rays=[(angle,w[1+i],w[2+count+i]) for i,angle in enumerate(genome.ray_angles)]
         return w[0], rays, w[1+count]
     pa,pb=parts(a),parts(b)
-    def mix(x,y,lo=-4,hi=4,scale=.9):
+    def mix(x,y,lo=-4,hi=4,scale=.35):
         v = x if rng.random() < .5 else y
         if rng.random() < mutation_rate:
-            v = rng.uniform(lo, hi) if rng.random() < .1 else v + rng.gauss(0, scale)
+            v = rng.uniform(lo, hi) if rng.random() < .05 else v + rng.gauss(0, scale)
         return max(lo,min(hi,v))
 
     def mutate_angle(angle):
-        return (angle + rng.gauss(0, .6)) % (2*pi) if rng.random() < mutation_rate else angle
+        return (angle + rng.gauss(0, .25)) % (2*pi) if rng.random() < mutation_rate else angle
     # Sampling a concatenated copy of identical layouts used to duplicate some
     # detectors and drop others even with mutation disabled. Recombine each
     # shared direction once; retain its policy weights as a matched trait.

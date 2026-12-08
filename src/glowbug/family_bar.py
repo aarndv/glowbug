@@ -8,9 +8,9 @@ from math import floor
 import pygame
 
 from .families import family_color
-BG = (20, 20, 21)
-EDGE = (58, 58, 61)
-TEXT = (237, 237, 237)
+BG = (14, 16, 19)
+EDGE = (45, 51, 61)
+TEXT = (240, 242, 245)
 
 
 def _segment_widths(counts: list[int], width: int) -> list[int]:
@@ -55,7 +55,8 @@ def draw_family_bar(
     visible = entries[scroll:scroll + page_size]
     widths = _segment_widths([count for _, count in visible], rect.width)
     left = rect.x
-    font = pygame.font.SysFont("segoeui", 10)
+    from .app import _font
+    font = _font(10.5)
     hovered = None
     for (name, count), width in zip(visible, widths):
         segment = pygame.Rect(left, rect.y, width, rect.height)
@@ -69,12 +70,12 @@ def draw_family_bar(
     pygame.draw.rect(surface, EDGE, rect, width=1, border_radius=5)
     if hovered is not None:
         segment, name, count = hovered
-        tooltip_font = pygame.font.SysFont("segoeui", 12)
-        label = f"{name} | {count} specimens | {count / total:.1%}"
+        tooltip_font = _font(12)
+        label = f"{name} · {count} specimens · {count / total:.1%}"
         image = tooltip_font.render(label, True, TEXT)
         tooltip = pygame.Rect(mouse[0] + 12, rect.y - image.get_height() - 18, image.get_width() + 16, image.get_height() + 12)
         tooltip.clamp_ip(surface.get_rect())
-        pygame.draw.rect(surface, (37, 37, 40), tooltip, border_radius=5)
-        pygame.draw.rect(surface, EDGE, tooltip, 1, border_radius=5)
+        pygame.draw.rect(surface, (29, 33, 40), tooltip, border_radius=6)
+        pygame.draw.rect(surface, EDGE, tooltip, 1, border_radius=6)
         surface.blit(image, (tooltip.x + 8, tooltip.y + 6))
     return (scroll, min(len(entries), scroll + len(visible)))

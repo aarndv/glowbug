@@ -14,17 +14,17 @@ from .geometry import Circle, Polygon, Rect, shape_clearance, shape_vertices
 from .maps import MapDefinition, default_map, load_map, save_map, validate_map
 from .goal_drawing import draw_goal_platform
 
-BG = (20, 20, 21)
-PANEL = (27, 27, 29)
-RAISED = (37, 37, 40)
-HOVER = (46, 46, 49)
-EDGE = (58, 58, 61)
-TEXT = (237, 237, 237)
-SECONDARY = (190, 190, 193)
-MUTED = (148, 148, 152)
-AMBER = (255, 195, 84)
-OBSTACLE = (91, 91, 96)
-ROUTE = (255, 195, 84)
+BG = (14, 16, 19)
+PANEL = (21, 24, 29)
+RAISED = (29, 33, 40)
+HOVER = (38, 43, 52)
+EDGE = (45, 51, 61)
+TEXT = (240, 242, 245)
+SECONDARY = (172, 180, 192)
+MUTED = (122, 131, 145)
+AMBER = (245, 185, 66)
+OBSTACLE = (78, 85, 98)
+ROUTE = (245, 185, 66)
 AGENT_RADIUS = 12
 
 

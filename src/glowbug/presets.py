@@ -1,7 +1,8 @@
 """Persistent named run settings."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ class RunPreset:
     mutation_percentage: float = DEFAULT_MUTATION_PERCENTAGE
     evaluation_backend: str = "cpu"
     protect_top: int = 0
+    saved_at: str = ""
 
 
 def default_preset_path() -> Path:
@@ -37,7 +39,7 @@ def default_preset_path() -> Path:
 _TOP_FIELDS = {"version", "presets"}
 _PRESET_FIELDS = {
     "name", "population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage",
-    "fuel_config", "sensor_config", "seed_mode", "seed", "evaluation_backend", "protect_top",
+    "fuel_config", "sensor_config", "seed_mode", "seed", "evaluation_backend", "protect_top", "saved_at",
 }
 
 
@@ -56,6 +58,10 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
         raise ValueError("fuel_config must be a FuelConfig")
     if not isinstance(preset.sensor_config, SensorConfig):
         raise ValueError("sensor_config must be a SensorConfig")
+    if not isinstance(preset.saved_at, str):
+        raise ValueError("saved_at must be a string")
+    if "\r" in preset.saved_at or "\n" in preset.saved_at:
+        raise ValueError("saved_at must fit on one line")
     try:
         TrainingConfig(
             seed=preset.seed,
@@ -79,6 +85,7 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
         seed_mode=preset.seed_mode, seed=preset.seed,
         evaluation_backend=preset.evaluation_backend,
         protect_top=preset.protect_top,
+        saved_at=preset.saved_at.strip(),
     )
 
 
@@ -86,7 +93,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
     label = f"preset {index}"
     if not isinstance(record, dict):
         raise ValueError(f"{label} must be an object")
-    missing = (_PRESET_FIELDS - {"mutation_percentage", "evaluation_backend", "protect_top"}) - record.keys()
+    missing = (_PRESET_FIELDS - {"mutation_percentage", "evaluation_backend", "protect_top", "saved_at"}) - record.keys()
     extra = record.keys() - _PRESET_FIELDS
     if missing or extra:
         details = []
@@ -122,6 +129,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
             evaluation_backend=record.get("evaluation_backend", "cpu"),
             seed_mode=record["seed_mode"], seed=record["seed"],
             protect_top=record.get("protect_top", 0),
+            saved_at=record.get("saved_at", ""),
         )
         return _valid_preset(preset)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -156,6 +164,8 @@ def load_presets(path: str | Path | None = None) -> list[RunPreset]:
 
 def save_preset(preset: RunPreset, path: str | Path | None = None) -> RunPreset:
     saved = _valid_preset(preset)
+    if not saved.saved_at:
+        saved = replace(saved, saved_at=date.today().isoformat())
     destination = Path(path) if path is not None else default_preset_path()
     entries = load_presets(destination)
     folded = saved.name.casefold()
@@ -166,6 +176,7 @@ def save_preset(preset: RunPreset, path: str | Path | None = None) -> RunPreset:
         "presets": [
             {
                 "name": entry.name,
+                "saved_at": entry.saved_at,
                 "population_size": entry.population_size,
                 "generation_limit": entry.generation_limit,
                 "step_limit": entry.step_limit,

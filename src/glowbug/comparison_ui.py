@@ -139,9 +139,12 @@ class CompareViewState:
         text(seeds, (x, y + 56), app.MUTED)
         text(self.detail, (x, y + 78), app.AMBER if self.active else app.SECONDARY)
         rects = self._rects(layout)
-        for key, label in (("start", "Start new batch"), ("stop", "Stop batch")):
+        for key, label, icon in (("start", "Start new batch", "play"), ("stop", "Stop batch", "stop")):
             enabled = (key == "start" and not self.active) or (key == "stop" and self.active)
-            self._button(surface, rects[key], label, fonts["small"], mouse, enabled, focus, key, app)
+            self._button(
+                surface, rects[key], label, fonts["micro"] if key == "start" else fonts["small"],
+                mouse, enabled, focus, key, app, primary=(key == "start"), danger=(key == "stop"), icon=icon,
+            )
         if cfg:
             fuel, detectors = cfg.fuel_config, cfg.sensor_config
             text(f"Fuel {fuel.start_amount:g}/{fuel.capacity:g} | {fuel.movement_cost:g}/px | recharge x{fuel.recharge_multiplier:g}, {fuel.charge_range:g}px | walls {'on' if fuel.recharge_at_walls else 'off'}",
@@ -196,7 +199,7 @@ class CompareViewState:
                 text(value, (detail_x, list_rect.y + 30 + i * 22), width=detail_width)
         else:
             text("Completed outcomes remain available after Stop.", (detail_x, list_rect.y + 4), width=detail_width)
-        self._button(surface, rects["replay"], "Replay selected", fonts["small"], mouse, bool(vals), focus, "replay", app)
+        self._button(surface, rects["replay"], "Replay selected", fonts["small"], mouse, bool(vals), focus, "replay", app, primary=bool(vals), icon="play")
         text("Rates use completed episodes. Single episodes are samples; results describe this map and configuration.", (x, r.bottom - 32), app.MUTED)
 
     def _summary(self, group):
@@ -205,7 +208,29 @@ class CompareViewState:
         return {"completed": f"{s.completed}", "success": "—" if s.success_count is None else f"{s.success_count} / {s.success_rate:.0%}", "fitness": "—" if s.best_fitness is None else f"{s.best_fitness:.1f} / {s.median_fitness:.1f}", "steps": "—" if s.mean_steps_to_goal is None else f"{s.mean_steps_to_goal:.1f}", "failures": "—" if s.collision_count is None else f"{s.collision_count} / {s.out_of_fuel_count} / {s.timeout_count}"}
 
     @staticmethod
-    def _button(surface, rect, label, font, mouse, enabled, focus, key, app, selected=False):
-        pygame.draw.rect(surface, app.HOVER if selected or (enabled and rect.collidepoint(mouse)) else app.RAISED, rect, border_radius=7)
-        pygame.draw.rect(surface, app.AMBER if focus == ("compare", key) else app.EDGE, rect, 2 if focus == ("compare", key) else 1, border_radius=7)
-        app._text(surface, label, (rect.x + 10, rect.y + 8), font, app.TEXT if enabled else app.QUIET)
+    def _button(surface, rect, label, font, mouse, enabled, focus, key, app, selected=False, primary=False, danger=False, icon=None):
+        hovering = enabled and rect.collidepoint(mouse)
+        if not enabled:
+            fill, border, ink = app.SURFACE, app.EDGE, app.QUIET
+        elif primary:
+            fill = (255, 200, 92) if hovering else app.AMBER
+            border, ink = fill, app.BG
+        elif danger:
+            fill = (82, 38, 42) if hovering else app.CORAL_DARK
+            border, ink = app.CORAL, app.TEXT
+        elif selected:
+            fill, border, ink = app.AMBER_DARK, app.AMBER, app.TEXT
+        else:
+            fill = app.HOVER if hovering else app.RAISED
+            border = app.EDGE_LIGHT if hovering else app.EDGE
+            ink = app.TEXT if hovering else app.SECONDARY
+        pygame.draw.rect(surface, fill, rect, border_radius=8)
+        pygame.draw.rect(surface, border, rect, 1, border_radius=8)
+        if icon:
+            img = font.render(label, True, ink)
+            total_w = 14 + 6 + img.get_width()
+            sx = rect.centerx - total_w // 2
+            app._draw_icon(surface, icon, (sx + 7, rect.centery), ink)
+            surface.blit(img, (sx + 20, rect.centery - img.get_height() // 2))
+        else:
+            app._center_text(surface, label, rect, font, ink)
