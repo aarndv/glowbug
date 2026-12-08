@@ -64,7 +64,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 **Acceptance:**
 
 - Population and generation counts accept any positive whole number without application maximums. Defaults remain population 16 and 8 generations. Each new run gets a fresh random seed unless a saved or custom seed is selected; the default episode limit is 900 simulation steps and is editable in Run settings > Evolution.
-- The evolved policy uses ray readings, target heading error, and normalized remaining fuel to choose steering and speed while navigating the fixed waypoint course.
+- The evolved policy uses ray readings alone to choose steering and speed. Waypoints set the ordered course objective and fitness, not movement guidance; the policy does not receive waypoint direction or remaining fuel.
 - The dashboard updates completed episodes and shows completed generations, best and median fitness trends, and per-generation goal/collision/out-of-fuel/timeout counts and distribution.
 - The dashboard can browse completed generations one by one, animate candidates sequentially at adjustable speed, and show the full population in a scrollable grid beside the enlarged map. Selecting a specimen highlights its path and evolved ray detectors while dimming other paths.
 - An All specimens mode animates the generation on one simulation clock. Selecting a grid card focuses that specimen at the current playback time and displays its fuel; All specimens restores the group view.
@@ -72,7 +72,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - The grid reports each specimen's alive/dead outcome; collisions and fuel depletion kill a specimen. After generation playback, it marks retained parents and culled candidates using the configured cull percentage (default 95%; at least one parent).
 - Each specimen starts with 100 fuel, spends 0.025 fuel per pixel moved, and recharges inside 90 px of an obstacle surface without contact. Charging rises linearly to 30 fuel per second at zero clearance. The map shows the selected specimen's fuel during playback.
 - Run settings configure starting amount, capacity, movement cost per pixel, recharge multiplier, and charging range before a run. Defaults preserve the values above. Reducing capacity also caps starting fuel. Replays preserve the run's configuration; selection shows a fixed fuel amount/capacity gauge and recharge rate above the map.
-- The deterministic evaluator uses `route-progress-detectors-v3`: successes outrank unfinished episodes, faster successes rank higher, and collisions and fuel depletion use explicit penalties.
+- The deterministic evaluator uses `ray-only-route-progress-v4`: specimens steer and set speed from ray readings only. Map waypoints define the ordered route and fitness but are not movement inputs. Successes outrank unfinished episodes, faster successes rank higher, and collisions and fuel depletion use explicit penalties.
 - A visitor can replay the best completed policy in the course view with its rays, path, actions, and state visible.
 - Stopping retains every completed episode and the last complete generation; an interrupted episode is not counted as complete.
 - Run settings > Evolution includes an uncapped positive Step limit. The chosen limit is stored with each specimen and preserved for replay; reaching it produces timeout even if fuel remains.

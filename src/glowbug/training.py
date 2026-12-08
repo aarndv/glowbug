@@ -11,7 +11,7 @@ from threading import Event, Thread
 from .simulation import EPISODE_LIMIT, Episode, FuelConfig, Outcome, SENSOR_RANGE, Scenario, SensorConfig
 from .maps import MapDefinition, default_map
 
-FITNESS_VERSION = "route-progress-detectors-v3"
+FITNESS_VERSION = "ray-only-route-progress-v4"
 _FAMILIES = ("Copper Moth", "Glass Mantis", "Amber Wasp", "Cobalt Beetle", "Moss Cicada", "Silver Firefly", "Ochre Cricket", "Indigo Lacewing")
 
 
@@ -91,23 +91,23 @@ class GenerationSummary:
 
 
 class ReactivePolicy:
-    """Linear steering/speed policy whose sensor directions evolve with its weights."""
+    """Linear steering/speed policy driven only by its evolved ray readings."""
 
     def __init__(self, genome: PolicyGenome | tuple[float, ...], sensor_config: SensorConfig | None = None) -> None:
-        # Accept the old fixed 29-value form for callers constructing policies directly.
+        # Accept a fixed 12-ray weight tuple for callers constructing policies directly.
         if not isinstance(genome, PolicyGenome):
             n = 12
-            if len(genome) != 2 * n + 5:
-                raise ValueError(f"Expected {2*n+5} policy values, got {len(genome)}")
+            if len(genome) != 2 * n + 2:
+                raise ValueError(f"Expected {2*n+2} policy values, got {len(genome)}")
             genome = PolicyGenome(tuple(genome), tuple(i * 2 * pi / n for i in range(n)))
         n = len(genome.ray_angles)
-        if len(genome.weights) != 2 * n + 5:
-            raise ValueError("Policy weights must contain 2N+5 values for N ray angles")
+        if len(genome.weights) != 2 * n + 2:
+            raise ValueError("Policy weights must contain 2N+2 values for N ray angles")
         self.genome = genome
         self.ray_angles = genome.ray_angles
         self.sensor_config = sensor_config if sensor_config is not None else SensorConfig()
 
-    def act(self, readings, heading_error: float, fuel_level: float) -> tuple[float, float]:
+    def act(self, readings) -> tuple[float, float]:
         n = len(self.ray_angles)
         proximity = [
             max(0.0, min(1.0, (self.sensor_config.ray_length - reading.result.distance) / self.sensor_config.ray_length))
@@ -115,13 +115,10 @@ class ReactivePolicy:
             for reading in readings
         ]
         w = self.genome.weights
-        fuel_signal = 2.0 * max(0.0, min(1.0, fuel_level)) - 1.0
-        turn_signal = w[0] * heading_error + w[1]
-        turn_signal += sum(weight * value for weight, value in zip(w[2:2+n], proximity))
-        turn_signal += w[2+n] * fuel_signal
+        turn_signal = w[0]
+        turn_signal += sum(weight * value for weight, value in zip(w[1:1+n], proximity))
         steering = tanh(turn_signal)
-        speed_signal = w[3+n] + sum(weight * value for weight, value in zip(w[4+n:4+2*n], proximity))
-        speed_signal += w[4+2*n] * fuel_signal
+        speed_signal = w[1+n] + sum(weight * value for weight, value in zip(w[2+n:2+2*n], proximity))
         speed_signal = max(-8.0, min(8.0, speed_signal))
         return steering, 60.0 + 150.0 / (1.0 + exp(-speed_signal))
 
@@ -189,7 +186,7 @@ class TrainingRun:
     def _new_genome(rng: random.Random, sensor_config: SensorConfig | None = None) -> PolicyGenome:
         config = sensor_config if sensor_config is not None else SensorConfig()
         n = rng.randint(config.min_rays, config.max_rays)
-        weights = (rng.uniform(.8, 3.5), rng.uniform(-.25, .25), *(rng.uniform(-.8,.8) for _ in range(n)), rng.uniform(-.8,.8), rng.uniform(-.5,.8), *(rng.uniform(-.35,.35) for _ in range(n)), rng.uniform(-.8,.8))
+        weights = (rng.uniform(-.25, .25), *(rng.uniform(-.8,.8) for _ in range(n)), rng.uniform(-.5,.8), *(rng.uniform(-.35,.35) for _ in range(n)))
         angles = tuple(sorted(rng.uniform(0.0, 2*pi) for _ in range(n)))
         return PolicyGenome(tuple(weights), angles)
 
@@ -249,14 +246,14 @@ def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: Se
     # Keep each ray's angle and its steering/speed weights together through crossover.
     def parts(genome):
         count=len(genome.ray_angles); w=genome.weights
-        rays=[(angle,w[2+i],w[4+count+i]) for i,angle in enumerate(genome.ray_angles)]
-        return w[0], w[1], rays, w[2+count], w[3+count], w[4+2*count]
+        rays=[(angle,w[1+i],w[2+count+i]) for i,angle in enumerate(genome.ray_angles)]
+        return w[0], rays, w[1+count]
     pa,pb=parts(a),parts(b)
     def mix(x,y,lo=-4,hi=4,scale=.3):
         v=(x if rng.random()<.5 else y)
         if rng.random()<.18: v+=rng.gauss(0,scale)
         return max(lo,min(hi,v))
-    available = pa[2] + pb[2]
+    available = pa[1] + pb[1]
     rays=[]
     while available and len(rays)<n:
         ray=available.pop(rng.randrange(len(available)))
@@ -266,7 +263,7 @@ def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: Se
     while len(rays)<n:
         rays.append((rng.uniform(0,2*pi),rng.uniform(-.8,.8),rng.uniform(-.35,.35)))
     rays.sort(key=lambda ray: ray[0])
-    weights=(mix(pa[0],pb[0],.25,5),mix(pa[1],pb[1]),*(ray[1] for ray in rays),mix(pa[3],pb[3]),mix(pa[4],pb[4],-.5,.8),*(ray[2] for ray in rays),mix(pa[5],pb[5]))
+    weights=(mix(pa[0],pb[0]),*(ray[1] for ray in rays),mix(pa[2],pb[2],-.5,.8),*(ray[2] for ray in rays))
     return PolicyGenome(tuple(weights),tuple(ray[0] for ray in rays))
 
 

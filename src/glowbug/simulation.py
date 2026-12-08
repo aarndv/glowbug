@@ -85,7 +85,7 @@ class SensorReading:
 
 
 class AgentPolicy(Protocol):
-    def act(self, readings: tuple[SensorReading, ...], heading_error: float, fuel_level: float) -> tuple[float, float]: ...
+    def act(self, readings: tuple[SensorReading, ...]) -> tuple[float, float]: ...
 
 
 @dataclass(frozen=True)
@@ -184,8 +184,8 @@ class Episode:
         target = self.waypoints[self.waypoint_index]
         target_heading = atan2(target[1] - self.position[1], target[0] - self.position[0])
         if self.policy is not None:
-            heading_error = (target_heading - self.heading + pi) % (2 * pi) - pi
-            steering, speed = self.policy.act(self.sensors(), heading_error, self.fuel / self.fuel_config.capacity)
+            # The route defines success and fitness, but policy movement is driven only by eyesight.
+            steering, speed = self.policy.act(self.sensors())
             steering = max(-1.0, min(1.0, steering))
             heading = self.heading + steering * MAX_TURN_RATE * FIXED_STEP
             speed = max(0.0, min(AGENT_SPEED, speed))

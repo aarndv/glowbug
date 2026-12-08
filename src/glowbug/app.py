@@ -809,7 +809,7 @@ def _draw_inspector(
 
     note_y = panel.y + 220
     if is_training_replay:
-        _text(surface, "Ray readings drive the policy's steering.", (left, note_y), fonts["small"], TEXT)
+        _text(surface, "Policy movement uses ray readings only.", (left, note_y), fonts["small"], TEXT)
         _text(surface, "Score is route progress, not training fitness.", (left, note_y + 18), fonts["small"], SECONDARY)
     elif episode.scenario is Scenario.SCRIPTED:
         _text(surface, "Fixed waypoints; rays do not drive movement.", (left, note_y), fonts["small"], TEXT)

@@ -99,12 +99,12 @@ A single episode is labeled as an example, not evidence of superiority. Aggregat
 
 ## Fitness and evaluation rules
 
-The evaluator runs without graphics or animation timing and returns a trajectory, terminal outcome, fuel trace, step count, course-progress score, and fitness. The frozen fuel-aware fitness version is `route-progress-detectors-v3`:
+The evaluator runs without graphics or animation timing and returns a trajectory, terminal outcome, fuel trace, step count, course-progress score, and fitness. The frozen ray-only fitness version is `ray-only-route-progress-v4`:
 
 - Progress is the fraction of the ordered fixed-course waypoint route completed, from 0 to 1. The displayed progress score is the rounded fraction multiplied by 1,000.
 - A successful episode scores `2,000 + 1,000 × (step limit − steps) / step limit`, so every success outranks every incomplete episode and faster successes rank higher.
 - Fuel starts at 100 and is capped at 100. Movement spends 0.025 fuel per pixel. Within 90 px of an obstacle's surface, after accounting for specimen radius, an agent recharges at `30 × (1 − clearance / 90)` fuel per second. Contact never recharges; collision ends the episode.
-- The evolved policy receives normalized fuel level along with its evolved ray readings and heading error. Charging over a fixed step uses the average of the start and end proximity rates.
+- Waypoints define the ordered route, success condition, and progress score. They do not steer or otherwise inform specimen movement. The evolved policy receives only its evolved ray readings; it receives no waypoint direction, map layout, or fuel level. Charging over a fixed step uses the average of the start and end proximity rates.
 - Before starting a run, visitors can configure starting fuel, fuel capacity, movement cost per pixel, recharge multiplier, and charging range. Starting fuel must be between zero and capacity; capacity and charging range must be positive; cost and multiplier can be zero. These values are stored with evaluated specimens and reused on replay. The values in the preceding rules are defaults; recharge rate scales by the configured multiplier.
 - Collision fitness is `max(0, 1,000 × progress − 100)`; running out of fuel is `max(0, 1,000 × progress − 150)`; timeout fitness is `1,000 × progress`.
 - Equal-fitness candidates keep their original order in generation summaries. The configured cull percentage limits the parent pool; tournament selection, crossover, and mutation use the seeded variation stream. Surviving genomes are copied unchanged before the rest of the next generation is bred.
