@@ -146,7 +146,7 @@ class CompareViewState:
             fuel, detectors = cfg.fuel_config, cfg.sensor_config
             text(f"Fuel {fuel.start_amount:g}/{fuel.capacity:g} | {fuel.movement_cost:g}/px | recharge x{fuel.recharge_multiplier:g}, {fuel.charge_range:g}px | walls {'on' if fuel.recharge_at_walls else 'off'}",
                  (x + 340, r.y + 116), app.MUTED, width=text_width - 340)
-            text(f"Detectors {detectors.min_rays}-{detectors.max_rays}, {detectors.ray_length:g}px, {detectors.fuel_per_ray_second:g}/s each | cull {cfg.kill_percentage:g}% | mutation {cfg.mutation_percentage:g}%",
+            text(f"Detectors {detectors.min_rays}-{detectors.max_rays}, {detectors.ray_length:g}px, {detectors.fuel_per_ray_second:g}/s | purge {cfg.kill_percentage:g}% | protect {cfg.protect_top} | mutate {cfg.mutation_percentage:g}%",
                  (x + 340, r.y + 138), app.MUTED, width=text_width - 340)
 
         table = pygame.Rect(x, r.y + 168, text_width, 212)

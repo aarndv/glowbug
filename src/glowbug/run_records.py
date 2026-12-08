@@ -12,12 +12,12 @@ from typing import Any, Mapping
 
 from .maps import map_from_dict, map_to_dict, validate_map
 from .simulation import FuelConfig, Outcome, SensorConfig
-from .training import EpisodeResult, PolicyGenome, TrainingConfig
+from .training import ALGORITHM_VERSION, EpisodeResult, PolicyGenome, TrainingConfig
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 COURSE_VERSION = 1
-CONFIG_VERSION = 1
-ALGORITHM_VERSION = "glowbug-evolution-v1"
+CONFIG_VERSION = 2
+LEGACY_ALGORITHM_VERSION = "glowbug-evolution-v1"
 MAX_FILE_BYTES = 128 * 1024 * 1024
 
 
@@ -29,6 +29,7 @@ class RunRecord:
     results: dict[str, tuple[EpisodeResult, ...]]
     status: str
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    algorithm_version: str = ALGORITHM_VERSION
 
 
 def _finite(value: Any, where: str) -> float:
@@ -64,6 +65,7 @@ def _config_dict(config: TrainingConfig) -> dict[str, Any]:
         "seed": config.seed, "population_size": config.population_size,
         "generation_limit": config.generation_limit, "step_limit": config.step_limit,
         "kill_percentage": config.kill_percentage, "mutation_percentage": config.mutation_percentage,
+        "protect_top": getattr(config, "protect_top", 0),
         "evaluation_backend": getattr(config, "evaluation_backend", "cpu"),
         "fuel_config": {k: getattr(config.fuel_config, k) for k in FuelConfig.__dataclass_fields__},
         "sensor_config": {k: getattr(config.sensor_config, k) for k in SensorConfig.__dataclass_fields__},
@@ -71,9 +73,11 @@ def _config_dict(config: TrainingConfig) -> dict[str, Any]:
     }
 
 
-def _config_from_dict(data: Any) -> TrainingConfig:
+def _config_from_dict(data: Any, config_version: int = CONFIG_VERSION) -> TrainingConfig:
     expected = {"seed", "population_size", "generation_limit", "step_limit", "kill_percentage",
                 "mutation_percentage", "evaluation_backend", "fuel_config", "sensor_config", "map_definition"}
+    if config_version == CONFIG_VERSION:
+        expected.add("protect_top")
     if not isinstance(data, dict) or set(data) != expected:
         raise ValueError("invalid config fields")
     if not isinstance(data["fuel_config"], dict) or not isinstance(data["sensor_config"], dict):
@@ -91,6 +95,8 @@ def _config_from_dict(data: Any) -> TrainingConfig:
                               map_definition=map_from_dict(data["map_definition"]))
         if "evaluation_backend" in TrainingConfig.__dataclass_fields__:
             kwargs["evaluation_backend"] = data["evaluation_backend"]
+        if "protect_top" in TrainingConfig.__dataclass_fields__:
+            kwargs["protect_top"] = _integer(data.get("protect_top", 0), "protect_top")
         return TrainingConfig(**kwargs)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid training config: {exc}") from exc
@@ -240,6 +246,8 @@ def _validated(record: RunRecord) -> RunRecord:
     if record.kind not in ("training", "comparison"): raise ValueError("kind must be training or comparison")
     if record.status not in ("completed", "stopped", "error"): raise ValueError("invalid run status")
     if not isinstance(record.config, TrainingConfig): raise ValueError("config must be TrainingConfig")
+    if record.algorithm_version == LEGACY_ALGORITHM_VERSION and record.config.protect_top:
+        raise ValueError("legacy evolution records cannot claim protected contenders")
     if not isinstance(record.results, Mapping) or set(record.results) != {"evolved", "random"}:
         raise ValueError("result groups do not match run kind")
     if record.kind == "training" and record.results["random"]:
@@ -247,6 +255,7 @@ def _validated(record: RunRecord) -> RunRecord:
     if getattr(record.config, "evaluation_backend", "cpu") not in ("cpu", "gpu"):
         raise ValueError("unsupported evaluation backend")
     if not isinstance(record.created_at, str): raise ValueError("created_at must be a string")
+    if record.algorithm_version not in (ALGORITHM_VERSION, LEGACY_ALGORITHM_VERSION): raise ValueError("unsupported algorithm version")
     try: datetime.fromisoformat(record.created_at.replace("Z", "+00:00"))
     except ValueError as exc: raise ValueError("created_at must be an ISO timestamp") from exc
     for group, values in record.results.items():
@@ -287,11 +296,11 @@ def record_to_dict(record: RunRecord) -> dict[str, Any]:
     versions = {result.fitness_version for values in record.results.values() for result in values}
     record_fitness_version = next(iter(versions), _fitness_version())
     return {"schema_version": SCHEMA_VERSION, "course_version": COURSE_VERSION,
-            "config_version": CONFIG_VERSION, "algorithm_version": ALGORITHM_VERSION,
+            "config_version": CONFIG_VERSION, "algorithm_version": record.algorithm_version,
             "fitness_version": record_fitness_version, "name": record.name, "kind": record.kind,
             "status": record.status, "created_at": record.created_at,
             "config": _config_dict(record.config), "results": groups,
-            "summaries": {key: _summary(values) for key, values in record.results.items()},
+            "summaries": {key: _record_summaries(record, key, values) for key, values in record.results.items()},
             "batch_summaries": {key: _batch_summary(values) for key, values in record.results.items()}}
 
 
@@ -301,22 +310,53 @@ def _batch_summary(results: tuple[EpisodeResult, ...]) -> dict[str, Any]:
     return {key: getattr(summary, key) for key in summary.__dataclass_fields__}
 
 
+def _record_summaries(record, group, results):
+    summaries = _summary(results)
+    if group != "evolved" or record.algorithm_version != ALGORITHM_VERSION:
+        return summaries
+    # The independent purge stream and complete preceding generations make the
+    # original selection reproducible without evaluating any policy again.
+    import random
+    from .training import _purge_seed, select_survivors
+    rng = random.Random(_purge_seed(record.config.seed))
+    expected_generation = 1
+    for generation in sorted({result.generation for result in results}):
+        values = sorted((r for r in results if r.generation == generation), key=lambda r: r.candidate)
+        summary = summaries[str(generation)]
+        if generation != expected_generation or len(values) != record.config.population_size:
+            summary["selection_status"] = "pending" if len(values) < record.config.population_size else "unknown"
+            continue
+        survivors = select_survivors(values, record.config.kill_percentage, record.config.protect_top, rng)
+        protected = sorted(values, key=lambda r: (-r.fitness, r.candidate))[:record.config.protect_top]
+        summary.update(selection_status="complete", survivor_candidates=list(survivors),
+                       protected_candidates=[r.candidate for r in protected],
+                       evicted_candidates=[r.candidate for r in values if r.candidate not in survivors])
+        expected_generation += 1
+    return summaries
+
+
 def record_from_dict(data: Any) -> RunRecord:
     fields = {"schema_version", "course_version", "config_version", "algorithm_version", "fitness_version",
               "name", "kind", "status", "created_at", "config", "results", "summaries", "batch_summaries"}
     if not isinstance(data, dict) or set(data) != fields: raise ValueError("invalid run record fields")
-    if (_integer(data["schema_version"], "schema_version"), _integer(data["course_version"], "course_version"), _integer(data["config_version"], "config_version"), data["algorithm_version"]) != (SCHEMA_VERSION, COURSE_VERSION, CONFIG_VERSION, ALGORITHM_VERSION):
+    schema = _integer(data["schema_version"], "schema_version")
+    course = _integer(data["course_version"], "course_version")
+    config_version = _integer(data["config_version"], "config_version")
+    algorithm = data["algorithm_version"]
+    supported = ((schema, config_version) == (SCHEMA_VERSION, CONFIG_VERSION) and algorithm in (ALGORITHM_VERSION, LEGACY_ALGORITHM_VERSION)
+                 or (schema, config_version, algorithm) == (1, 1, LEGACY_ALGORITHM_VERSION))
+    if course != COURSE_VERSION or not supported:
         raise ValueError("unsupported run record, course, config, algorithm, or fitness version")
     if data["fitness_version"] not in _supported_fitness_versions():
         raise ValueError("unsupported run record fitness version")
     if not isinstance(data["results"], dict): raise ValueError("results must be an object")
     groups = {name: tuple(_result_from_dict(r) for r in values) for name, values in data["results"].items() if isinstance(values, list)}
     if len(groups) != len(data["results"]): raise ValueError("result groups must be arrays")
-    record = _validated(RunRecord(data["name"], data["kind"], _config_from_dict(data["config"]), groups, data["status"], data["created_at"]))
+    record = _validated(RunRecord(data["name"], data["kind"], _config_from_dict(data["config"], config_version), groups, data["status"], data["created_at"], algorithm))
     versions = {result.fitness_version for values in groups.values() for result in values}
     if versions and versions != {data["fitness_version"]}:
         raise ValueError("record and episode fitness versions do not match")
-    if data["summaries"] != {key: _summary(values) for key, values in groups.items()}:
+    if data["summaries"] != {key: _record_summaries(record, key, values) for key, values in groups.items()}:
         raise ValueError("stored summaries do not match episode results")
     if data["batch_summaries"] != {key: _batch_summary(values) for key, values in groups.items()}:
         raise ValueError("stored batch summaries do not match episode results")
@@ -367,9 +407,20 @@ def verify_episode(result: EpisodeResult) -> None:
     expected_fitness = score_episode(ep, version=result.fitness_version)
     if ep.outcome is not result.outcome or ep.steps != result.steps or ep.score != result.progress_score or not math.isclose(expected_fitness, result.fitness, abs_tol=1e-8):
         raise ValueError("episode replay does not match saved outcome, steps, score, or fitness")
-    if tuple(ep.path) != result.path or tuple(ep.path_steps) != result.path_steps or tuple(ep.path_headings) != result.path_headings or tuple(ep.path_fuel) != result.path_fuel:
+    path_tolerance = 1e-7 if result.evaluation_backend == "opencl" else 0.0
+    same_path = len(ep.path) == len(result.path) and all(
+        len(actual) == len(saved) and all(math.isclose(a, b, abs_tol=path_tolerance) for a, b in zip(actual, saved))
+        for actual, saved in zip(ep.path, result.path)
+    )
+    same_headings = len(ep.path_headings) == len(result.path_headings) and all(
+        math.isclose(a, b, abs_tol=path_tolerance) for a, b in zip(ep.path_headings, result.path_headings)
+    )
+    same_path_fuel = len(ep.path_fuel) == len(result.path_fuel) and all(
+        math.isclose(a, b, abs_tol=path_tolerance) for a, b in zip(ep.path_fuel, result.path_fuel)
+    )
+    if not same_path or tuple(ep.path_steps) != result.path_steps or not same_headings or not same_path_fuel:
         raise ValueError("episode replay does not match the saved trajectory or fuel trace")
-    if not all(math.isclose(actual, saved, abs_tol=1e-8) for actual, saved in (
+    if not all(math.isclose(actual, saved, abs_tol=path_tolerance or 1e-8) for actual, saved in (
         (ep.fuel, result.fuel_remaining), (ep.fuel_consumed, result.fuel_consumed),
         (ep.fuel_recharged, result.fuel_recharged), (ep.detector_fuel_consumed, result.detector_fuel_consumed))):
         raise ValueError("episode replay does not match saved fuel totals")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import ceil, exp, isfinite, pi, tanh
+from math import exp, isfinite, log, pi, tanh
 from queue import Empty, Queue
 import random
 from threading import Event, Thread
@@ -12,6 +12,8 @@ from .simulation import EPISODE_LIMIT, Episode, FuelConfig, Outcome, SENSOR_RANG
 from .maps import MapDefinition, default_map
 from .fitness import FITNESS_VERSION, score_episode
 from .families import founder_family, specimen_name
+
+ALGORITHM_VERSION = "glowbug-evolution-weighted-purge-v2"
 
 
 
@@ -36,6 +38,7 @@ class TrainingConfig:
     step_limit: int = EPISODE_LIMIT
     mutation_percentage: float = 0.0
     evaluation_backend: str = "cpu"
+    protect_top: int = 0
 
     def __post_init__(self) -> None:
         if self.evaluation_backend not in ("cpu", "gpu"):
@@ -44,8 +47,10 @@ class TrainingConfig:
             raise ValueError("Population and generation limit must be positive whole numbers")
         if isinstance(self.step_limit, bool) or not isinstance(self.step_limit, int) or self.step_limit < 1:
             raise ValueError("step_limit must be a positive whole number")
-        if not isfinite(self.kill_percentage) or not 0.0 <= self.kill_percentage <= 99.0:
-            raise ValueError("kill_percentage must be finite and between 0 and 99")
+        if not isfinite(self.kill_percentage) or not 0.0 <= self.kill_percentage <= 100.0:
+            raise ValueError("kill_percentage must be finite and between 0 and 100")
+        if isinstance(self.protect_top, bool) or not isinstance(self.protect_top, int) or self.protect_top < 0:
+            raise ValueError("protect_top must be a nonnegative whole number")
         if not isfinite(self.mutation_percentage) or not 0.0 <= self.mutation_percentage <= 100.0:
             raise ValueError("mutation_percentage must be finite and between 0 and 100")
 
@@ -180,6 +185,8 @@ class GenerationSummary:
     kill_percentage: float = 95.0
     mean_ray_count: float = 0.0
     mean_detector_fuel_consumed: float = 0.0
+    protected_candidates: tuple[int, ...] = ()
+    protect_top: int = 0
 
 
 class ReactivePolicy:
@@ -288,6 +295,7 @@ class TrainingRun:
     def _run_training(self) -> None:
         population_rng = random.Random(self.config.seed)
         variation_rng = random.Random(self.config.seed + 1_592_645_503)
+        purge_rng = random.Random(_purge_seed(self.config.seed))
         name_rng = random.Random(self.config.seed ^ 0x5EEDC0DE)
         population = [self._new_genome(population_rng, self.config.sensor_config) for _ in range(self.config.population_size)]
         family = [founder_family(index, name_rng) for index in range(1, len(population) + 1)]
@@ -302,12 +310,15 @@ class TrainingRun:
                 self._events.put(("episode", (result, episodes_completed)))
             generation_results = self._evaluate_generation(population, generation, family, parents, completed)
             if len(generation_results) != self.config.population_size: break
-            summary = self._summarize(generation, generation_results, self.config.kill_percentage)
+            survivors = select_survivors(generation_results, self.config.kill_percentage, self.config.protect_top, purge_rng)
+            summary = self._summarize(generation, generation_results, self.config.kill_percentage,
+                                      self.config.protect_top, survivors)
             generations_completed += 1; self._events.put(("generation", summary))
             if generation < self.config.generation_limit:
                 population, family, parents = self._breed_named(
                     generation_results, variation_rng, name_rng, self.config.kill_percentage,
                     self.config.sensor_config, generation + 1, self.config.mutation_percentage,
+                    survivors,
                 )
         status = "stopped" if self._stop_event.is_set() else "completed"
         self._events.put(("finished", (status, episodes_completed, generations_completed)))
@@ -364,22 +375,28 @@ class TrainingRun:
                                family_name, codename, parent_codes, self._stop_event)
 
     @staticmethod
-    def _summarize(generation: int, results: list[EpisodeResult], kill_percentage: float = 95.0) -> GenerationSummary:
-        ordered = sorted(results, key=lambda result: result.fitness, reverse=True)
-        survivor_count = _survivor_count(len(results), kill_percentage)
+    def _summarize(generation: int, results: list[EpisodeResult], kill_percentage: float = 95.0,
+                   protect_top: int = 0, survivor_candidates: tuple[int, ...] | None = None) -> GenerationSummary:
+        ordered = sorted(results, key=lambda result: (-result.fitness, result.candidate))
+        if survivor_candidates is None:
+            survivor_candidates = select_survivors(results, kill_percentage, protect_top, random.Random(0))
+        protected = tuple(r.candidate for r in ordered[:min(protect_top, len(ordered))])
         values = sorted(result.fitness for result in results); middle = len(values)//2
         median = values[middle] if len(values)%2 else (values[middle-1]+values[middle])/2
-        return GenerationSummary(generation, ordered[0].fitness, median, sum(r.outcome is Outcome.SUCCESS for r in results), sum(r.outcome is Outcome.COLLISION for r in results), sum(r.outcome is Outcome.OUT_OF_FUEL for r in results), sum(r.outcome is Outcome.TIMEOUT for r in results), sum(r.fuel_consumed for r in results)/len(results), sum(r.fuel_recharged for r in results)/len(results), sum(r.fuel_remaining for r in results)/len(results), ordered[0], tuple(r.candidate for r in ordered[:survivor_count]), kill_percentage, sum(len(r.genome.ray_angles) for r in results)/len(results), sum(r.detector_fuel_consumed for r in results)/len(results))
+        return GenerationSummary(generation, ordered[0].fitness, median, sum(r.outcome is Outcome.SUCCESS for r in results), sum(r.outcome is Outcome.COLLISION for r in results), sum(r.outcome is Outcome.OUT_OF_FUEL for r in results), sum(r.outcome is Outcome.TIMEOUT for r in results), sum(r.fuel_consumed for r in results)/len(results), sum(r.fuel_recharged for r in results)/len(results), sum(r.fuel_remaining for r in results)/len(results), ordered[0], survivor_candidates, kill_percentage, sum(len(r.genome.ray_angles) for r in results)/len(results), sum(r.detector_fuel_consumed for r in results)/len(results), protected, protect_top)
 
     @staticmethod
-    def _breed(results: list[EpisodeResult], rng: random.Random, kill_percentage: float = 95.0, sensor_config: SensorConfig | None = None, mutation_percentage: float = 0.0) -> list[PolicyGenome]:
+    def _breed(results: list[EpisodeResult], rng: random.Random, kill_percentage: float = 95.0, sensor_config: SensorConfig | None = None, mutation_percentage: float = 0.0, survivor_candidates: tuple[int, ...] | None = None) -> list[PolicyGenome]:
         config = sensor_config if sensor_config is not None else SensorConfig()
-        return TrainingRun._breed_named(results, rng, random.Random(0), kill_percentage, config, results[0].generation + 1, mutation_percentage)[0]
+        return TrainingRun._breed_named(results, rng, random.Random(0), kill_percentage, config, results[0].generation + 1, mutation_percentage, survivor_candidates)[0]
 
     @staticmethod
-    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
+    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0, survivor_candidates: tuple[int, ...] | None = None) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
         ranked = sorted(results, key=lambda r:r.fitness, reverse=True)
-        survivors = ranked[:_survivor_count(len(ranked), kill_percentage)]
+        if survivor_candidates is None:
+            survivor_candidates = select_survivors(ranked, kill_percentage, 0, random.Random(0))
+        survivor_ids = set(survivor_candidates)
+        survivors = [r for r in ranked if r.candidate in survivor_ids]
         genomes = [r.genome for r in survivors]
         families = [r.family_name for r in survivors]
         parents: list[tuple[str,...]] = [(r.codename,) for r in survivors]
@@ -428,8 +445,40 @@ def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: Se
     return PolicyGenome(tuple(weights),tuple(ray[0] for ray in rays))
 
 
-def _survivor_count(population_size: int, kill_percentage: float) -> int:
-    if not isfinite(kill_percentage) or not 0.0 <= kill_percentage <= 99.0:
-        raise ValueError("kill_percentage must be finite and between 0 and 99")
-    if population_size < 1: raise ValueError("population must contain at least one result")
-    return max(1, ceil(population_size*(100-kill_percentage)/100))
+def _purge_seed(seed: int) -> int:
+    return (seed ^ 0xA7C31F29D5E604B1) & ((1 << 64) - 1)
+
+
+def select_survivors(results, kill_percentage: float, protect_top: int = 0,
+                     rng: random.Random | None = None) -> tuple[int, ...]:
+    """Choose one generation's survivors via fitness weighted purge sampling."""
+    values = tuple(results)
+    n = len(values)
+    if n < 1:
+        raise ValueError("population must contain at least one result")
+    if not isfinite(kill_percentage) or not 0.0 <= kill_percentage <= 100.0:
+        raise ValueError("kill_percentage must be finite and between 0 and 100")
+    if isinstance(protect_top, bool) or not isinstance(protect_top, int) or protect_top < 0:
+        raise ValueError("protect_top must be a nonnegative whole number")
+    ranked = sorted(values, key=lambda r: (-r.fitness, r.candidate))
+    protected = {r.candidate for r in ranked[:min(protect_top, n)]}
+    eligible = [r for r in values if r.candidate not in protected]
+    purge_count = min(n - 1, len(eligible), int(n * kill_percentage / 100))
+    if purge_count <= 0:
+        return tuple(r.candidate for r in ranked)
+    ascending = sorted(values, key=lambda r: (r.fitness, r.candidate))
+    weights = {}
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and ascending[j].fitness == ascending[i].fitness:
+            j += 1
+        # Worst-to-best rank weights N..1; ties receive the mean rank weight.
+        weight = (n - i + n - (j - 1)) / 2
+        for tied in ascending[i:j]:
+            weights[tied.candidate] = weight
+        i = j
+    rng = rng or random.Random(0)
+    race = sorted(eligible, key=lambda r: (-log(max(rng.random(), 1e-300)) / weights[r.candidate], r.candidate))
+    evicted = {r.candidate for r in race[:purge_count]}
+    return tuple(r.candidate for r in ranked if r.candidate not in evicted)

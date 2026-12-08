@@ -9,6 +9,7 @@ from threading import Event, Thread
 from .training import (
     EpisodeResult, RandomMovementPolicy,
     TrainingConfig, TrainingRun, baseline_seed, evaluate_policy, summarize_results,
+    _purge_seed, select_survivors,
 )
 
 from .families import founder_family
@@ -69,6 +70,7 @@ class ComparisonRun:
         self._events.put(("started", config))
         population_rng = random.Random(config.seed)
         variation_rng = random.Random(config.seed + 1_592_645_503)
+        purge_rng = random.Random(_purge_seed(config.seed))
         name_rng = random.Random(config.seed ^ 0x5EEDC0DE)
         action_rng = random.Random(baseline_seed(config.seed))
         population = [TrainingRun._new_genome(population_rng, config.sensor_config)
@@ -94,10 +96,13 @@ class ComparisonRun:
             generation_results = evaluator._evaluate_generation(population, generation, families, parents, completed)
             if len(generation_results) != config.population_size or self._stop_event.is_set():
                 break
-            self._events.put(("generation", TrainingRun._summarize(generation, generation_results, config.kill_percentage)))
+            survivors = select_survivors(generation_results, config.kill_percentage, config.protect_top, purge_rng)
+            self._events.put(("generation", TrainingRun._summarize(
+                generation, generation_results, config.kill_percentage, config.protect_top, survivors)))
             if generation < config.generation_limit:
                 population, families, parents = TrainingRun._breed_named(
                     generation_results, variation_rng, name_rng, config.kill_percentage,
                     config.sensor_config, generation + 1, config.mutation_percentage,
+                    survivors,
                 )
         self._events.put(("finished", "stopped" if self._stop_event.is_set() else "completed"))

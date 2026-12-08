@@ -1,9 +1,20 @@
-"""Optional OpenCL sensing and reactive-policy evaluation for training batches."""
+"""Optional resident OpenCL evaluation with bounded, reusable trace buffers."""
 from __future__ import annotations
 
 _INSTALL = "Install GPU support with: .venv\\Scripts\\python -m pip install -e .[gpu]"
 _STATE = None
-_KERNEL_OBJECT = None
+_CHUNK_STEPS = 64
+_TILE_SIZE = 4096
+_WORK_BUDGET = 32_000_000
+
+
+def _step_work(config, genomes):
+    """Bound dispatch work as custom maps and detector counts get larger."""
+    from .geometry import Polygon
+    edges = sum(len(shape.vertices) if isinstance(shape, Polygon) else 4
+                for _, shape in config.map_definition.course.obstacles)
+    rays = max((len(genome.ray_angles) for genome in genomes), default=1)
+    return max(1, (rays + 8) * max(1, edges))
 
 
 def _opencl():
@@ -13,113 +24,161 @@ def _opencl():
     try:
         import numpy as np
         import pyopencl as cl
-        platforms = cl.get_platforms()
-        devices = [d for p in platforms for d in p.get_devices() if d.type & cl.device_type.GPU]
+        from .gpu_geometry import OPENCL_GEOMETRY
+        from .gpu_kernel import OPENCL_SIMULATION
+        devices = [d for p in cl.get_platforms() for d in p.get_devices()
+                   if d.type & cl.device_type.GPU and "cl_khr_fp64" in d.extensions.split()]
         if not devices:
-            return None, "No OpenCL GPU device found. " + _INSTALL
+            return None, "No fp64-capable OpenCL GPU found. " + _INSTALL
         device = next((d for d in devices if "nvidia" in (d.vendor + d.name).lower()), devices[0])
-        if "cl_khr_fp64" not in device.extensions.split():
-            return None, f"OpenCL GPU {device.name} does not support required fp64. {_INSTALL}"
         ctx = cl.Context([device])
         queue = cl.CommandQueue(ctx, properties=cl.command_queue_properties.PROFILING_ENABLE)
-        message = f"OpenCL GPU: {device.name} ({device.vendor})"
-        program = cl.Program(ctx, _KERNEL).build(options=["-cl-std=CL1.2"])
-        _STATE = (np, cl, ctx, queue, device, message, program)
+        source = "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n#pragma OPENCL FP_CONTRACT OFF\n" + OPENCL_GEOMETRY + OPENCL_SIMULATION
+        program = cl.Program(ctx, source).build(options=["-cl-std=CL1.2"])
+        kernel = cl.Kernel(program, "simulate_chunk")
+        message = f"Resident OpenCL GPU simulation: {device.name} ({device.vendor})"
+        _STATE = (np, cl, ctx, queue, device, message, program, kernel)
         return _STATE, message
-    except Exception as exc:
-        return None, f"OpenCL GPU unavailable ({exc}). {_INSTALL}"
+    except Exception as error:
+        return None, f"OpenCL GPU unavailable ({error}). {_INSTALL}"
 
 
-def resolve_backend(requested: str) -> tuple[str, str]:
+def resolve_backend(requested):
     if requested not in ("cpu", "gpu"):
-        raise ValueError("requested backend must be 'cpu' or 'gpu'")
+        raise ValueError("requested backend must be cpu or gpu")
     if requested == "cpu":
         return "cpu", "CPU evaluation requested"
     state, message = _opencl()
     return ("opencl", message) if state else ("cpu", message)
 
 
-_KERNEL = r"""
-#pragma OPENCL EXTENSION cl_khr_fp64 : enable
-__kernel void sense_policy(__global const double *state, __global const double *angles,
- __global const int *ray_counts, __global const double *weights, __global const int *types,
- __global const double *geom, __global const int *vcounts, __global const double *verts,
- int nobs, double bx, double by, double bw, double bh, double raylen,
- __global double *actions) {
- int i=get_global_id(0); int n=ray_counts[i]; double x=state[3*i], y=state[3*i+1], h=state[3*i+2];
- double turn=weights[i*66], speed=weights[i*66+33];
- for(int r=0;r<n;r++){
-   double a=h+angles[i*32+r], dx=cos(a), dy=sin(a), best=INFINITY;
-   if(dx>1e-9) best=fmin(best,(bx+bw-x)/dx); else if(dx< -1e-9) best=fmin(best,(bx-x)/dx);
-   if(dy>1e-9) best=fmin(best,(by+bh-y)/dy); else if(dy< -1e-9) best=fmin(best,(by-y)/dy);
-   for(int o=0;o<nobs;o++){
-    int t=types[o]; double d=INFINITY;
-    if(t==2){ double ox=x-geom[4*o], oy=y-geom[4*o+1], b=2*(ox*dx+oy*dy), c=ox*ox+oy*oy-geom[4*o+2]*geom[4*o+2], disc=b*b-4*c; if(disc>=0){double q=sqrt(disc), u=(-b-q)/2,v=(-b+q)/2; d=u>=0?u:(v>=0?v:INFINITY);} }
-    else { double xmin=geom[4*o], ymin=geom[4*o+1], xmax=geom[4*o+2], ymax=geom[4*o+3];
-      if(t==1){double near=-INFINITY,far=INFINITY; double oo[2]={x,y},dd[2]={dx,dy},lo[2]={xmin,ymin},hi[2]={xmax,ymax}; for(int k=0;k<2;k++){if(fabs(dd[k])<1e-10){if(oo[k]<lo[k]||oo[k]>hi[k]) far=-INFINITY;}else{double p=(lo[k]-oo[k])/dd[k],q=(hi[k]-oo[k])/dd[k];near=fmax(near,fmin(p,q));far=fmin(far,fmax(p,q));}} if(far>=near && far>=0)d=near>=0?near:far; }
-      else { int m=vcounts[o]; for(int k=0;k<m;k++){int z=(k+1)%m; double ax=verts[(o*64+k)*2], ay=verts[(o*64+k)*2+1], ex=verts[(o*64+z)*2]-ax, ey=verts[(o*64+z)*2+1]-ay, den=dx*ey-dy*ex; if(fabs(den)>1e-10){double qx=ax-x,qy=ay-y,tt=(qx*ey-qy*ex)/den,u=(qx*dy-qy*dx)/den;if(tt>=0&&u>=0&&u<=1)d=fmin(d,tt);}} }
-    } best=fmin(best,d);
-   }
-   best=fmin(best,raylen);
-   double p=clamp((raylen-best)/raylen,0.0,1.0); turn+=weights[i*66+1+r]*p; speed+=weights[i*66+34+r]*p;
- }
- actions[2*i]=tanh(turn); speed=clamp(speed,-8.0,8.0); actions[2*i+1]=60.0+150.0/(1.0+exp(-speed));
-}
-"""
-
-
 def evaluate_batch(config, genomes, generation, family_names, codenames, parent_codes,
                    stop_event, on_result):
-    """Evaluate a generation with batched GPU ray sensing/policy inference.
+    """Simulate independent candidates on the GPU and publish completed episodes.
 
-    CPU Episode.step remains authoritative for movement, swept collision, fuel and outcomes.
-    Each result records the actual per-step GPU actions for deterministic trace replay.
+    Map, genomes and state stay on the device. Only bounded trace chunks and
+    terminal state return to the CPU; no CPU Episode.step calls are made.
     """
     state, message = _opencl()
     if state is None:
         raise RuntimeError(message)
-    np, cl, ctx, queue, device, _ = state[:6]
-    from .simulation import Episode, Scenario
-    from .training import ReactivePolicy, result_from_episode
-    n=len(genomes)
-    if not n: return []
-    config_map=config.map_definition; course=config_map.course; obs=course.obstacles
-    typ=np.zeros(max(1,len(obs)),np.int32); geom=np.zeros((max(1,len(obs)),4),np.float64); vc=np.zeros(max(1,len(obs)),np.int32); verts=np.zeros((max(1,len(obs)),64,2),np.float64)
+    if config.step_limit > 2**31 - 1:
+        raise ValueError("GPU step indexing supports up to 2,147,483,647 steps; using CPU for this run")
+    device = state[4]
+    tile_size = min(_TILE_SIZE, max(1, int(device.max_mem_alloc_size) // (_CHUNK_STEPS * 8 * 8)),
+                    max(1, _WORK_BUDGET // _step_work(config, genomes)))
+    results = []
+    for offset in range(0, len(genomes), tile_size):
+        if stop_event is not None and stop_event.is_set():
+            break
+        end = offset + tile_size
+        results.extend(_evaluate_tile(state, config, genomes[offset:end], generation,
+                       family_names[offset:end], codenames[offset:end], parent_codes[offset:end],
+                       offset, stop_event, on_result))
+    return sorted(results, key=lambda r: r.candidate)
+
+
+def _evaluate_tile(runtime, config, genomes, generation, families, names, parents,
+                   offset, stop_event, on_result):
+    np, cl, ctx, queue, device, _, program, kernel = runtime
     from .geometry import Circle, Rect
-    for j,(_,s) in enumerate(obs):
-        if isinstance(s,Circle): typ[j]=2; geom[j,:3]=(s.cx,s.cy,s.radius)
-        elif isinstance(s,Rect): typ[j]=1; geom[j]=(s.left,s.top,s.right,s.bottom)
+    from .simulation import Episode, Outcome, Scenario
+    from .training import ReactivePolicy, result_from_episode
+    n = len(genomes)
+    chunk_steps = min(_CHUNK_STEPS, max(1, _WORK_BUDGET // (n * _step_work(config, genomes))))
+    course = config.map_definition.course
+    obstacles = course.obstacles
+    types = np.zeros(max(1, len(obstacles)), np.int32)
+    geometry = np.zeros((max(1, len(obstacles)), 4), np.float64)
+    counts_v = np.zeros(max(1, len(obstacles)), np.int32)
+    vertices = np.zeros((max(1, len(obstacles)), 64, 2), np.float64)
+    for index, (_, shape) in enumerate(obstacles):
+        if isinstance(shape, Circle):
+            types[index] = 2; geometry[index, :3] = shape.cx, shape.cy, shape.radius
+        elif isinstance(shape, Rect):
+            types[index] = 1; geometry[index] = shape.left, shape.top, shape.right, shape.bottom
         else:
-            v=s.vertices; vc[j]=len(v); geom[j]=(min(x for x,y in v),min(y for x,y in v),max(x for x,y in v),max(y for x,y in v)); verts[j,:len(v)]=v
-    counts=np.array([len(g.ray_angles) for g in genomes],np.int32); ang=np.zeros((n,32)); weights=np.zeros((n,66))
-    for i,g in enumerate(genomes):
-        rays=len(g.ray_angles); ang[i,:rays]=g.ray_angles; weights[i,0]=g.weights[0]; weights[i,1:1+rays]=g.weights[1:1+rays]; weights[i,33]=g.weights[1+rays]; weights[i,34:34+rays]=g.weights[2+rays:]
-    mf=cl.mem_flags
-    global _KERNEL_OBJECT
-    if _KERNEL_OBJECT is None: _KERNEL_OBJECT=cl.Kernel(state[6],"sense_policy")
-    kernel=_KERNEL_OBJECT
-    def buf(a): return cl.Buffer(ctx,mf.READ_ONLY|mf.COPY_HOST_PTR,hostbuf=np.ascontiguousarray(a))
-    b_types,b_geom,b_vc,b_verts=map(buf,(typ,geom,vc,verts))
-    episodes=[Episode(Scenario.SCRIPTED,policy=ReactivePolicy(g,config.sensor_config),fuel_config=config.fuel_config,map_definition=config_map,sensor_config=config.sensor_config,step_limit=config.step_limit) for g in genomes]
-    traces=[[] for _ in genomes]; active=list(range(n)); completed={}
-    while active:
-        if stop_event is not None and stop_event.is_set(): break
-        # Keep compact active batch; population usually remains large early in training.
-        st=np.array([(episodes[i].position[0],episodes[i].position[1],episodes[i].heading) for i in active],np.float64)
-        ac=len(active); bs=cl.Buffer(ctx,mf.READ_ONLY|mf.COPY_HOST_PTR,hostbuf=st); bo=cl.Buffer(ctx,mf.WRITE_ONLY,ac*2*8)
-        ba,bc,bw=map(buf,(ang[active],counts[active],weights[active]))
-        kernel(queue,(ac,),None,bs,ba,bc,bw,b_types,b_geom,b_vc,b_verts,np.int32(len(obs)),np.float64(course.bounds.x),np.float64(course.bounds.y),np.float64(course.bounds.width),np.float64(course.bounds.height),np.float64(config.sensor_config.ray_length),bo)
-        acts=np.empty((ac,2),np.float64); cl.enqueue_copy(queue,acts,bo); queue.finish()
-        for k,i in enumerate(active):
-            ep=episodes[i]; steering=float(acts[k,0]); speed=float(acts[k,1]); prior_steps=ep.steps
-            # Override only policy action; Episode still runs its normal collision/fuel path.
-            ep.policy.act=lambda readings, a=(steering,speed): a
-            ep.sensors=lambda: ()
-            ep.step()
-            if ep.steps > prior_steps: traces[i].append((steering,speed))
-            if ep.terminal and i not in completed:
-                result=result_from_episode(config,ep,genomes[i],generation,i+1,family_names[i],codenames[i],parent_codes=parent_codes[i],baseline_action_seed=None,evaluation_backend="opencl",action_trace=tuple(traces[i]))
-                completed[i]=result
-                if on_result is not None: on_result(result)
-        active=[i for i in active if not episodes[i].terminal]
-    return [completed[i] for i in sorted(completed)]
+            types[index] = 3; counts_v[index] = len(shape.vertices)
+            vertices[index, :len(shape.vertices)] = shape.vertices
+    angles = np.zeros((n, 32), np.float64)
+    weights = np.zeros((n, 66), np.float64)
+    counts = np.array([len(g.ray_angles) for g in genomes], np.int32)
+    for i, genome in enumerate(genomes):
+        count = counts[i]
+        angles[i, :count] = genome.ray_angles
+        weights[i, 0] = genome.weights[0]
+        weights[i, 1:1+count] = genome.weights[1:1+count]
+        weights[i, 33] = genome.weights[1+count]
+        weights[i, 34:34+count] = genome.weights[2+count:]
+    ds = np.zeros((n, 9), np.float64)
+    ds[:, :2] = config.map_definition.start
+    ds[:, 3] = config.fuel_config.start_amount
+    ds[:, 7:9] = config.map_definition.start
+    ints = np.zeros((n, 3), np.int32)
+    waypoints = np.array(config.map_definition.waypoints, np.float64).reshape(-1, 2)
+    if not len(waypoints):
+        raise ValueError("GPU evaluation requires a validated map with a goal")
+    mf = cl.mem_flags
+    def upload(array, writable=False):
+        flag = mf.READ_WRITE if writable else mf.READ_ONLY
+        return cl.Buffer(ctx, flag | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(array))
+    bds, bis = upload(ds, True), upload(ints, True)
+    static = [upload(a) for a in (angles, counts, weights, types, geometry, counts_v, vertices)]
+    bwps = upload(waypoints)
+    trace = np.empty((n, chunk_steps, 8), np.float64)
+    written = np.empty(n, np.int32)
+    bt = cl.Buffer(ctx, mf.WRITE_ONLY, trace.nbytes)
+    bn = cl.Buffer(ctx, mf.WRITE_ONLY, written.nbytes)
+    bounds = cl.cltypes.make_double4(course.bounds.left, course.bounds.top, course.bounds.right, course.bounds.bottom)
+    fuel, sensor = config.fuel_config, config.sensor_config
+    kernel.set_args(bds, bis, *static, np.int32(len(obstacles)), bounds, bwps, np.int32(len(waypoints)),
+                    np.int32(config.step_limit), np.float64(fuel.capacity), np.float64(fuel.movement_cost),
+                    np.float64(fuel.recharge_multiplier), np.float64(fuel.charge_range), np.int32(fuel.recharge_at_walls),
+                    np.float64(sensor.fuel_per_ray_second), np.float64(sensor.ray_length), np.int32(chunk_steps), bt, bn)
+    paths = [[config.map_definition.start] for _ in genomes]
+    path_steps = [[0] for _ in genomes]
+    headings = [[0.0] for _ in genomes]
+    fuels = [[fuel.start_amount] for _ in genomes]
+    action_chunks = [[] for _ in genomes]
+    emitted = set()
+    results = []
+    outcomes = (Outcome.RUNNING, Outcome.SUCCESS, Outcome.COLLISION, Outcome.OUT_OF_FUEL, Outcome.TIMEOUT)
+    while len(emitted) < n:
+        if stop_event is not None and stop_event.is_set():
+            break
+        prior_steps = ints[:, 0].copy()
+        cl.enqueue_nd_range_kernel(queue, kernel, (n,), None)
+        cl.enqueue_copy(queue, trace, bt, is_blocking=False)
+        cl.enqueue_copy(queue, written, bn, is_blocking=False)
+        cl.enqueue_copy(queue, ds, bds, is_blocking=False)
+        cl.enqueue_copy(queue, ints, bis, is_blocking=True)
+        for i in range(n):
+            count = int(written[i])
+            if count:
+                rows = trace[i, :count]
+                action_chunks[i].append(rows[:, 4:6].copy())
+                keep = np.flatnonzero(rows[:, 6])
+                if len(keep):
+                    paths[i].extend(map(tuple, rows[keep, :2].tolist()))
+                    path_steps[i].extend((prior_steps[i] + keep + 1).tolist())
+                    headings[i].extend(rows[keep, 2].tolist())
+                    fuels[i].extend(rows[keep, 3].tolist())
+            if int(ints[i, 2]) == 0 or i in emitted:
+                continue
+            ep = Episode(Scenario.SCRIPTED, policy=ReactivePolicy(genomes[i], sensor),
+                         fuel_config=fuel, map_definition=config.map_definition,
+                         sensor_config=sensor, step_limit=config.step_limit)
+            ep.position = tuple(ds[i, :2]); ep.heading = float(ds[i, 2]); ep.fuel = float(ds[i, 3])
+            ep.fuel_consumed = float(ds[i, 4]); ep.fuel_recharged = float(ds[i, 5])
+            ep.detector_fuel_consumed = float(ds[i, 6])
+            ep.steps, ep.waypoint_index = map(int, ints[i, :2])
+            ep.outcome = outcomes[int(ints[i, 2])]
+            ep.path, ep.path_steps, ep.path_headings, ep.path_fuel = paths[i], path_steps[i], headings[i], fuels[i]
+            actions = tuple(map(tuple, np.concatenate(action_chunks[i]).tolist())) if action_chunks[i] else ()
+            result = result_from_episode(config, ep, genomes[i], generation, offset+i+1, families[i], names[i],
+                                         parents[i], evaluation_backend="opencl", action_trace=actions)
+            emitted.add(i); results.append(result)
+            action_chunks[i].clear()
+            if on_result is not None:
+                on_result(result)
+    return results

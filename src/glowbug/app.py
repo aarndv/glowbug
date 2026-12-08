@@ -41,6 +41,7 @@ from .training import (
 from .comparison_ui import CompareViewState
 from .families import family_color
 from .run_records_ui import RunRecordsView
+from .generation_review import GenerationReviewView
 
 INITIAL_SIZE = (1440, 900)
 HEADER_HEIGHT = 72
@@ -84,7 +85,8 @@ DETECTOR_FIELDS = {
 }
 SETTINGS_SECTIONS = {
     "Evolution": {
-        "kill_percentage": ("Cull bottom %", "Lowest fitness removed from the parent pool (0-99%)"),
+        "kill_percentage": ("Purge %", "Weighted random purge: lower fitness has a higher eviction chance (0-100%)"),
+        "protect_top": ("Protect top X contenders", "Keep the highest-fitness contenders out of the purge draw"),
         "mutation_percentage": ("Mutation %", "Chance each evolvable trait mutates (0-100%)"),
         "step_limit": ("Step limit", "Maximum simulation steps per specimen"),
     },
@@ -93,7 +95,8 @@ SETTINGS_SECTIONS = {
     "Presets": {},
 }
 RUN_FIELDS = {
-    "kill_percentage": ("Cull bottom %", "Lowest fitness removed from the parent pool (0-99%)"),
+    "kill_percentage": ("Purge %", "Weighted random purge: lower fitness has a higher eviction chance (0-100%)"),
+    "protect_top": ("Protect top X contenders", "Highest-fitness contenders excluded from the purge draw (0 = none)"),
     "mutation_percentage": ("Mutation %", "Chance each evolvable trait mutates (0-100%)"),
     "step_limit": ("Step limit", "Maximum simulation steps per specimen"),
     **FUEL_FIELDS, **DETECTOR_FIELDS,
@@ -265,6 +268,7 @@ class TrainingViewState:
     fuel_config: FuelConfig = FuelConfig()
     map_definition: MapDefinition = field(default_factory=default_map)
     kill_percentage: float = 95.0
+    protect_top: int = 0
     mutation_percentage: float = 0.0
     step_limit: int = 900
     sensor_config: SensorConfig = SensorConfig()
@@ -272,11 +276,13 @@ class TrainingViewState:
     fuel_input_error: str | None = None
     field_replace: bool = False
     population_scroll: int = 0
+    family_scroll: int = 0
     playback_position: float = 0.0
     playback_rate: float = 0.25
     playback_playing: bool = False
     follow_generations: bool = True
     inspector: SpecimenInspector | None = None
+    generation_review: GenerationReviewView | None = None
     saved_presets: list[RunPreset] = field(default_factory=list)
     preset_name: str = ""
     editing_preset_name: bool = False
@@ -316,7 +322,10 @@ def _text(
     position: tuple[int, int],
     font: pygame.font.Font,
     color: tuple[int, int, int] = TEXT,
+    max_width: int | None = None,
 ) -> pygame.Rect:
+    if max_width is not None:
+        value = _fitted_text(value, font, max_width)
     return surface.blit(font.render(value, True, color), position)
 
 
@@ -417,7 +426,7 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
         items.append(("training", "seed_save"))
         items.append(("training", "view"))
         if training_state.population_view:
-            items.extend(("training", key) for key in ("generation_previous", "generation_next", "agent_previous", "playback", "agent_next", "slower", "faster", "all_specimens"))
+            items.extend(("training", key) for key in ("generation_previous", "generation_next", "agent_previous", "playback", "agent_next", "slower", "faster", "all_specimens", "review_generation"))
     elif page == "compare":
         items.extend(("compare", key) for key in ("start", "stop", "evolved", "random", "replay"))
     elif page == "runs":
@@ -622,8 +631,10 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "slower": pygame.Rect(map_panel.x + 288, map_panel.y + 48, 72, 28),
         "faster": pygame.Rect(map_panel.x + 368, map_panel.y + 48, 72, 28),
         "all_specimens": pygame.Rect(map_panel.x + 500, map_panel.y + 48, 120, 28),
+        "review_generation": pygame.Rect(roster.right - 128, roster.y + 72, 112, 24),
+        "family_bar": pygame.Rect(roster.x + 12, roster.y + 100, roster.width - 24, 12),
         "view": pygame.Rect(roster.right - 168, roster.y + 10, 152, 32),
-        "roster_list": pygame.Rect(roster.x + 12, roster.y + 72, roster.width - 24, roster.height - 84),
+        "roster_list": pygame.Rect(roster.x + 12, roster.y + 116, roster.width - 24, roster.height - 128),
     }
 
 
@@ -1064,6 +1075,8 @@ def _start_training(state: TrainingViewState) -> None:
     state.view_generation = 1
     state.selected_candidate = 1
     state.population_scroll = 0
+    state.family_scroll = 0
+    state.generation_review = None
     state.playback_position = 0
     state.playback_playing = True
     state.population_view = True
@@ -1076,7 +1089,7 @@ def _start_training(state: TrainingViewState) -> None:
         f"{state.generation_limit} generations."
     )
     state.run = TrainingRun(
-        TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, sensor_config=state.sensor_config, step_limit=state.step_limit, mutation_percentage=state.mutation_percentage, evaluation_backend=state.evaluation_backend)
+        TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, protect_top=state.protect_top, sensor_config=state.sensor_config, step_limit=state.step_limit, mutation_percentage=state.mutation_percentage, evaluation_backend=state.evaluation_backend)
     )
     state.run.start()
 
@@ -1114,9 +1127,15 @@ def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
                 state.fuel_input_error = None
             elif field == "kill_percentage":
                 value = float(state.field_text)
-                if not 0 <= value <= 99:
-                    raise ValueError("Cull bottom must be between 0 and 99 percent")
+                if not 0 <= value <= 100:
+                    raise ValueError("Purge must be between 0 and 100 percent")
                 state.kill_percentage = value
+                state.fuel_input_error = None
+            elif field == "protect_top":
+                value = int(state.field_text)
+                if value < 0:
+                    raise ValueError("Protect top must be a nonnegative whole number")
+                state.protect_top = value
                 state.fuel_input_error = None
             elif field == "mutation_percentage":
                 value = float(state.field_text)
@@ -1168,6 +1187,8 @@ def _begin_training_field(state: TrainingViewState, field: str) -> None:
         value = state.step_limit
     elif field == "kill_percentage":
         value = state.kill_percentage
+    elif field == "protect_top":
+        value = state.protect_top
     elif field == "mutation_percentage":
         value = state.mutation_percentage
     elif field in DETECTOR_FIELDS:
@@ -1177,7 +1198,7 @@ def _begin_training_field(state: TrainingViewState, field: str) -> None:
     else:
         value = state.population_size if field == "population" else state.generation_limit
     state.editing_field = field
-    state.field_text = str(value) if field in ("population", "generations", "step_limit") else f"{value:g}"
+    state.field_text = str(value) if field in ("population", "generations", "step_limit", "protect_top") else f"{value:g}"
     state.field_replace = True
     pygame.key.start_text_input()
 
@@ -1214,11 +1235,12 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
         current = (
             state.step_limit if key == "step_limit" else
             state.kill_percentage if key == "kill_percentage" else
+            state.protect_top if key == "protect_top" else
             state.mutation_percentage if key == "mutation_percentage" else
             getattr(state.sensor_config, key) if key in DETECTOR_FIELDS else
             getattr(state.fuel_config, key)
         )
-        value = state.field_text + "|" if editing else str(current) if key == "step_limit" else f"{current:g}"
+        value = state.field_text + "|" if editing else str(current) if key in ("step_limit", "protect_top") else f"{current:g}"
         _text(surface, _fitted_text(value, fonts["number"], rect.width - 24), (rect.x + 12, rect.y + 9), fonts["number"])
     if state.settings_section == "Evolution":
         rect = rects["evaluation_backend"]
@@ -1228,7 +1250,7 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
     if state.fuel_input_error:
         _text(surface, state.fuel_input_error[:85], (panel.x + 24, panel.bottom - 84), fonts["small"], CORAL)
     else:
-        _text(surface, "Detector counts and angles evolve; ray length is a run setting" if state.settings_section == "Detectors" else "0% disables mutations; at least one parent is retained" if state.settings_section == "Evolution" else "Lowering capacity also caps starting fuel", (panel.x + 24, panel.bottom - 84), fonts["small"], MUTED)
+        _text(surface, "Detector counts and angles evolve; ray length is a run setting" if state.settings_section == "Detectors" else "Protection is based on fitness; parent selection among others stays weighted-random" if state.settings_section == "Evolution" else "Lowering capacity also caps starting fuel", (panel.x + 24, panel.bottom - 84), fonts["small"], MUTED)
     _draw_control_button(surface, rects["fuel_close"], "Done", fonts, mouse, focus, "fuel_close")
 
 
@@ -1245,7 +1267,7 @@ def _save_run_preset(state):
         preset = RunPreset(
             name=state.preset_name, population_size=state.population_size,
             generation_limit=state.generation_limit, step_limit=state.step_limit,
-            kill_percentage=state.kill_percentage, mutation_percentage=state.mutation_percentage,
+            kill_percentage=state.kill_percentage, protect_top=state.protect_top, mutation_percentage=state.mutation_percentage,
             fuel_config=state.fuel_config,
             sensor_config=state.sensor_config, seed_mode=state.seed_mode, seed=state.seed,
             evaluation_backend=state.evaluation_backend)
@@ -1262,7 +1284,7 @@ def _load_run_preset(state, index):
     if _training_active(state) or not 0 <= index < len(state.saved_presets):
         return
     preset = state.saved_presets[index]
-    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend"):
+    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "protect_top", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend"):
         setattr(state, name, getattr(preset, name))
     state.seed_mode = "random" if preset.seed_mode == "random" else "manual"
     state.seed = random_seed() if state.seed_mode == "random" else preset.seed
@@ -1539,7 +1561,8 @@ def _open_specimen_inspector(state, candidate):
     if result is None:
         return
     summary = next((item for item in state.summaries or [] if item.generation == state.view_generation), None)
-    selection = "Not selected yet" if summary is None else "Retained parent" if candidate in summary.survivor_candidates else "Culled from parent pool"
+    protected = set(getattr(summary, "protected_candidates", ())) if summary else set()
+    selection = "Not selected yet" if summary is None else "Protected" if candidate in protected else "Selected as parent" if candidate in summary.survivor_candidates else "Purged from parent pool"
     state.inspector = SpecimenInspector(result, state.playback_position, selection)
 
 
@@ -1619,6 +1642,22 @@ def _draw_population_workspace(
     survivors = set(summary.survivor_candidates) if summary else set()
     _text(surface, f"Alive {living_count} | Dead {dead_count} | Parents {len(survivors)}", (roster_panel.x + 16, roster_panel.y + 50), fonts["small"], SECONDARY)
 
+    family_counts: dict[str, int] = {}
+    for item in results:
+        family_counts[item.family_name] = family_counts.get(item.family_name, 0) + 1
+    review_rect = rects["review_generation"]
+    _draw_control_button(surface, review_rect, "Review gen", fonts, mouse, focus, "review_generation")
+    bar = rects["family_bar"]
+    family_range = f"{state.family_scroll + 1}-{min(len(family_counts), state.family_scroll + bar.width)}/{len(family_counts)} wheel" if len(family_counts) > bar.width else f"{len(family_counts)} families"
+    family_title = f"G{state.view_generation} families {family_range}"
+    title_width = max(0, review_rect.x - bar.x - 8)
+    _text(surface, _fitted_text(family_title, fonts["small"], title_width), (bar.x, bar.y - 22), fonts["small"], SECONDARY)
+    if family_counts:
+        from .family_bar import draw_family_bar
+        max_scroll = max(0, len(family_counts) - bar.width)
+        state.family_scroll = max(0, min(max_scroll, state.family_scroll))
+        draw_family_bar(surface, bar, family_counts, scroll=state.family_scroll, mouse=mouse)
+
     area = rects["roster_list"]
     pygame.draw.rect(surface, SURFACE, area, border_radius=6)
     cell_width = (area.width - 8) // 2
@@ -1650,7 +1689,10 @@ def _draw_population_workspace(
         _text(surface, life_state, (card.x + 8, card.y + 46), fonts["small"], outcome_color)
         if summary and state.playback_position >= max((entry.steps for entry in results), default=0):
             retained = item.candidate in survivors
-            _text(surface, "Parent" if retained else "Culled", (card.right - 48, card.y + 60), fonts["small"], AMBER if retained else MUTED)
+            protected = item.candidate in set(getattr(summary, "protected_candidates", ()))
+            status_label = "Protected" if protected else "Parent" if retained else "Purged"
+            status_color = GREEN if protected else AMBER if retained else MUTED
+            _text(surface, status_label, (card.right - fonts["small"].size(status_label)[0] - 8, card.y + 60), fonts["small"], status_color)
     for candidate, more_rect in _population_more_rects(Layout.for_size(*surface.get_size()), state).items():
         hover = more_rect.collidepoint(mouse)
         pygame.draw.rect(surface, EDGE_LIGHT if hover else SURFACE, more_rect, border_radius=4)
@@ -1693,6 +1735,7 @@ def _advance_population_playback(state: TrainingViewState, elapsed: float) -> No
         state.view_generation = next_generation
         state.selected_candidate = 1
         state.population_scroll = 0
+        state.family_scroll = 0
         state.playback_position = 0.0
     elif not _training_active(state) or not state.follow_generations:
         state.playback_position = float(end_step)
@@ -1735,7 +1778,7 @@ def _draw_training_page(
         detail = state.status_detail
         status_color = SECONDARY
     if state.population_view and state.run is not None:
-        detail = f"Viewing generation {state.view_generation}/{state.generation_limit} | Evaluation: {state.generations_completed}/{state.generation_limit} complete | Cull {state.kill_percentage:g}% | Mut {state.mutation_percentage:g}%"
+        detail = f"Viewing generation {state.view_generation}/{state.generation_limit} | Evaluation: {state.generations_completed}/{state.generation_limit} complete | Purge {state.kill_percentage:g}% | Protect top {state.protect_top} | Mut {state.mutation_percentage:g}%"
         if state.playback_playing and not any(item.generation == state.view_generation for item in state.summaries or []) and _training_active(state):
             detail += " | Preparing this generation"
     if state.seed_message and not state.seed_save_open and not state.seed_dropdown_open:
@@ -1990,6 +2033,8 @@ def _draw(
         _draw_seed_overlay(surface, layout, fonts, mouse, focus, training_state)
         if training_state.inspector is not None:
             training_state.inspector.draw(surface, fonts, mouse)
+        if training_state.generation_review is not None:
+            training_state.generation_review.draw(surface, layout, fonts, mouse, focus)
     elif page == "maps" and map_editor is not None:
         map_editor.draw(surface, layout.content_rect, fonts, mouse)
     elif page == "compare":
@@ -2079,6 +2124,14 @@ def _run_app() -> None:
             training_state.fuel_settings_open = True
             training_state.fuel_input_error = None
             focus = ("training", "kill_percentage")
+        elif target == "review_generation":
+            generation = training_state.view_generation
+            results = list((training_state.population_results or {}).get(generation, ()))
+            summary = next((item for item in training_state.summaries or () if item.generation == generation), None)
+            training_state.generation_review = GenerationReviewView(
+                results, summary=summary, generation=generation
+            )
+            focus = ("training", target)
         elif target == "preset_name":
             training_state.editing_preset_name = True
             training_state.preset_name_replace = True
@@ -2157,6 +2210,7 @@ def _run_app() -> None:
             training_state.view_generation = max(1, min(maximum, training_state.view_generation + delta))
             training_state.selected_candidate = 1
             training_state.population_scroll = 0
+            training_state.family_scroll = 0
             training_state.playback_position = 0.0
             training_state.playback_playing = False
             focus = ("training", target)
@@ -2199,6 +2253,8 @@ def _run_app() -> None:
         _update_training_state(training_state)
         comparison_state.update()
         runs_view.update()
+        if training_state.generation_review is not None:
+            training_state.generation_review.update(elapsed)
         if comparison_state.start_requested:
             comparison_state.start_requested = False
             if _training_active(training_state):
@@ -2214,6 +2270,7 @@ def _run_app() -> None:
                         fuel_config=training_state.fuel_config,
                         map_definition=training_state.map_definition,
                         kill_percentage=training_state.kill_percentage,
+                        protect_top=training_state.protect_top,
                         sensor_config=training_state.sensor_config,
                         step_limit=training_state.step_limit,
                         mutation_percentage=training_state.mutation_percentage,
@@ -2226,7 +2283,7 @@ def _run_app() -> None:
         if page == "training" and training_state.population_view:
             if training_state.inspector is not None:
                 training_state.inspector.update(elapsed)
-            else:
+            elif training_state.generation_review is None:
                 _advance_population_playback(training_state, elapsed)
         mouse = pygame.mouse.get_pos()
         layout = Layout.for_size(*screen.get_size())
@@ -2260,6 +2317,10 @@ def _run_app() -> None:
                 if training_state.inspector.handle_event(event):
                     training_state.inspector = None
                 continue
+            if page == "training" and training_state.generation_review is not None and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
+                if training_state.generation_review.handle_event(event, layout):
+                    training_state.generation_review = None
+                continue
             if page == "training" and _handle_seed_overlay_event(event, layout, training_state):
                 continue
             if page == "training" and _handle_run_preset_event(event, layout, training_state):
@@ -2290,7 +2351,7 @@ def _run_app() -> None:
                     if digits:
                         training_state.seed_text = training_state.seed_text + digits
                 elif page == "training" and training_state.editing_field:
-                    allowed = "0123456789." if training_state.editing_field in RUN_FIELDS else "0123456789"
+                    allowed = "0123456789." if training_state.editing_field in RUN_FIELDS and training_state.editing_field != "protect_top" else "0123456789"
                     digits = "".join(character for character in event.text if character in allowed)
                     if digits:
                         if training_state.field_replace:
@@ -2298,7 +2359,7 @@ def _run_app() -> None:
                             training_state.field_replace = False
                         proposed = training_state.field_text + digits
                         if proposed.count(".") <= 1:
-                            training_state.field_text = proposed if training_state.editing_field in ("population", "generations", "step_limit") else proposed[:12]
+                            training_state.field_text = proposed if training_state.editing_field in ("population", "generations", "step_limit", "protect_top") else proposed[:12]
             elif event.type == pygame.KEYDOWN:
                 if page == "training" and training_state.editing_seed:
                     if event.key == pygame.K_BACKSPACE:
@@ -2407,9 +2468,16 @@ def _run_app() -> None:
                     accumulator = 0.0
             elif event.type == pygame.MOUSEWHEEL:
                 if page == "training" and training_state.population_view:
-                    list_rect = _population_view_rects(layout)["roster_list"]
+                    pop_rects = _population_view_rects(layout)
+                    list_rect = pop_rects["roster_list"]
                     if list_rect.collidepoint(pygame.mouse.get_pos()):
                         training_state.population_scroll = max(0, training_state.population_scroll - event.y)
+                    elif pop_rects["family_bar"].collidepoint(pygame.mouse.get_pos()):
+                        entries = (training_state.population_results or {}).get(training_state.view_generation, ())
+                        family_count = len({item.family_name for item in entries})
+                        max_scroll = max(0, family_count - pop_rects["family_bar"].width)
+                        step = max(1, pop_rects["family_bar"].width // 2)
+                        training_state.family_scroll = max(0, min(max_scroll, training_state.family_scroll - event.y * step))
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if page == "training" and training_state.editing_seed:
                     _finish_seed_edit(training_state, commit=True)
@@ -2480,7 +2548,7 @@ def _run_app() -> None:
                         )
                         if training_state.population_view:
                             selected_control = next(
-                                (key for key, rect in _population_view_rects(layout).items() if key not in ("map", "roster", "roster_list") and rect.collidepoint(event.pos)),
+                                (key for key, rect in _population_view_rects(layout).items() if key not in ("map", "roster", "roster_list", "family_bar") and rect.collidepoint(event.pos)),
                                 selected_control,
                             )
                         if selected_control == "start" and _training_active(training_state):

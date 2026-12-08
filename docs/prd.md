@@ -46,7 +46,7 @@ Evolution can be difficult to understand from code or a final score alone. Glowb
 - Training results do not depend on animation speed or display refresh rate.
 - Visitors can name, save, and load run-setting presets containing population, generation count, seed behavior/value, culling, step limit, fuel, and detector configuration. The versioned local JSON preset library validates settings before applying them and replaces existing names case-insensitively.
 - Start run opens the population map and plays complete generations in order at the selected viewing speed. Faster background evaluation does not skip visible generations.
-- Visitors can set Cull bottom % (0–99; default 95). After ranking by fitness, the top remaining candidates are retained and supply all parents. Survivor count is rounded up, with at least one parent. Culling is separate from collision/fuel death during an episode.
+- Visitors can set Purge % (0-100; default 95) and Protect top X contenders (default 0). A separate seeded stream samples evictions without replacement using worst-to-best rank weights N through 1; equal-fitness ties share the mean rank weight. Every unprotected specimen can be evicted. The draw removes floor(N x percentage / 100), capped to preserve protected contenders and at least one parent. Protection is clamped to population size. Summaries and breeding reuse the same draw. Purging is separate from collision and fuel death.
 
 ### Seed library and playback speed
 
@@ -62,7 +62,7 @@ Evolution can be difficult to understand from code or a final score alone. Glowb
 - Every detector consumes fuel continuously while its specimen is active: detector count multiplied by the configurable fuel-per-detector-per-second factor (default 0.01). Movement fuel cost remains additional. Generation fuel charts report detector cost separately.
 - Founders receive seeded random family names and unique generation/specimen codes. Descendants retain the primary parent's family and record immediate parent codes. Displayed names do not change simulation random streams.
 - Family naming uses a stable, readable founder-family prefix with generation, member, and branch identifiers. A helper assigns family colors consistently across maps, grids, inspectors, and saved run records. This scope does not include a family tree view.
-- Run settings > Evolution offers CPU/GPU selection for optional acceleration. Install GPU dependencies with `python -m pip install -e '.[gpu]'` (PyOpenCL and NumPy). CPU fallback remains available and the actual backend is visible. GPU work is ray sensing and policy inference; collision and fuel simulation remain on CPU. No speedup claim is made without measurement, and CPU/GPU results are not promised bit-identical. The policy receives ray readings alone.
+- Run settings > Evolution offers CPU/GPU selection for optional acceleration. Install GPU dependencies with `python -m pip install -e '.[gpu]'` (PyOpenCL and NumPy). CPU fallback remains available and the actual backend is visible. GPU work includes sensing, inference, movement, swept collision, fuel/recharge, and terminal outcomes with resident device state and bounded multi-step dispatches. Genomes and map buffers upload once per evaluation tile. The CPU assembles completed records and playback traces; it does not simulate each evaluation step. No speedup claim is made without measurement, and CPU/GPU results are not promised bit-identical. The policy receives ray readings alone.
 
 ### Dashboard and comparison
 
@@ -116,7 +116,7 @@ The policy still receives only its ray readings. Waypoints define the route and 
 - For v4, waypoints define the ordered route, success condition, and progress score. Charging over a fixed step uses the average of the start and end proximity rates.
 - Before starting a run, visitors can configure starting fuel, fuel capacity, movement cost per pixel, recharge multiplier, charging range, and whether border walls recharge. Starting fuel must be between zero and capacity; capacity and charging range must be positive; cost and multiplier can be zero. These values are stored with evaluated specimens and reused on replay. The values in the preceding rules are defaults; recharge rate scales by the configured multiplier.
 - Collision fitness is `max(0, 1,000 × progress − 100)`; running out of fuel is `max(0, 1,000 × progress − 150)`; timeout fitness is `1,000 × progress`.
-- Equal-fitness candidates keep their original order in generation summaries. The configured cull percentage limits the parent pool; tournament selection, crossover, and mutation use the seeded variation stream. Surviving genomes are copied unchanged before the rest of the next generation is bred.
+- Equal-fitness candidates keep their original order in generation summaries. The actual seeded weighted-purge survivors supply the parent pool; tournament selection, crossover, and mutation use the seeded variation stream. Surviving genomes are copied unchanged before the rest of the next generation is bred.
 - Mutation percentage is configurable from 0 to 100, defaults to 0, and sets the independent mutation chance for each child gene, detector angle, or detector count. At 0%, child creation still uses selection and crossover but performs no mutations.
 
 Training evaluation does not use graphics timing. Population creation and genetic variation use separate seeded random streams. Fitness-version changes must be recorded before results are compared across versions.
@@ -178,3 +178,7 @@ Slice 6 run records, family naming/colors, optional GPU acceleration, and v5 exp
 - **Overclaiming from small samples:** show sample counts, equal budgets, and failures; avoid claims beyond this course and configuration.
 - **Training blocks interaction:** keep evaluation independent of rendering and move long-running work off the UI thread if measurements show the interface becoming unresponsive.
 - **Run incompatibility:** version course, algorithm, and configuration and validate imported records before replay.
+
+## Generation review and family composition
+
+The viewed generation has a family composition color bar. A dedicated review view sorts every specimen by descending fitness and labels actual Protected, Retained, and Evicted decisions from the generation summary. Individual cards open the existing detailed inspector and preserve review scroll when closed. A pending generation is not assigned invented eviction outcomes.

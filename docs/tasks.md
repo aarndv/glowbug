@@ -77,7 +77,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - Stopping retains every completed episode and the last complete generation; an interrupted episode is not counted as complete.
 - Run settings > Evolution includes an uncapped positive Step limit. The chosen limit is stored with each specimen and preserved for replay; reaching it produces timeout even if fuel remains.
 - Start run opens all-specimen playback automatically. Each generation plays to its final simulation step at the selected speed, then advances in order; background evaluation cannot skip the viewed generation.
-- Run settings include Cull bottom % (0-99; default 95). Only retained candidates can supply parents; their genomes are copied before filling the next population.
+- Run settings include Purge % (0-100; default 95) and Protect top X contenders (default 0). A separate seeded stream samples evictions without replacement with worst-to-best rank weights N..1 and equal weights for fitness ties. Protected contenders are excluded; every other candidate remains eligible. The actual survivor draw is shown and reused for breeding, with at least one parent.
 - Run settings include Mutation % (0-100; default 0). The value is the per-trait chance of mutating a child gene, detector angle, or detector count; at 0%, breeding uses selection and crossover without mutation. Named presets preserve this setting.
 - Fitness and fuel charts scale the y-axis to observed values with headroom, readable ticks, and a zero baseline; empty and all-zero data use a safe fallback.
 - Run settings > Presets saves and loads named configurations containing population, generation count, seed behavior/value, culling, mutation rate, step limit, fuel, and detector settings. A versioned local JSON library replaces matching names case-insensitively and validates data before applying it.
@@ -152,7 +152,7 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 - Visitors can replay an individual episode and explicitly start background Verify replay against the recorded outcome, steps, and fitness.
 - Import/export does not discard completed results or silently replace a policy or configuration.
 - Readable family names use a stable founder-family prefix with generation/member/branch identifiers. Family colors are consistent across map, grid, inspector, and records; no family tree view is included.
-- Optional GPU acceleration is selectable in Run settings > Evolution > CPU/GPU. PyOpenCL and NumPy are optional (`python -m pip install -e '.[gpu]'`); CPU fallback remains available and the actual backend is visible. GPU workload is ray sensing and policy inference; collision and fuel remain on CPU. No unmeasured speedup or bit-identical CPU/GPU result is promised. Policy inputs remain rays alone.
+- Optional GPU acceleration is selectable in Run settings > Evolution > CPU/GPU. PyOpenCL and NumPy are optional (`python -m pip install -e '.[gpu]'`); CPU fallback remains available and the actual backend is visible. GPU evaluation keeps state, map, and genomes resident and runs sensing, policy inference, movement, swept collision, recharge/fuel, and terminal outcomes in bounded multi-step chunks. CPU work assembles records and playback traces. No unmeasured speedup or bit-identical CPU/GPU result is promised. Policy inputs remain rays alone.
 - Fitness version `ray-only-exploration-v5` removes incomplete next-waypoint-distance shaping. For incomplete episodes, coverage is unique 30 px grid cells whose path points are at least one agent radius from obstacles, excluding the spawn cell and capped at 12% of arena cells; coverage contributes up to 800 points. Final straight-line displacement from spawn contributes up to 100 points, normalized by 35% of the arena diagonal. Collision multiplies that subtotal by 0.85, out-of-fuel by 0.90, and timeout has no multiplier penalty; totals cap at 999. There is no bonus for time alive, unused fuel, or recharging. Success remains 2,000 to 3,000 based on speed and always outranks failure. Replays retain v4 `ray-only-route-progress-v4` where applicable. Grid coverage is a coarse arena-relative proxy, and final displacement cannot distinguish routes with different path shapes or effort.
 
 ## Slice 7 — Package and release the desktop demonstration
@@ -189,3 +189,9 @@ This backlog breaks the [PRD](prd.md) into end-to-end increments. Each slice sho
 ## Suggested delivery order
 
 Deliver slices in order because each proves behavior needed by the next. Keep each slice small enough to demonstrate end to end; split a slice only when the split still produces a usable result across its relevant domains. Map editing now precedes batch comparison. Slices 5 and 6 are implemented; family tree exploration and Slice 7 release packaging remain.
+
+## Population inspection extension
+
+- A family composition bar identifies current-generation families with stable colors and counts.
+- Review generation opens a separate fitness-sorted specimen grid using actual eviction/protection decisions, and each card opens the detailed inspector.
+- Closing an inspector restores review position; pending generation summaries do not imply completed eviction decisions.

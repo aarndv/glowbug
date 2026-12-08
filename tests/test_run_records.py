@@ -12,7 +12,7 @@ from glowbug.training import ReactivePolicy
 
 class RunRecordTests(unittest.TestCase):
     def test_roundtrip_replay_and_reject_tampering_without_rewrite(self):
-        config = TrainingConfig(seed=7, population_size=1, generation_limit=1, step_limit=80)
+        config = TrainingConfig(seed=7, population_size=1, generation_limit=1, step_limit=80, protect_top=1)
         genome = PolicyGenome((0.0,) * 26, tuple(i * 6.283185307179586 / 12 for i in range(12)))
         result = evaluate_policy(config, ReactivePolicy(genome, config.sensor_config), genome,
                                  1, 1, "Test family", "Test candidate")
@@ -22,6 +22,7 @@ class RunRecordTests(unittest.TestCase):
             path = Path(tmp) / "run.json"
             save_run_record(record, path)
             loaded = load_run_record(path)
+            self.assertEqual(loaded.config.protect_top, 1)
             self.assertEqual(record_to_dict(loaded), record_to_dict(record))
             verify_episode(loaded.results["evolved"][0])
 
