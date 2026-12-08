@@ -63,7 +63,7 @@ class SpecimenInspector:
             elif event.key == pygame.K_LEFTBRACKET:
                 self.speed = max(.125, self.speed / 2)
             elif event.key == pygame.K_RIGHTBRACKET:
-                self.speed = min(16.0, self.speed * 2)
+                self.speed = min(64.0, self.speed * 2)
         elif event.type == pygame.MOUSEWHEEL:
             position = pygame.mouse.get_pos()
             if self._detail_rect.collidepoint(position):
@@ -86,7 +86,7 @@ class SpecimenInspector:
                 elif target == "slower":
                     self.speed = max(.125, self.speed / 2)
                 elif target == "faster":
-                    self.speed = min(16.0, self.speed * 2)
+                    self.speed = min(64.0, self.speed * 2)
                 if target is not None:
                     return False
                 if self._close_rect.collidepoint(event.pos):
@@ -226,7 +226,7 @@ class SpecimenInspector:
         rows=[("Identity",None),("Name",r.codename),("Family",r.family_name),("Generation / candidate",f"{r.generation} / {r.candidate}"),("Seed",str(r.seed)),("Map",r.map_definition.name),("Selection",self.selection_status),
               ("Current state",None),("Step",f"{self.elapsed:.2f} / {r.steps}"),("Position",f"{self._state()[0][0]:.2f}, {self._state()[0][1]:.2f}"),("Heading",f"{self._state()[1]*180/pi:.2f}°"),("Fuel",f"{self._state()[2]:.3f} / {r.fuel_config.capacity:g}"),("Sensor readings",self._sensor_summary()),
               ("Final result",None),("Outcome",self._outcome_label()),("Episode duration",f"{r.steps} / {r.step_limit} steps · {r.steps/60:.2f}s of {r.step_limit/60:.2f}s limit"),("Fitness",f"{r.fitness:.4f}"),("Progress score",str(r.progress_score)),("Steps",str(r.steps)),("Fuel remaining at end",f"{r.fuel_remaining:.4f}"),("Episode fuel consumed",f"{r.fuel_consumed:.4f}"),("Episode fuel recharged",f"{r.fuel_recharged:.4f}"),("Episode detector cost",f"{r.detector_fuel_consumed:.4f}"),
-              ("Configuration",None),("Fuel config",f"start {r.fuel_config.start_amount:g}; capacity {r.fuel_config.capacity:g}; movement {r.fuel_config.movement_cost:g}; recharge ×{r.fuel_config.recharge_multiplier:g}; range {r.fuel_config.charge_range:g}"),("Sensor config",f"length {r.sensor_config.ray_length:g}; allowed rays {r.sensor_config.min_rays}–{r.sensor_config.max_rays}; cost/ray/s {r.sensor_config.fuel_per_ray_second:g}"),("Parent codes",", ".join(r.parent_codes) or "None"),
+              ("Configuration",None),("Fuel config",f"start {r.fuel_config.start_amount:g}; capacity {r.fuel_config.capacity:g}; movement {r.fuel_config.movement_cost:g}; recharge ×{r.fuel_config.recharge_multiplier:g}; range {r.fuel_config.charge_range:g}; border walls {'on' if r.fuel_config.recharge_at_walls else 'off'}"),("Sensor config",f"length {r.sensor_config.ray_length:g}; allowed rays {r.sensor_config.min_rays}–{r.sensor_config.max_rays}; cost/ray/s {r.sensor_config.fuel_per_ray_second:g}"),("Parent codes",", ".join(r.parent_codes) or "None"),
               ("Ray readings · current heading",None)]
         for i,angle in enumerate(r.genome.ray_angles):
             hit=r.map_definition.course.raycast(self._state()[0],self._state()[1]+angle,r.sensor_config.ray_length)

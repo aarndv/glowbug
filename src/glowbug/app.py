@@ -61,7 +61,7 @@ CORAL = (211, 111, 105)
 RAY_MISS = (151, 157, 161)
 COURSE = (35, 35, 37)
 OBSTACLE = (86, 86, 90)
-PLAYBACK_SPEEDS = (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+PLAYBACK_SPEEDS = (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
 FUEL_FIELDS = {
     "start_amount": ("Starting fuel", "Fuel available when each specimen spawns"),
     "capacity": ("Fuel capacity", "Maximum fuel a specimen can hold"),
@@ -70,6 +70,9 @@ FUEL_FIELDS = {
     "charge_range": ("Charging range / px", "Clearance from the specimen edge to an obstacle"),
 }
 
+FUEL_TOGGLES = {
+    "recharge_at_walls": ("Recharge at border walls", "Charging distance is measured from the specimen edge"),
+}
 DETECTOR_FIELDS = {
     "ray_length": ("Ray length / px", "Maximum distance each detector can sense"),
     "min_rays": ("Minimum detectors", "Smallest allowed layout (1-32)"),
@@ -77,16 +80,25 @@ DETECTOR_FIELDS = {
     "fuel_per_ray_second": ("Fuel / detector / second", "Extra sensing cost, even when stationary"),
 }
 SETTINGS_SECTIONS = {
-    "Evolution": {"kill_percentage": ("Cull bottom %", "Lowest fitness removed from the parent pool (0-99%)"), "step_limit": ("Step limit", "Maximum simulation steps per specimen") },
-    "Fuel": FUEL_FIELDS,
+    "Evolution": {
+        "kill_percentage": ("Cull bottom %", "Lowest fitness removed from the parent pool (0-99%)"),
+        "mutation_percentage": ("Mutation %", "Chance each evolvable trait mutates (0-100%)"),
+        "step_limit": ("Step limit", "Maximum simulation steps per specimen"),
+    },
+    "Fuel": {**FUEL_FIELDS, **FUEL_TOGGLES},
     "Detectors": DETECTOR_FIELDS,
     "Presets": {},
 }
-RUN_FIELDS = {"kill_percentage": ("Cull bottom %", "Lowest fitness removed from the parent pool (0-99%)"), "step_limit": ("Step limit", "Maximum simulation steps per specimen"), **FUEL_FIELDS, **DETECTOR_FIELDS}
+RUN_FIELDS = {
+    "kill_percentage": ("Cull bottom %", "Lowest fitness removed from the parent pool (0-99%)"),
+    "mutation_percentage": ("Mutation %", "Chance each evolvable trait mutates (0-100%)"),
+    "step_limit": ("Step limit", "Maximum simulation steps per specimen"),
+    **FUEL_FIELDS, **DETECTOR_FIELDS,
+}
 
 
 def _fuel_settings_rects(layout, state=None):
-    panel = pygame.Rect(0, 0, 640, 532)
+    panel = pygame.Rect(0, 0, 640, 600)
     panel.center = layout.content_rect.center
     rects = {"panel": panel, "fuel_close": pygame.Rect(panel.right - 128, panel.bottom - 52, 104, 32)}
     section = state.settings_section if state is not None else "Evolution"
@@ -248,6 +260,7 @@ class TrainingViewState:
     fuel_config: FuelConfig = FuelConfig()
     map_definition: MapDefinition = field(default_factory=default_map)
     kill_percentage: float = 95.0
+    mutation_percentage: float = 0.0
     step_limit: int = 900
     sensor_config: SensorConfig = SensorConfig()
     settings_section: str = "Evolution"
@@ -1033,7 +1046,7 @@ def _start_training(state: TrainingViewState) -> None:
         f"{state.generation_limit} generations."
     )
     state.run = TrainingRun(
-        TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, sensor_config=state.sensor_config, step_limit=state.step_limit)
+        TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, sensor_config=state.sensor_config, step_limit=state.step_limit, mutation_percentage=state.mutation_percentage)
     )
     state.run.start()
 
@@ -1074,6 +1087,12 @@ def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
                 if not 0 <= value <= 99:
                     raise ValueError("Cull bottom must be between 0 and 99 percent")
                 state.kill_percentage = value
+                state.fuel_input_error = None
+            elif field == "mutation_percentage":
+                value = float(state.field_text)
+                if not 0 <= value <= 100:
+                    raise ValueError("Mutation must be between 0 and 100 percent")
+                state.mutation_percentage = value
                 state.fuel_input_error = None
             elif field in DETECTOR_FIELDS:
                 value = int(state.field_text) if field in ("min_rays", "max_rays") else float(state.field_text)
@@ -1119,6 +1138,8 @@ def _begin_training_field(state: TrainingViewState, field: str) -> None:
         value = state.step_limit
     elif field == "kill_percentage":
         value = state.kill_percentage
+    elif field == "mutation_percentage":
+        value = state.mutation_percentage
     elif field in DETECTOR_FIELDS:
         value = getattr(state.sensor_config, field)
     elif field in FUEL_FIELDS:
@@ -1153,16 +1174,26 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
         rect = rects[key]
         _text(surface, label, (panel.x + 24, rect.y), fonts["body"])
         _text(surface, help_text, (panel.x + 24, rect.y + 22), fonts["small"], SECONDARY)
+        if key == "recharge_at_walls":
+            enabled = state.fuel_config.recharge_at_walls
+            _draw_control_button(surface, rect, "On" if enabled else "Off", fonts, mouse, focus, key)
+            continue
         editing = state.editing_field == key
         pygame.draw.rect(surface, SURFACE, rect, border_radius=8)
         pygame.draw.rect(surface, AMBER if editing or focus == ("training", key) else EDGE, rect, 1, border_radius=8)
-        current = state.step_limit if key == "step_limit" else state.kill_percentage if key == "kill_percentage" else getattr(state.sensor_config, key) if key in DETECTOR_FIELDS else getattr(state.fuel_config, key)
+        current = (
+            state.step_limit if key == "step_limit" else
+            state.kill_percentage if key == "kill_percentage" else
+            state.mutation_percentage if key == "mutation_percentage" else
+            getattr(state.sensor_config, key) if key in DETECTOR_FIELDS else
+            getattr(state.fuel_config, key)
+        )
         value = state.field_text + "|" if editing else str(current) if key == "step_limit" else f"{current:g}"
         _text(surface, _fitted_text(value, fonts["number"], rect.width - 24), (rect.x + 12, rect.y + 9), fonts["number"])
     if state.fuel_input_error:
         _text(surface, state.fuel_input_error[:85], (panel.x + 24, panel.bottom - 84), fonts["small"], CORAL)
     else:
-        _text(surface, "Detector counts and angles evolve; ray length is a run setting" if state.settings_section == "Detectors" else "At least one parent is retained" if state.settings_section == "Evolution" else "Lowering capacity also caps starting fuel", (panel.x + 24, panel.bottom - 84), fonts["small"], MUTED)
+        _text(surface, "Detector counts and angles evolve; ray length is a run setting" if state.settings_section == "Detectors" else "0% disables mutations; at least one parent is retained" if state.settings_section == "Evolution" else "Lowering capacity also caps starting fuel", (panel.x + 24, panel.bottom - 84), fonts["small"], MUTED)
     _draw_control_button(surface, rects["fuel_close"], "Done", fonts, mouse, focus, "fuel_close")
 
 
@@ -1179,7 +1210,8 @@ def _save_run_preset(state):
         preset = RunPreset(
             name=state.preset_name, population_size=state.population_size,
             generation_limit=state.generation_limit, step_limit=state.step_limit,
-            kill_percentage=state.kill_percentage, fuel_config=state.fuel_config,
+            kill_percentage=state.kill_percentage, mutation_percentage=state.mutation_percentage,
+            fuel_config=state.fuel_config,
             sensor_config=state.sensor_config, seed_mode=state.seed_mode, seed=state.seed)
         save_preset(preset)
         _reload_run_presets(state)
@@ -1194,7 +1226,7 @@ def _load_run_preset(state, index):
     if _training_active(state) or not 0 <= index < len(state.saved_presets):
         return
     preset = state.saved_presets[index]
-    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "fuel_config", "sensor_config"):
+    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage", "fuel_config", "sensor_config"):
         setattr(state, name, getattr(preset, name))
     state.seed_mode = "random" if preset.seed_mode == "random" else "manual"
     state.seed = random_seed() if state.seed_mode == "random" else preset.seed
@@ -1504,6 +1536,15 @@ def _draw_population_workspace(
         config = selected.fuel_config
         course = selected.map_definition.course
         clearance = min((shape_clearance(position, obstacle) - AGENT_RADIUS for _, obstacle in course.obstacles), default=float("inf"))
+        if config.recharge_at_walls:
+            bounds = course.bounds
+            wall_clearance = min(
+                position[0] - bounds.left,
+                bounds.right - position[0],
+                position[1] - bounds.top,
+                bounds.bottom - position[1],
+            ) - AGENT_RADIUS
+            clearance = min(clearance, wall_clearance)
         charge_rate = MAX_CHARGE_PER_SECOND * config.recharge_multiplier * (1.0 - clearance / config.charge_range) if 0.0 < clearance < config.charge_range else 0.0
         _text(surface, f"{selected.codename}", (map_panel.right - 292, map_panel.y + 18), fonts["small"], CORAL if status == "Dead" else SECONDARY)
     else:
@@ -1656,7 +1697,7 @@ def _draw_training_page(
         detail = state.status_detail
         status_color = SECONDARY
     if state.population_view and state.run is not None:
-        detail = f"Viewing generation {state.view_generation}/{state.generation_limit} | Evaluation: {state.generations_completed}/{state.generation_limit} complete | Cull bottom {state.kill_percentage:g}%"
+        detail = f"Viewing generation {state.view_generation}/{state.generation_limit} | Evaluation: {state.generations_completed}/{state.generation_limit} complete | Cull {state.kill_percentage:g}% | Mut {state.mutation_percentage:g}%"
         if state.playback_playing and not any(item.generation == state.view_generation for item in state.summaries or []) and _training_active(state):
             detail += " | Preparing this generation"
     if state.seed_message and not state.seed_save_open and not state.seed_dropdown_open:
@@ -2014,6 +2055,13 @@ def _run_app() -> None:
             training_state.editing_preset_name = False
             pygame.key.stop_text_input()
             focus = ("training", "fuel_settings")
+        elif target == "recharge_at_walls" and not _training_active(training_state):
+            training_state.fuel_config = replace(
+                training_state.fuel_config,
+                recharge_at_walls=not training_state.fuel_config.recharge_at_walls,
+            )
+            training_state.fuel_input_error = None
+            focus = ("training", target)
         elif target in ("population", "generations", *RUN_FIELDS):
             _begin_training_field(training_state, target)
             focus = ("training", target)

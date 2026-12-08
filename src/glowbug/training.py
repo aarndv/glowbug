@@ -34,6 +34,7 @@ class TrainingConfig:
     kill_percentage: float = 95.0
     sensor_config: SensorConfig = field(default_factory=SensorConfig)
     step_limit: int = EPISODE_LIMIT
+    mutation_percentage: float = 0.0
 
     def __post_init__(self) -> None:
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in (self.population_size, self.generation_limit)):
@@ -42,6 +43,8 @@ class TrainingConfig:
             raise ValueError("step_limit must be a positive whole number")
         if not isfinite(self.kill_percentage) or not 0.0 <= self.kill_percentage <= 99.0:
             raise ValueError("kill_percentage must be finite and between 0 and 99")
+        if not isfinite(self.mutation_percentage) or not 0.0 <= self.mutation_percentage <= 100.0:
+            raise ValueError("mutation_percentage must be finite and between 0 and 100")
 
 
 @dataclass(frozen=True)
@@ -178,7 +181,10 @@ class TrainingRun:
             summary = self._summarize(generation, generation_results, self.config.kill_percentage)
             generations_completed += 1; self._events.put(("generation", summary))
             if generation < self.config.generation_limit:
-                population, family, parents = self._breed_named(generation_results, variation_rng, name_rng, self.config.kill_percentage, self.config.sensor_config, generation + 1)
+                population, family, parents = self._breed_named(
+                    generation_results, variation_rng, name_rng, self.config.kill_percentage,
+                    self.config.sensor_config, generation + 1, self.config.mutation_percentage,
+                )
         status = "stopped" if self._stop_event.is_set() else "completed"
         self._events.put(("finished", (status, episodes_completed, generations_completed)))
 
@@ -217,12 +223,12 @@ class TrainingRun:
         return GenerationSummary(generation, ordered[0].fitness, median, sum(r.outcome is Outcome.SUCCESS for r in results), sum(r.outcome is Outcome.COLLISION for r in results), sum(r.outcome is Outcome.OUT_OF_FUEL for r in results), sum(r.outcome is Outcome.TIMEOUT for r in results), sum(r.fuel_consumed for r in results)/len(results), sum(r.fuel_recharged for r in results)/len(results), sum(r.fuel_remaining for r in results)/len(results), ordered[0], tuple(r.candidate for r in ordered[:survivor_count]), kill_percentage, sum(len(r.genome.ray_angles) for r in results)/len(results), sum(r.detector_fuel_consumed for r in results)/len(results))
 
     @staticmethod
-    def _breed(results: list[EpisodeResult], rng: random.Random, kill_percentage: float = 95.0, sensor_config: SensorConfig | None = None) -> list[PolicyGenome]:
+    def _breed(results: list[EpisodeResult], rng: random.Random, kill_percentage: float = 95.0, sensor_config: SensorConfig | None = None, mutation_percentage: float = 0.0) -> list[PolicyGenome]:
         config = sensor_config if sensor_config is not None else SensorConfig()
-        return TrainingRun._breed_named(results, rng, random.Random(0), kill_percentage, config, results[0].generation + 1)[0]
+        return TrainingRun._breed_named(results, rng, random.Random(0), kill_percentage, config, results[0].generation + 1, mutation_percentage)[0]
 
     @staticmethod
-    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
+    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
         ranked = sorted(results, key=lambda r:r.fitness, reverse=True)
         survivors = ranked[:_survivor_count(len(ranked), kill_percentage)]
         genomes = [r.genome for r in survivors]
@@ -232,16 +238,19 @@ class TrainingRun:
             return max(rng.sample(survivors, k=min(3,len(survivors))), key=lambda r:r.fitness)
         while len(genomes) < len(results):
             a, b = select_parent(), select_parent()
-            child = _crossbreed(a.genome, b.genome, rng, sensor_config)
+            child = _crossbreed(a.genome, b.genome, rng, sensor_config, mutation_percentage)
             genomes.append(child); families.append(a.family_name)
             parents.append(tuple(dict.fromkeys((a.codename, b.codename))))
         return genomes, families, parents
 
 
-def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: SensorConfig) -> PolicyGenome:
+def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: SensorConfig, mutation_percentage: float = 0.0) -> PolicyGenome:
+    if not isfinite(mutation_percentage) or not 0.0 <= mutation_percentage <= 100.0:
+        raise ValueError("mutation_percentage must be finite and between 0 and 100")
+    mutation_rate = mutation_percentage / 100.0
     na, nb = len(a.ray_angles), len(b.ray_angles)
     n = max(config.min_rays, min(config.max_rays, round((na+nb)/2)))
-    if rng.random() < 0.2:
+    if rng.random() < mutation_rate:
         n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1))))
     # Keep each ray's angle and its steering/speed weights together through crossover.
     def parts(genome):
@@ -250,16 +259,19 @@ def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: Se
         return w[0], rays, w[1+count]
     pa,pb=parts(a),parts(b)
     def mix(x,y,lo=-4,hi=4,scale=.3):
-        v=(x if rng.random()<.5 else y)
-        if rng.random()<.18: v+=rng.gauss(0,scale)
+        v = x if rng.random() < .5 else y
+        if rng.random() < mutation_rate:
+            v += rng.gauss(0, scale)
         return max(lo,min(hi,v))
+
+    def mutate_angle(angle):
+        return (angle + rng.gauss(0, .18)) % (2*pi) if rng.random() < mutation_rate else angle
     available = pa[1] + pb[1]
     rays=[]
     while available and len(rays)<n:
         ray=available.pop(rng.randrange(len(available)))
         angle,turn_weight,speed_weight=ray
-        if rng.random()<.12: angle=(angle+rng.gauss(0,.18))%(2*pi)
-        rays.append((angle,mix(turn_weight,turn_weight),mix(speed_weight,speed_weight)))
+        rays.append((mutate_angle(angle), mix(turn_weight,turn_weight), mix(speed_weight,speed_weight)))
     while len(rays)<n:
         rays.append((rng.uniform(0,2*pi),rng.uniform(-.8,.8),rng.uniform(-.35,.35)))
     rays.sort(key=lambda ray: ray[0])

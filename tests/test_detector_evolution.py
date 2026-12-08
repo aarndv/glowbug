@@ -31,3 +31,20 @@ class DetectorEvolutionTests(unittest.TestCase):
         self.assertEqual(exact.outcome, Outcome.OUT_OF_FUEL)
         self.assertAlmostEqual(exact.detector_fuel_consumed, exact_cost)
         self.assertEqual(exact.fuel, 0.0)
+
+    def test_border_wall_recharge_can_be_disabled(self):
+        sensors = SensorConfig(fuel_per_ray_second=0)
+        outcomes = []
+        for enabled in (True, False):
+            episode = Episode(
+                Scenario.TIMEOUT,
+                fuel_config=FuelConfig(start_amount=10, capacity=20, movement_cost=0, recharge_at_walls=enabled),
+                sensor_config=sensors,
+            )
+            episode.step()
+            outcomes.append((episode.fuel, episode.fuel_recharged, episode.charge_rate))
+
+        self.assertGreater(outcomes[0][0], 10)
+        self.assertGreater(outcomes[0][1], 0)
+        self.assertGreater(outcomes[0][2], 0)
+        self.assertEqual(outcomes[1], (10, 0, 0))

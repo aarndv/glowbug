@@ -24,6 +24,7 @@ class RunPreset:
     sensor_config: SensorConfig
     seed_mode: str = "random"
     seed: int = 0
+    mutation_percentage: float = 0.0
 
 
 def default_preset_path() -> Path:
@@ -33,7 +34,7 @@ def default_preset_path() -> Path:
 
 _TOP_FIELDS = {"version", "presets"}
 _PRESET_FIELDS = {
-    "name", "population_size", "generation_limit", "step_limit", "kill_percentage",
+    "name", "population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage",
     "fuel_config", "sensor_config", "seed_mode", "seed",
 }
 
@@ -62,12 +63,16 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
             kill_percentage=preset.kill_percentage,
             fuel_config=preset.fuel_config,
             sensor_config=preset.sensor_config,
+            mutation_percentage=preset.mutation_percentage,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid run settings: {exc}") from exc
     return RunPreset(
-        preset.name.strip(), preset.population_size, preset.generation_limit, preset.step_limit,
-        preset.kill_percentage, preset.fuel_config, preset.sensor_config, preset.seed_mode, preset.seed,
+        name=preset.name.strip(), population_size=preset.population_size,
+        generation_limit=preset.generation_limit, step_limit=preset.step_limit,
+        kill_percentage=preset.kill_percentage, fuel_config=preset.fuel_config,
+        sensor_config=preset.sensor_config, mutation_percentage=preset.mutation_percentage,
+        seed_mode=preset.seed_mode, seed=preset.seed,
     )
 
 
@@ -75,7 +80,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
     label = f"preset {index}"
     if not isinstance(record, dict):
         raise ValueError(f"{label} must be an object")
-    missing = _PRESET_FIELDS - record.keys()
+    missing = (_PRESET_FIELDS - {"mutation_percentage"}) - record.keys()
     extra = record.keys() - _PRESET_FIELDS
     if missing or extra:
         details = []
@@ -91,7 +96,8 @@ def _from_record(record: Any, index: int) -> RunPreset:
     sensor_fields = set(SensorConfig.__dataclass_fields__)
     for key, expected in (("fuel_config", fuel_fields), ("sensor_config", sensor_fields)):
         fields = record[key]
-        missing_inner, extra_inner = expected - fields.keys(), fields.keys() - expected
+        optional_inner = {"recharge_at_walls"} if key == "fuel_config" else set()
+        missing_inner, extra_inner = (expected - fields.keys()) - optional_inner, fields.keys() - expected
         if missing_inner or extra_inner:
             details = []
             if missing_inner:
@@ -106,6 +112,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
             kill_percentage=record["kill_percentage"],
             fuel_config=FuelConfig(**record["fuel_config"]),
             sensor_config=SensorConfig(**record["sensor_config"]),
+            mutation_percentage=record.get("mutation_percentage", 0.0),
             seed_mode=record["seed_mode"], seed=record["seed"],
         )
         return _valid_preset(preset)
@@ -155,6 +162,7 @@ def save_preset(preset: RunPreset, path: str | Path | None = None) -> RunPreset:
                 "generation_limit": entry.generation_limit,
                 "step_limit": entry.step_limit,
                 "kill_percentage": entry.kill_percentage,
+                "mutation_percentage": entry.mutation_percentage,
                 "fuel_config": asdict(entry.fuel_config),
                 "sensor_config": asdict(entry.sensor_config),
                 "seed_mode": entry.seed_mode,

@@ -33,6 +33,7 @@ class FuelConfig:
     movement_cost: float = FUEL_PER_PIXEL
     recharge_multiplier: float = 1.0
     charge_range: float = CHARGE_RANGE
+    recharge_at_walls: bool = True
 
     def __post_init__(self) -> None:
         values = (self.start_amount, self.capacity, self.movement_cost, self.recharge_multiplier, self.charge_range)
@@ -44,6 +45,8 @@ class FuelConfig:
             raise ValueError("Starting fuel cannot exceed capacity")
         if self.charge_range <= 0:
             raise ValueError("Charge range must be positive")
+        if not isinstance(self.recharge_at_walls, bool):
+            raise ValueError("recharge_at_walls must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -308,9 +311,18 @@ class Episode:
             self._record_path_state()
 
     def _move_with_fuel(self, destination: Vec2, distance: float) -> bool:
-        """Apply movement cost and distance-based obstacle charging; return whether movement finished."""
+        """Apply movement cost and distance-based charging; return whether movement finished."""
         def rate_at(position: Vec2) -> float:
             nearest_gap = min((shape_clearance(position, obstacle) - AGENT_RADIUS for _, obstacle in self.course.obstacles), default=float("inf"))
+            if self.fuel_config.recharge_at_walls:
+                bounds = self.course.bounds
+                wall_gap = min(
+                    position[0] - bounds.left,
+                    bounds.right - position[0],
+                    position[1] - bounds.top,
+                    bounds.bottom - position[1],
+                ) - AGENT_RADIUS
+                nearest_gap = min(nearest_gap, wall_gap)
             if 0.0 < nearest_gap < self.fuel_config.charge_range:
                 return MAX_CHARGE_PER_SECOND * self.fuel_config.recharge_multiplier * (1.0 - nearest_gap / self.fuel_config.charge_range)
             return 0.0
