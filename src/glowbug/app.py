@@ -2208,14 +2208,24 @@ _FULL_TRACE_WINDOW = 20
 _FULL_PATH_WINDOW = 60
 
 
+def _downsample_indices(length: int, max_points: int = 32) -> tuple[int, ...]:
+    if length <= max_points:
+        return tuple(range(length))
+    step = (length - 1) / (max_points - 1)
+    indices = [round(i * step) for i in range(max_points - 1)]
+    indices.append(length - 1)
+    return tuple(dict.fromkeys(indices))
+
+
 def _compact_old_generations(state: TrainingViewState, latest_generation: int) -> None:
-    """Bound RAM over long runs by trimming traces on archived generations."""
+    """Bound RAM over long runs without ever breaking playback of upcoming generations."""
     pop_results = state.population_results
     if not pop_results:
         return
     keep_trace_min = latest_generation - _FULL_TRACE_WINDOW
-    keep_path_min = latest_generation - _FULL_PATH_WINDOW
     view_gen = state.view_generation
+    # Never strip path points for the currently viewed or any upcoming generation (>= view_gen).
+    keep_path_min = min(latest_generation - _FULL_PATH_WINDOW, view_gen - 5)
     best = state.best_episode
     for gen in list(pop_results.keys()):
         if gen == view_gen or gen >= keep_trace_min:
@@ -2224,20 +2234,27 @@ def _compact_old_generations(state: TrainingViewState, latest_generation: int) -
         if not entries:
             continue
         if gen < keep_path_min:
-            # Keep endpoints so roster/inspector remain intact without holding thousands of path points.
-            first = entries[0]
-            if len(first.path) > 2 or first.action_trace:
-                pop_results[gen] = [
-                    r if r is best else replace(
-                        r,
-                        action_trace=(),
-                        path=(r.path[0], r.path[-1]) if len(r.path) > 2 else r.path,
-                        path_steps=(r.path_steps[0], r.path_steps[-1]) if len(r.path_steps) > 2 else r.path_steps,
-                        path_headings=(r.path_headings[0], r.path_headings[-1]) if len(r.path_headings) > 2 else r.path_headings,
-                        path_fuel=(r.path_fuel[0], r.path_fuel[-1]) if len(r.path_fuel) > 2 else r.path_fuel,
-                    )
-                    for r in entries
-                ]
+            # Downsample already-watched archived generations to ~32 points so replay still animates smoothly.
+            if any(len(r.path) > 32 or r.action_trace for r in entries[:3]):
+                compacted = []
+                for r in entries:
+                    if r is best:
+                        compacted.append(r)
+                    elif len(r.path) > 32:
+                        idx = _downsample_indices(len(r.path), 32)
+                        compacted.append(replace(
+                            r,
+                            action_trace=(),
+                            path=tuple(r.path[i] for i in idx),
+                            path_steps=tuple(r.path_steps[i] for i in idx),
+                            path_headings=tuple(r.path_headings[i] for i in idx),
+                            path_fuel=tuple(r.path_fuel[i] for i in idx),
+                        ))
+                    elif r.action_trace:
+                        compacted.append(replace(r, action_trace=()))
+                    else:
+                        compacted.append(r)
+                pop_results[gen] = compacted
         else:
             if any(r.action_trace for r in entries[:3]):
                 pop_results[gen] = [r if r is best or not r.action_trace else replace(r, action_trace=()) for r in entries]
