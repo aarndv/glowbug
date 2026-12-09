@@ -20,7 +20,7 @@ class GenerationReviewView:
     labels come only from a completed ``GenerationSummary``.
     """
 
-    def __init__(self, results, summary=None, generation=None, population_results=None, summaries=None):
+    def __init__(self, results, summary=None, generation=None, population_results=None, summaries=None, training_run=None):
         self.results = tuple(sorted(results, key=lambda result: (-result.fitness, result.candidate)))
         self.all_results = self.results
         self.mark_purged = False
@@ -28,6 +28,7 @@ class GenerationReviewView:
         self.summary = summary
         self.population_results = population_results
         self.summaries = summaries
+        self.training_run = training_run
         self.generation = generation if generation is not None else (
             summary.generation if summary is not None else
             (self.results[0].generation if self.results else 1)
@@ -100,6 +101,7 @@ class GenerationReviewView:
             result, 0, self._status(result),
             population_results=self.population_results,
             summaries=self.summaries,
+            training_run=self.training_run,
         )
 
     def _toggle_purged(self):
@@ -146,7 +148,13 @@ class GenerationReviewView:
 
         rect = layout.content_rect
         _panel(surface, rect, fill=SURFACE, radius=14)
-        label(f"Generation {self.generation} review", (rect.x + 24, rect.y + 18), fonts["title"], TEXT)
+        label(
+            f"Generation {self.generation} review",
+            (rect.x + 24, rect.y + 18),
+            fonts["title"],
+            TEXT,
+            max(100, rect.width - 596),
+        )
         label(
             f"Sorted by fitness · highest first · {len(self.results)} specimens",
             (rect.x + 24, rect.y + 52),

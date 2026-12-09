@@ -12,10 +12,12 @@ from .simulation import AGENT_RADIUS, Outcome
 if TYPE_CHECKING:
     from .simulation import Episode
 
-FITNESS_VERSION = "ray-goal-overlap-v6"
+FITNESS_VERSION = "ray-goal-priority-v7"
+GOAL_OVERLAP_FITNESS_VERSION = "ray-goal-overlap-v6"
 EXPLORATION_FITNESS_VERSION = "ray-only-exploration-v5"
 LEGACY_FITNESS_VERSION = "ray-only-route-progress-v4"
-SUPPORTED_FITNESS_VERSIONS = (FITNESS_VERSION, EXPLORATION_FITNESS_VERSION, LEGACY_FITNESS_VERSION)
+SUPPORTED_FITNESS_VERSIONS = (FITNESS_VERSION, GOAL_OVERLAP_FITNESS_VERSION,
+                              EXPLORATION_FITNESS_VERSION, LEGACY_FITNESS_VERSION)
 
 GRID_SIZE = 30.0
 MAX_COVERAGE_FRACTION = 0.12
@@ -25,8 +27,14 @@ COLLISION_FACTOR = 0.85
 OUT_OF_FUEL_FACTOR = 0.90
 TIMEOUT_FACTOR = 0.92
 STAGNATION_MIN_FACTOR = 0.88
-SUCCESS_BASE = 2000.0
-SUCCESS_SPEED_WEIGHT = 1000.0
+LEGACY_SUCCESS_BASE = 2000.0
+LEGACY_SUCCESS_SPEED_WEIGHT = 1000.0
+SUCCESS_BASE = 5000.0
+SUCCESS_SPEED_WEIGHT = 2000.0
+V6_SUCCESS_BASE = LEGACY_SUCCESS_BASE
+V6_SUCCESS_SPEED_WEIGHT = LEGACY_SUCCESS_SPEED_WEIGHT
+V7_OVERLAP_WEIGHT = 500.0
+V7_EXPLORATION_WEIGHT = 0.1
 
 
 @dataclass(frozen=True)
@@ -77,7 +85,7 @@ def _coverage(episode: Episode) -> tuple[int, float, int]:
 
 def _v4(episode: Episode) -> float:
     if episode.outcome is Outcome.SUCCESS:
-        return SUCCESS_BASE + (episode.step_limit - episode.steps) / episode.step_limit * SUCCESS_SPEED_WEIGHT
+        return LEGACY_SUCCESS_BASE + (episode.step_limit - episode.steps) / episode.step_limit * LEGACY_SUCCESS_SPEED_WEIGHT
     penalty = 100.0 if episode.outcome is Outcome.COLLISION else 150.0 if episode.outcome is Outcome.OUT_OF_FUEL else 0.0
     return max(0.0, episode.progress * 1000.0 - penalty)
 
@@ -94,9 +102,11 @@ def fitness_breakdown(episode: Episode, version: str = FITNESS_VERSION) -> Fitne
     displacement_fraction = min(1.0, hypot(episode.position[0] - episode.path[0][0], episode.position[1] - episode.path[0][1]) / (arena_diagonal * 0.35))
     useful_movement = max(coverage, displacement_fraction)
     if episode.outcome is Outcome.SUCCESS:
-        success_bonus = SUCCESS_BASE + max(0.0, min(1.0, (episode.step_limit - episode.steps) / episode.step_limit)) * SUCCESS_SPEED_WEIGHT
+        success_base = SUCCESS_BASE if version == FITNESS_VERSION else LEGACY_SUCCESS_BASE
+        success_speed_weight = SUCCESS_SPEED_WEIGHT if version == FITNESS_VERSION else LEGACY_SUCCESS_SPEED_WEIGHT
+        success_bonus = success_base + max(0.0, min(1.0, (episode.step_limit - episode.steps) / episode.step_limit)) * success_speed_weight
         return FitnessBreakdown(success_bonus, unique_cells, coverage, 0.0, 0.0, useful_movement, 0.0, 0.0, success_bonus,
-                                getattr(episode, "peak_goal_overlap", 0.0) if version == FITNESS_VERSION else 0.0)
+                                getattr(episode, "peak_goal_overlap", 0.0) if version in (FITNESS_VERSION, GOAL_OVERLAP_FITNESS_VERSION) else 0.0)
 
     exploration = EXPLORATION_WEIGHT * coverage
     displacement = DISPLACEMENT_WEIGHT * displacement_fraction
@@ -116,11 +126,18 @@ def fitness_breakdown(episode: Episode, version: str = FITNESS_VERSION) -> Fitne
     combined_factor = factor * stagnation_factor
     penalty = raw * (1.0 - combined_factor)
     total = max(0.0, min(999.0, raw - penalty))
-    if version == FITNESS_VERSION:
+    if version == GOAL_OVERLAP_FITNESS_VERSION:
         overlap = max(0.0, min(1.0, getattr(episode, "peak_goal_overlap", 0.0)))
         reward = 1500.0 * overlap
         return FitnessBreakdown(total * 0.25 + reward, unique_cells, coverage, exploration * 0.25,
                                 displacement * 0.25, useful_movement, 0.0, penalty * 0.25, 0.0, overlap, reward)
+    if version == FITNESS_VERSION:
+        overlap = max(0.0, min(1.0, getattr(episode, "peak_goal_overlap", 0.0)))
+        reward = V7_OVERLAP_WEIGHT * overlap
+        return FitnessBreakdown(total * V7_EXPLORATION_WEIGHT + reward, unique_cells, coverage,
+                                exploration * V7_EXPLORATION_WEIGHT,
+                                displacement * V7_EXPLORATION_WEIGHT, useful_movement, 0.0,
+                                penalty * V7_EXPLORATION_WEIGHT, 0.0, overlap, reward)
     return FitnessBreakdown(total, unique_cells, coverage, exploration, displacement, useful_movement, 0.0, penalty, 0.0)
 
 

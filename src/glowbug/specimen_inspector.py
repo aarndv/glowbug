@@ -1,8 +1,9 @@
-"""Full-screen, read-only inspector for one evolved episode with lineage navigation."""
+"""Episode inspector with lineage navigation and optional God mode editing."""
 from __future__ import annotations
 
 from bisect import bisect_right
 from math import cos, pi, sin
+from math import isfinite
 import re
 
 import pygame
@@ -11,7 +12,7 @@ from .geometry import Circle, Polygon, Rect, shape_clearance
 from .families import family_color
 from .family_view import FamilyView, ancestor_family_name
 from .simulation import AGENT_RADIUS, MAX_CHARGE_PER_SECOND, Outcome
-from .training import EpisodeResult
+from .training import EpisodeResult, PolicyGenome
 from .goal import GOAL_LABEL, sensed_ray
 from .goal_drawing import draw_goal_platform
 
@@ -38,9 +39,30 @@ class SpecimenInspector:
         selection_status: str = "Not selected yet",
         population_results: dict[int, list] | None = None,
         summaries: list | None = None,
+        training_run=None,
     ) -> None:
         self.population_results = population_results or {}
         self.summaries = list(summaries or ())
+        self.training_run = training_run
+        self._edit_open = False
+        self._edit_values: list[str] = []
+        self._edit_labels: list[str] = []
+        self._edit_focus = 0
+        self._edit_error = ""
+        self._edit_scroll = 0
+        self._edit_viewport = pygame.Rect(0, 0, 0, 0)
+        self._edit_scroll_max = 0
+        self._edit_replace = True
+        self._edit_original_angles: tuple[float, ...] = ()
+        self._edit_original_angle_values: tuple[str, ...] = ()
+        self._edit_rects: list[pygame.Rect] = []
+        self._toolbar_rects: dict[str, pygame.Rect] = {}
+        self._feedback = ""
+        self._feedback_until = 0
+        self._edit_cancel = pygame.Rect(0, 0, 0, 0)
+        self._edit_save = pygame.Rect(0, 0, 0, 0)
+        self._edit_add = pygame.Rect(0, 0, 0, 0)
+        self._edit_remove = pygame.Rect(0, 0, 0, 0)
         self._summary_by_gen = {item.generation: item for item in self.summaries}
         self._by_codename: dict[str, EpisodeResult] = {}
         self._by_gen_cand: dict[tuple[int, int], EpisodeResult] = {}
@@ -159,6 +181,8 @@ class SpecimenInspector:
                 self.paused = True
 
     def handle_event(self, event: pygame.event.Event) -> bool:
+        if self._edit_open:
+            return self._handle_edit_event(event)
         if self.family_view is not None:
             if self.family_view.handle_event(event):
                 self.family_view = None
@@ -206,6 +230,10 @@ class SpecimenInspector:
                     return False
                 if self._close_rect.collidepoint(pos):
                     return True
+                for key, button in self._toolbar_rects.items():
+                    if button.collidepoint(pos):
+                        self._toolbar_action(key)
+                        return False
                 if self._family_btn.width > 0 and self._family_btn.collidepoint(pos):
                     fam = getattr(self.result, "family_name", "")
                     if fam:
@@ -267,6 +295,166 @@ class SpecimenInspector:
         self.paused = True
         self._load_specimen(target, 0.0, self._selection_for(target))
 
+    def _god_enabled(self) -> bool:
+        return bool(self.training_run is not None and getattr(self.training_run, "god_mode", False))
+
+    def _can_edit(self) -> bool:
+        return bool(self._god_enabled() and self.training_run.can_edit_specimen(self.result.generation))
+
+    def _toolbar_action(self, action: str) -> None:
+        if action == "edit":
+            if self._can_edit():
+                self._begin_edit()
+            else:
+                self._feedback = "Editing is available only while God mode is paused on the current generation"
+        else:
+            try:
+                if action == "purge":
+                    self.training_run.purge_specimen(self.result.generation, self.result.candidate)
+                    self._feedback = "Specimen excluded from parent selection"
+                elif action == "force":
+                    self.training_run.force_parent(self.result.generation, self.result.candidate)
+                    self._feedback = "Specimen forced into parent selection"
+                elif action == "family":
+                    self.training_run.purge_family(self.result.generation, self.result.family_name)
+                    self._feedback = f"Family {self.result.family_name} excluded from parent selection"
+            except ValueError as exc:
+                self._feedback = str(exc)
+
+    def _begin_edit(self) -> None:
+        genome = self.result.genome
+        n = len(genome.ray_angles)
+        self._edit_labels = [f"Detector {i + 1} angle (deg)" for i in range(n)]
+        self._edit_values = [repr(angle * 180 / pi) for angle in genome.ray_angles]
+        self._edit_original_angles = genome.ray_angles
+        self._edit_original_angle_values = tuple(self._edit_values)
+        self._edit_labels += ["Turn bias", *(f"Turn detector {i + 1}" for i in range(n)), "Speed bias", *(f"Speed detector {i + 1}" for i in range(n))]
+        self._edit_values += [repr(value) for value in genome.weights]
+        self._edit_focus = 0
+        self._edit_replace = True
+        self._edit_scroll = 0
+        self._edit_error = ""
+        self._edit_open = True
+        pygame.key.start_text_input()
+
+    def _handle_edit_event(self, event) -> bool:
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                self._edit_open = False
+                pygame.key.stop_text_input()
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                self._commit_edit()
+            elif event.key == pygame.K_TAB and self._edit_values:
+                step = -1 if event.mod & pygame.KMOD_SHIFT else 1
+                self._edit_focus = (self._edit_focus + step) % len(self._edit_values)
+                self._edit_replace = True
+                self._ensure_edit_focus_visible()
+            elif event.key == pygame.K_BACKSPACE:
+                self._edit_values[self._edit_focus] = "" if self._edit_replace else self._edit_values[self._edit_focus][:-1]
+                self._edit_replace = False
+            elif event.key == pygame.K_a and (event.mod & pygame.KMOD_CTRL):
+                self._edit_replace = True
+        elif event.type == pygame.TEXTINPUT:
+            value = event.text
+            if all(char in "0123456789.-+eE" for char in value):
+                if self._edit_replace:
+                    self._edit_values[self._edit_focus] = ""
+                self._edit_values[self._edit_focus] += value
+                self._edit_replace = False
+        elif event.type == pygame.MOUSEWHEEL and self._edit_viewport.collidepoint(pygame.mouse.get_pos()):
+            self._edit_scroll = max(0, min(self._edit_scroll_max, self._edit_scroll - event.y * 50))
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if self._edit_add.collidepoint(event.pos):
+                self._adjust_detector_count(1)
+            elif self._edit_remove.collidepoint(event.pos):
+                self._adjust_detector_count(-1)
+            elif self._edit_cancel.collidepoint(event.pos):
+                self._edit_open = False
+                pygame.key.stop_text_input()
+            elif self._edit_save.collidepoint(event.pos):
+                self._commit_edit()
+            elif self._edit_viewport.collidepoint(event.pos):
+                for index, rect in enumerate(self._edit_rects):
+                    if rect.collidepoint(event.pos):
+                        self._edit_focus = index
+                        self._edit_replace = True
+                        self._ensure_edit_focus_visible()
+                        break
+        return False
+
+    def _adjust_detector_count(self, delta: int) -> None:
+        n = self._edited_detector_count()
+        config = self.result.sensor_config
+        new_n = max(config.min_rays, min(config.max_rays, n + delta))
+        if new_n == n:
+            return
+        angles = [self._safe_float(value, 0.0) for value in self._edit_values[:n]]
+        weights = [self._safe_float(value, 0.0) for value in self._edit_values[n:]]
+        bias, forward = weights[0], weights[1:1 + n]
+        speed_bias, turn = weights[1 + n], weights[2 + n:]
+        if new_n > n:
+            angles.append(0.0); forward.append(0.0); turn.append(0.0)
+        else:
+            angles.pop(); forward.pop(); turn.pop()
+        self._edit_labels = [f"Detector {i + 1} angle (deg)" for i in range(new_n)]
+        self._edit_values = [repr(value) for value in angles]
+        self._edit_labels += ["Turn bias", *(f"Turn detector {i + 1}" for i in range(new_n)), "Speed bias", *(f"Speed detector {i + 1}" for i in range(new_n))]
+        self._edit_values += [repr(value) for value in (bias, *forward, speed_bias, *turn)]
+        self._edit_focus = min(self._edit_focus, len(self._edit_values) - 1)
+        self._ensure_edit_focus_visible()
+
+    def _edited_detector_count(self) -> int:
+        return max(0, (len(self._edit_values) - 2) // 3)
+
+    def _ensure_edit_focus_visible(self) -> None:
+        if not self._edit_values or not self._edit_viewport.height:
+            return
+        rows = (len(self._edit_values) + 1) // 2
+        row = self._edit_focus % rows
+        top, bottom = row * 25, row * 25 + 21
+        if top < self._edit_scroll:
+            self._edit_scroll = top
+        elif bottom > self._edit_scroll + self._edit_viewport.height:
+            self._edit_scroll = bottom - self._edit_viewport.height
+        self._edit_scroll = max(0, min(self._edit_scroll_max, self._edit_scroll))
+
+    @staticmethod
+    def _safe_float(value, default):
+        try:
+            parsed = float(value)
+            return parsed if isfinite(parsed) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _commit_edit(self) -> None:
+        try:
+            parsed = [float(value) for value in self._edit_values]
+            if not all(isfinite(value) for value in parsed):
+                raise ValueError("Enter finite numbers for every trait")
+            n = self._edited_detector_count()
+            angles = parsed[:n]
+            if any(not -360.0 <= value <= 360.0 for value in angles):
+                raise ValueError("Detector angles must be between -360 and 360 degrees")
+            weights = parsed[n:]
+            if any(not -4.0 <= value <= 4.0 for value in weights):
+                raise ValueError("Policy weights must be between -4 and 4")
+            normalized_angles = tuple(
+                self._edit_original_angles[i] if i < len(self._edit_original_angles)
+                and self._edit_values[i] == self._edit_original_angle_values[i]
+                else (value * pi / 180.0) % (2.0 * pi)
+                for i, value in enumerate(angles)
+            )
+            self.training_run.edit_specimen(
+                self.result.generation, self.result.candidate,
+                PolicyGenome(tuple(weights), normalized_angles),
+            )
+            self._edit_open = False
+            pygame.key.stop_text_input()
+            self._feedback = "Trait changes queued for authoritative reevaluation"
+        except ValueError as exc:
+            self._edit_error = str(exc)
+
+
     def _navigate_back(self) -> None:
         prev_res, prev_elapsed, prev_status = self._history.pop()
         self.paused = True
@@ -305,7 +493,11 @@ class SpecimenInspector:
             self._back_btn = pygame.Rect(0, 0, 0, 0)
 
         app._aa_circle(surface, identity_color, (title_x + 6, rect.y + 30), 6)
-        app._text(surface, app._fitted_text(self.result.codename, title_font, rect.right - title_x - 100), (title_x + 20, rect.y + 17), title_font, INK)
+        title_width = rect.right - title_x - 100
+        if self._god_enabled():
+            generation_files_left = rect.right - 548
+            title_width = min(title_width, max(80, generation_files_left - (title_x + 20) - 10))
+        app._text(surface, app._fitted_text(self.result.codename, title_font, title_width), (title_x + 20, rect.y + 17), title_font, INK)
 
         self._close_rect = pygame.Rect(rect.right - pad - 36, rect.y + 14, 36, 34)
         close_hover = self._close_rect.collidepoint(mouse)
@@ -366,8 +558,81 @@ class SpecimenInspector:
         self._draw_details(surface, self._detail_rect, fonts, pos, heading, fuel, rays)
 
         pygame.draw.line(surface, app.EDGE, (rect.x + pad, content_bottom + 12), (rect.right - pad, content_bottom + 12), 1)
-        footer = "Space: play/pause  ·  Left / Right: step  ·  [ / ]: speed  ·  Wheel: zoom / scroll  ·  Click parents or family to navigate"
-        app._text(surface, app._fitted_text(footer, small_font, rect.width - pad * 2), (rect.x + pad, rect.bottom - 32), small_font, MUTED)
+        if not self._god_enabled():
+            footer = "Space: play/pause  ·  Left / Right: step  ·  [ / ]: speed  ·  Wheel: zoom / scroll  ·  Click parents or family to navigate"
+            app._text(surface, app._fitted_text(footer, small_font, rect.width - pad * 2), (rect.x + pad, rect.bottom - 32), small_font, MUTED)
+
+        self._toolbar_rects = {}
+        if self._god_enabled():
+            current = self.result.generation == getattr(self.training_run, "_population_generation", None)
+            x = rect.x + pad
+            for key, label, width in (("purge", "Purge specimen", 142), ("force", "Force parent", 126), ("family", "Purge family", 120), ("edit", "Edit traits", 104)):
+                button = pygame.Rect(x, rect.bottom - 42, width, 30)
+                self._toolbar_rects[key] = button
+                enabled = current and (self._can_edit() if key == "edit" else True)
+                app._draw_control_button(surface, button, label, fonts, mouse, None, f"god_{key}", enabled=enabled)
+                x = button.right + 8
+            feedback = self._feedback or ("Current generation controls" if current else "Historical specimens are read only")
+            app._text(surface, app._fitted_text(feedback, small_font, rect.right - pad - x), (x, rect.bottom - 35), small_font, MUTED)
+        if self._edit_open:
+            self._draw_edit_modal(surface, fonts, mouse)
+
+    def _draw_edit_modal(self, surface, fonts, mouse):
+        from . import app
+        w, h = surface.get_size()
+        surface.blit(app._get_scrim((w, h), 190), (0, 0))
+        rows = (len(self._edit_values) + 1) // 2
+        modal_h = min(h - 36, 112 + rows * 25)
+        modal_w = min(w - 32, 720)
+        modal = pygame.Rect((w - modal_w) // 2, (h - modal_h) // 2, modal_w, modal_h)
+        app._panel(surface, modal, fill=BG, radius=12, border=app.EDGE_LIGHT)
+        app._text(surface, "Edit evolvable traits", (modal.x + 20, modal.y + 14), fonts["section"], INK)
+        app._text(surface, "Angles: -360 to 360 degrees  |  Weights: -4 to 4", (modal.x + 20, modal.y + 42), fonts["small"], MUTED)
+        self._edit_remove = pygame.Rect(modal.right - 88, modal.y + 12, 30, 26)
+        self._edit_add = pygame.Rect(modal.right - 50, modal.y + 12, 30, 26)
+        edited_count = self._edited_detector_count()
+        app._draw_control_button(surface, self._edit_remove, "-", fonts, mouse, None, "detector_remove", enabled=edited_count > self.result.sensor_config.min_rays)
+        app._draw_control_button(surface, self._edit_add, "+", fonts, mouse, None, "detector_add", enabled=edited_count < self.result.sensor_config.max_rays)
+        self._edit_rects = []
+        gap = 18
+        col_w = (modal.width - 40 - gap) // 2
+        content_y = modal.y + 68
+        self._edit_viewport = pygame.Rect(modal.x + 14, content_y, modal.width - 28, max(40, modal.bottom - 54 - content_y))
+        self._edit_scroll_max = max(0, rows * 25 - self._edit_viewport.height)
+        self._edit_scroll = max(0, min(self._edit_scroll, self._edit_scroll_max))
+        old_clip = surface.get_clip()
+        surface.set_clip(self._edit_viewport)
+        for index, (label, value) in enumerate(zip(self._edit_labels, self._edit_values)):
+            col, row = divmod(index, rows)
+            x, y = modal.x + 20 + col * (col_w + gap), content_y + row * 25 - self._edit_scroll
+            app._text(surface, app._fitted_text(label, fonts["small"], col_w - 86), (x, y + 4), fonts["small"], MUTED)
+            field = pygame.Rect(x + col_w - 82, y, 82, 21)
+            self._edit_rects.append(field)
+            focused = index == self._edit_focus
+            pygame.draw.rect(surface, CARD if not focused else PANEL, field, border_radius=5)
+            pygame.draw.rect(surface, AMBER if focused else app.EDGE, field, 1, border_radius=5)
+            if focused and not self._edit_replace:
+                shown = value[-11:]
+            else:
+                try:
+                    shown = f"{float(value):.6g}"
+                except ValueError:
+                    shown = value
+            app._text(surface, app._fitted_text(shown, fonts["number_sm"], field.width - 12), (field.x + 6, field.y + 2), fonts["number_sm"], INK)
+        surface.set_clip(old_clip)
+        if self._edit_scroll_max:
+            track = pygame.Rect(modal.right - 8, self._edit_viewport.y + 2, 3, self._edit_viewport.height - 4)
+            thumb_h = max(22, round(track.height * self._edit_viewport.height / (self._edit_viewport.height + self._edit_scroll_max)))
+            thumb_y = track.y + round((track.height - thumb_h) * self._edit_scroll / self._edit_scroll_max)
+            pygame.draw.rect(surface, app.EDGE_LIGHT, track, border_radius=2)
+            pygame.draw.rect(surface, AMBER, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
+            app._text(surface, "Scroll or Tab to reach every field", (modal.x + 20, modal.bottom - 34), fonts["micro"], MUTED)
+        if self._edit_error:
+            app._text(surface, app._fitted_text(self._edit_error, fonts["small"], modal.width - 230), (modal.x + 20, modal.bottom - 34), fonts["small"], RED)
+        self._edit_cancel = pygame.Rect(modal.right - 204, modal.bottom - 42, 84, 30)
+        self._edit_save = pygame.Rect(modal.right - 110, modal.bottom - 42, 90, 30)
+        app._draw_control_button(surface, self._edit_cancel, "Cancel", fonts, mouse, None, "edit_cancel")
+        app._draw_control_button(surface, self._edit_save, "Apply", fonts, mouse, None, "edit_apply")
 
     def _draw_lineage_card(self, surface, right: pygame.Rect, fonts, mouse, is_baseline: bool, family_name: str) -> int:
         from . import app
@@ -475,8 +740,9 @@ class SpecimenInspector:
         pygame.draw.rect(surface, app.EDGE_LIGHT, brect, 2)
         if result.goal_platform_enabled:
             draw_goal_platform(surface, p(definition.waypoints[-1]), scale)
-        for name, shape in course.obstacles:
-            color = app.OBSTACLE
+        obstacle_colors = getattr(definition, "obstacle_colors", ()) or ()
+        for index, (name, shape) in enumerate(course.obstacles):
+            color = obstacle_colors[index] if index < len(obstacle_colors) and obstacle_colors[index] is not None else app.OBSTACLE
             if isinstance(shape, Rect):
                 pygame.draw.rect(surface, color, pygame.Rect(p((shape.x, shape.y)), (max(1, int(shape.width * scale)), max(1, int(shape.height * scale)))))
             elif isinstance(shape, Circle):

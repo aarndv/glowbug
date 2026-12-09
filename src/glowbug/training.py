@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import exp, isfinite, log, pi, tanh
 from queue import Empty, Queue
 import random
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 
 from .simulation import EPISODE_LIMIT, Episode, FuelConfig, Outcome, SENSOR_RANGE, Scenario, SensorConfig
 from .maps import MapDefinition, default_map
@@ -279,6 +279,86 @@ class TrainingRun:
         self._events: Queue[tuple[str, object]] = Queue()
         self._stop_event = Event()
         self._thread: Thread | None = None
+        self._budget_condition = Condition()
+        self.god_mode = False
+        self._manual_steps = 0
+        self._automatic = True
+        self._purged: set[tuple[int, int]] = set()
+        self._forced_parents: set[tuple[int, int]] = set()
+        self._population_lock = self._budget_condition
+        self._population_generation = 1
+        self._population: list[PolicyGenome] = []
+        self._families: list[str] = []
+        self._parents: list[tuple[str, ...]] = []
+        self._codenames: list[str] = []
+        self._initial_generation: tuple[int, tuple[object, ...]] | None = None
+        self._at_selection_gate = False
+        self._at_generation_gate = False
+        self._budget_done = False
+        self._generation_results = []
+        self._default_survivors = ()
+        self._dirty_candidates = set()
+
+    @property
+    def can_edit_current_generation(self) -> bool:
+        return self.god_mode and self._paused_for_generation
+
+    def current_population_snapshot(self):
+        from .generation_io import GenerationSpecimen
+        with self._population_lock:
+            return self._population_generation, tuple(
+                GenerationSpecimen(i, genome, self._families[i - 1], self._codenames[i - 1],
+                                   self._parents[i - 1])
+                for i, genome in enumerate(self._population, 1)
+            )
+
+    def install_generation(self, generation: int, specimens) -> None:
+        if self.running:
+            raise RuntimeError("Install a generation before starting its run")
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+            raise ValueError("Generation must be a positive whole number")
+        items = tuple(specimens)
+        if len(items) != self.config.population_size or any(item.candidate != i for i, item in enumerate(items, 1)):
+            raise ValueError("Installed generation must match the configured population slots")
+        self._initial_generation = (generation, items)
+
+    def replace_current_specimen(self, candidate: int, specimen) -> None:
+        with self._population_lock:
+            if not self.can_edit_current_generation:
+                raise RuntimeError("Pause God mode before evaluating this generation to replace specimens")
+            if isinstance(candidate, bool) or not isinstance(candidate, int) or not 1 <= candidate <= len(self._population):
+                raise ValueError("Candidate is outside the current population")
+            self._population[candidate - 1] = specimen.genome
+            self._families[candidate - 1] = specimen.family_name
+            self._parents[candidate - 1] = tuple(specimen.parent_codes)
+            self._codenames[candidate - 1] = specimen.codename
+            self._events.put(("population_edited", self._population_generation))
+            self._population_lock.notify_all()
+
+    def can_edit_specimen(self, generation: int) -> bool:
+        with self._budget_condition:
+            return (self.god_mode and generation == self._population_generation
+                    and (self._at_generation_gate or self._at_selection_gate))
+
+    def edit_specimen(self, generation: int, candidate: int, genome: PolicyGenome) -> None:
+        """Reevaluate an edited parent on the worker before it can breed."""
+        from .generation_io import _genome
+        with self._budget_condition:
+            if not self.can_edit_specimen(generation):
+                raise ValueError("Pause God mode at the current generation to edit its specimens")
+            if isinstance(candidate, bool) or not isinstance(candidate, int) or not 1 <= candidate <= len(self._population):
+                raise ValueError("Candidate is outside the current population")
+            _genome(genome, self.config)
+            self._population[candidate - 1] = genome
+            if self._at_selection_gate:
+                self._dirty_candidates.add(candidate)
+            else:
+                self._events.put(("population_edited", generation))
+            self._budget_condition.notify_all()
+
+    @property
+    def _paused_for_generation(self):
+        return getattr(self, "_at_generation_gate", False)
 
     @property
     def running(self) -> bool:
@@ -292,6 +372,94 @@ class TrainingRun:
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._budget_condition:
+            self._budget_condition.notify_all()
+
+    def extend_generation_budget(self, amount: int) -> int:
+        """Add generations to the active run without restarting its random streams."""
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1:
+            raise ValueError("Generation extension must be a positive whole number")
+        with self._budget_condition:
+            if not self._budget_done or not self.running:
+                raise ValueError("Finish the current generation budget before extending it")
+            self.config = replace(self.config, generation_limit=self.config.generation_limit + amount)
+            self._budget_condition.notify_all()
+            return self.config.generation_limit
+
+    def set_god_mode(self, enabled: bool) -> None:
+        with self._budget_condition:
+            self.god_mode = bool(enabled)
+            self._automatic = not self.god_mode
+            self._manual_steps = 0
+            if not self.god_mode:
+                self._budget_condition.notify_all()
+
+    def start_generations(self) -> None:
+        """Resume automatic generation advance while god mode is enabled."""
+        with self._budget_condition:
+            self._automatic = True
+            self._budget_condition.notify_all()
+
+    def stop_generations(self) -> None:
+        """Pause after the current generation finishes."""
+        with self._budget_condition:
+            self._automatic = False
+            self._manual_steps = 0
+
+    def step_generation(self) -> None:
+        with self._budget_condition:
+            self._automatic = False
+            self._manual_steps = 1
+            self._budget_condition.notify_all()
+
+    def purge_specimen(self, generation: int, candidate: int) -> None:
+        with self._budget_condition:
+            self._check_override(generation, candidate)
+            if len({c for g, c in self._purged if g == generation} | {candidate}) >= len(self._population):
+                raise ValueError("Keep at least one specimen available as a parent")
+            self._purged.add((int(generation), int(candidate)))
+            self._forced_parents.discard((generation, candidate))
+            self._publish_selection()
+
+    def purge_family(self, generation: int, family_name: str) -> None:
+        """Exclude every member of a family from this generation's parent pool."""
+        generation = int(generation)
+        family_name = str(family_name)
+        with self._budget_condition:
+            self._check_override(generation)
+            candidates = {candidate for candidate, family in enumerate(self._families, 1) if family == family_name}
+            if not candidates:
+                raise ValueError("Family is absent from the current generation")
+            if len(candidates | {c for g, c in self._purged if g == generation}) >= len(self._population):
+                raise ValueError("Keep at least one other family available as a parent")
+            self._purged.update((generation, candidate) for candidate in candidates)
+            self._forced_parents.difference_update((generation, candidate) for candidate in candidates)
+            self._publish_selection()
+
+    def force_parent(self, generation: int, candidate: int) -> None:
+        with self._budget_condition:
+            self._check_override(generation, candidate)
+            self._forced_parents.add((int(generation), int(candidate)))
+            self._purged.discard((generation, candidate))
+            self._publish_selection()
+
+    def _check_override(self, generation, candidate=None):
+        if not self.god_mode or generation != self._population_generation:
+            raise ValueError("Enable God mode and choose a specimen in the current generation")
+        if self._generation_results and not self._at_selection_gate:
+            raise ValueError("Parent selection is being committed; wait for the next generation")
+        if candidate is not None and (isinstance(candidate, bool) or not isinstance(candidate, int)
+                                      or not 1 <= candidate <= len(self._population)):
+            raise ValueError("Candidate is outside the current population")
+
+    def _publish_selection(self):
+        if self._generation_results:
+            survivors = self._apply_manual_selection(self._generation_results, self._default_survivors, self._population_generation)
+            summary = self._summarize(
+                self._population_generation, self._generation_results, self.config.kill_percentage,
+                self.config.protect_top, survivors)
+            summary = replace(summary, protected_candidates=tuple(c for c in summary.protected_candidates if c in survivors))
+            self._events.put(("generation_selection", summary))
 
     def drain_events(self) -> list[tuple[str, object]]:
         events: list[tuple[str, object]] = []
@@ -308,41 +476,145 @@ class TrainingRun:
         variation_rng = random.Random(self.config.seed + 1_592_645_503)
         purge_rng = random.Random(_purge_seed(self.config.seed))
         name_rng = random.Random(self.config.seed ^ 0x5EEDC0DE)
-        population = [self._new_genome(population_rng, self.config.sensor_config) for _ in range(self.config.population_size)]
-        family = [founder_family(index, name_rng) for index in range(1, len(population) + 1)]
+        if self._initial_generation is not None:
+            generation, saved = self._initial_generation
+            population = [item.genome for item in saved]
+            family = [item.family_name for item in saved]
+            parents = [tuple(item.parent_codes) for item in saved]
+            codenames = [item.codename for item in saved]
+        else:
+            population = [self._new_genome(population_rng, self.config.sensor_config) for _ in range(self.config.population_size)]
+            family = [founder_family(index, name_rng) for index in range(1, len(population) + 1)]
+            parents = [() for _ in population]
+            generation = 1
+            codenames = [specimen_name(family[i], generation, i + 1, parents[i]) for i in range(len(population))]
         family_anchors = dict(zip(family, (genome.ray_angles for genome in population)))
-        parents: list[tuple[str, ...]] = [() for _ in population]
-        episodes_completed = generations_completed = 0
+        with self._population_lock:
+            self._publish_population(generation, population, family, parents, codenames)
+        episodes_completed = 0
+        generations_completed = generation - 1
         self._events.put(("started", self.config))
         self._configure_backend()
-        for generation in range(1, self.config.generation_limit + 1):
+        first_generation = True
+        while not self._stop_event.is_set():
+            with self._budget_condition:
+                while first_generation and self.god_mode and not self._automatic and self._manual_steps <= 0 and not self._stop_event.is_set():
+                    self._at_generation_gate = True
+                    self._events.put(("generation_ready", generation))
+                    self._budget_condition.wait()
+                self._at_generation_gate = False
+                if self._manual_steps > 0:
+                    self._manual_steps -= 1
+                first_generation = False
+                if self._stop_event.is_set():
+                    break
+                population = list(self._population)
+                family = list(self._families)
+                parents = list(self._parents)
+                codenames = list(self._codenames)
             def completed(result):
                 nonlocal episodes_completed
                 episodes_completed += 1
                 self._events.put(("episode", (result, episodes_completed)))
-            generation_results = self._evaluate_generation(population, generation, family, parents, completed)
+            generation_results = self._evaluate_generation(population, generation, family, parents, completed, codenames)
             if len(generation_results) != self.config.population_size: break
+            selection_state = purge_rng.getstate()
             survivors = select_survivors(generation_results, self.config.kill_percentage, self.config.protect_top, purge_rng)
+            self._default_survivors = survivors
+            self._generation_results = generation_results
             summary = self._summarize(generation, generation_results, self.config.kill_percentage,
                                       self.config.protect_top, survivors)
             generations_completed += 1; self._events.put(("generation", summary))
-            if generation < self.config.generation_limit:
-                population, family, parents = self._breed_named(
-                    generation_results, variation_rng, name_rng, self.config.kill_percentage,
-                    self.config.sensor_config, generation + 1, self.config.mutation_percentage,
-                    survivors,
-                    family_anchors,
-                )
+            if self.god_mode:
+                self._publish_selection()
+            # Keep the evaluated population stable until both the budget and
+            # manual controls permit breeding. Edits are reevaluated here, so
+            # replay, fitness and the inherited genome always describe one run.
+            while not self._stop_event.is_set():
+                with self._budget_condition:
+                    self._at_selection_gate = True
+                    self._budget_done = generation >= self.config.generation_limit
+                    if self._dirty_candidates:
+                        dirty = sorted(self._dirty_candidates)
+                        self._dirty_candidates.clear()
+                        self._at_selection_gate = False
+                    else:
+                        dirty = []
+                        if not self._budget_done and (not self.god_mode or self._automatic or self._manual_steps > 0):
+                            self._at_selection_gate = False
+                            if self._manual_steps > 0:
+                                self._manual_steps -= 1
+                            break
+                        if self._budget_done:
+                            self._events.put(("budget_complete", (episodes_completed, generations_completed)))
+                        else:
+                            self._events.put(("generation_ready", generation))
+                    if not dirty:
+                        self._budget_condition.wait()
+                        continue
+                for candidate in dirty:
+                    result = self._evaluate(self._population[candidate - 1], generation, candidate,
+                                            self._families[candidate - 1], self._codenames[candidate - 1],
+                                            self._parents[candidate - 1])
+                    if result is None:
+                        break
+                    generation_results[candidate - 1] = result
+                    self._events.put(("episode_updated", result))
+                self._generation_results = generation_results
+                selection_rng = random.Random()
+                selection_rng.setstate(selection_state)
+                survivors = select_survivors(generation_results, self.config.kill_percentage,
+                                             self.config.protect_top, selection_rng)
+                self._default_survivors = survivors
+                self._publish_selection()
+            with self._budget_condition:
+                self._at_selection_gate = False
+                self._budget_done = False
+                if self._stop_event.is_set():
+                    break
+                survivors = self._apply_manual_selection(generation_results, survivors, generation)
+                self._publish_selection()
+                self._events.put(("budget_extended", self.config.generation_limit))
+            population, family, parents = self._breed_named(
+                generation_results, variation_rng, name_rng, self.config.kill_percentage,
+                self.config.sensor_config, generation + 1, self.config.mutation_percentage,
+                survivors, family_anchors,
+            )
+            generation += 1
+            codenames = [specimen_name(family[i], generation, i + 1, parents[i]) for i in range(len(population))]
+            with self._population_lock:
+                self._publish_population(generation, population, family, parents, codenames)
+                self._generation_results = []
         status = "stopped" if self._stop_event.is_set() else "completed"
         self._events.put(("finished", (status, episodes_completed, generations_completed)))
+
+    def _apply_manual_selection(self, results, survivors, generation):
+        if not self.god_mode:
+            return survivors
+        ids = {r.candidate for r in results}
+        selected = (set(survivors) | {c for g, c in self._forced_parents if g == generation}) - {
+            c for g, c in self._purged if g == generation
+        }
+        selected &= ids
+        if not selected and results:
+            eligible = [r for r in results if (generation, r.candidate) not in self._purged]
+            selected.add(max(eligible or results, key=lambda r: (r.fitness, -r.candidate)).candidate)
+        return tuple(sorted(selected))
+
+    def _publish_population(self, generation, population, family, parents, codenames):
+        self._population_generation = generation
+        self._population = list(population)
+        self._families = list(family)
+        self._parents = list(parents)
+        self._codenames = list(codenames)
 
     def _configure_backend(self):
         from .acceleration import resolve_backend
         self.actual_backend, message = resolve_backend(self.config.evaluation_backend)
         self._events.put(("backend", (self.config.evaluation_backend, self.actual_backend, message)))
 
-    def _evaluate_generation(self, population, generation, families, parents, on_result):
-        names = [specimen_name(family, generation, candidate, parents[candidate-1])
+    def _evaluate_generation(self, population, generation, families, parents, on_result, codenames=None):
+        names = list(codenames) if codenames is not None else [specimen_name(family, generation, candidate, parents[candidate-1])
                  for candidate, family in enumerate(families, 1)]
         results = []
         def completed(result):

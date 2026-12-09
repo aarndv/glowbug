@@ -19,6 +19,7 @@ class FamilyHistory:
         self._last_rebuild = 0.0
         self._color_cache_palette = None
         self._color_cache = {}
+        self._hover_visible = []
 
     def update(self, population_results, summaries):
         total = len(summaries)
@@ -60,21 +61,23 @@ class FamilyHistory:
             self._color_cache[name] = color
         return color
 
-    def draw(self, surface, rect, fonts, mouse, max_generations: int = 0):
+    def draw(self, surface, rect, fonts, mouse, max_generations: int = 0, *, refresh_interval=0.15):
         from . import app
         app._text(surface, "Family share · 100%", (rect.x + 20, rect.y + 10), fonts["section"])
         app._text(surface, "Hover a band for details", (rect.x + 204, rect.y + 13), fonts["small"], app.MUTED)
         plot = pygame.Rect(rect.x + 52, rect.y + 42, rect.width - 72, max(20, rect.height - 66))
         if not self.points:
+            self._hover_visible = []
             app._center_text(surface, "Family shares appear after a complete generation", plot, fonts["small"], app.MUTED)
             return
 
         visible = self.points[-max_generations:] if max_generations > 0 else self.points
+        self._hover_visible = visible
         palette = active_family_palette()
         key = (plot.size, len(visible), visible[0][0], visible[-1][0], palette)
         now = time.perf_counter()
         size_or_theme_changed = self._cache_key is None or self._cache_key[0] != plot.size or self._cache_key[4] != palette
-        if key != self._cache_key and (size_or_theme_changed or self._image is None or (now - self._last_rebuild) >= 0.15):
+        if key != self._cache_key and (size_or_theme_changed or self._image is None or (now - self._last_rebuild) >= refresh_interval):
             # Cap horizontal resolution to 240 columns so long runs (hundreds of generations)
             # render in a few milliseconds without starving the background training thread.
             max_cols = max(2, min(plot.width, 240))
@@ -120,7 +123,13 @@ class FamilyHistory:
         if len(visible) > 1:
             end_label = str(visible[-1][0])
             app._text(surface, end_label, (plot.right - fonts["number_sm"].size(end_label)[0], plot.bottom + 4), fonts["number_sm"], app.MUTED)
-        if plot.collidepoint(mouse):
+        self.draw_hover(surface, rect, fonts, mouse)
+
+    def draw_hover(self, surface, rect, fonts, mouse):
+        from . import app
+        visible = self._hover_visible
+        plot = pygame.Rect(rect.x + 52, rect.y + 42, rect.width - 72, max(20, rect.height - 66))
+        if visible and plot.collidepoint(mouse):
             fraction = (mouse[0] - plot.x) / max(1, plot.width - 1)
             generation, counts = visible[min(len(visible) - 1, round(fraction * (len(visible) - 1)))]
             total = sum(counts.values())

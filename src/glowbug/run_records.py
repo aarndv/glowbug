@@ -155,7 +155,7 @@ def _result_from_dict(d: Any) -> EpisodeResult:
               "fitness_version", "evaluation_backend", "action_trace", "family_color"}
     if not isinstance(d, dict) or not fields <= set(d) or set(d) - fields - {"goal_platform_enabled", "peak_goal_overlap"}:
         raise ValueError("invalid episode result fields")
-    if d.get("fitness_version") == "ray-goal-overlap-v6" and not {"goal_platform_enabled", "peak_goal_overlap"} <= set(d):
+    if d.get("fitness_version") in ("ray-goal-overlap-v6", "ray-goal-priority-v7") and not {"goal_platform_enabled", "peak_goal_overlap"} <= set(d):
         raise ValueError("platform episodes require recorded platform settings and overlap")
     enabled = d.get("goal_platform_enabled", False)
     if not isinstance(enabled, bool):

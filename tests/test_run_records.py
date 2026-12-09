@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 import tempfile
 from pathlib import Path
 import unittest
@@ -8,10 +9,31 @@ from glowbug.run_records import (
 )
 from glowbug.training import EpisodeResult, PolicyGenome, TrainingConfig, evaluate_policy
 from glowbug.training import ReactivePolicy
+from glowbug.geometry import Course, Rect
+from glowbug.maps import MapDefinition
+from glowbug.simulation import Outcome
+from glowbug.generation_io import (
+    GenerationSnapshot, GenerationSpecimen, Specimen, load_generation,
+    load_specimen, replace_specimen, save_generation, save_specimen,
+)
 
 
 class RunRecordTests(unittest.TestCase):
     def test_roundtrip_replay_and_reject_tampering_without_rewrite(self):
+        gen_config = TrainingConfig(seed=19, population_size=1, generation_limit=4, step_limit=80)
+        genome = PolicyGenome((0.125,) * 26, tuple(i * 6.283185307179586 / 12 for i in range(12)))
+        snapshot = GenerationSnapshot(gen_config, 3, (GenerationSpecimen(1, genome, "River", "R-03", ("R-02",)),))
+        specimen = Specimen(genome, "River", "R-03", ("R-02",))
+        with tempfile.TemporaryDirectory() as tmp:
+            generation_path = Path(tmp) / "active.glowgen.json"
+            specimen_path = Path(tmp) / "one.glowspec.json"
+            save_generation(snapshot, generation_path)
+            save_specimen(specimen, specimen_path)
+            loaded_generation = load_generation(generation_path)
+            self.assertEqual(loaded_generation, snapshot)
+            self.assertEqual(load_specimen(specimen_path), specimen)
+            self.assertEqual(replace_specimen(loaded_generation, 1, specimen), snapshot)
+
         config = TrainingConfig(seed=7, population_size=1, generation_limit=1, step_limit=80, protect_top=1)
         genome = PolicyGenome((0.0,) * 26, tuple(i * 6.283185307179586 / 12 for i in range(12)))
         result = evaluate_policy(config, ReactivePolicy(genome, config.sensor_config), genome,
@@ -25,6 +47,22 @@ class RunRecordTests(unittest.TestCase):
             self.assertEqual(loaded.config.protect_top, 1)
             self.assertEqual(record_to_dict(loaded), record_to_dict(record))
             verify_episode(loaded.results["evolved"][0])
+
+            # A scoring rebalance must not change successful saved runs' scores.
+            legacy_map = MapDefinition("Replay compatibility", Course(900, 650, Rect(30, 30, 840, 590), ()),
+                                       (80., 550.), ((150., 550.),))
+            legacy_config = replace(config, map_definition=legacy_map, goal_platform_enabled=False)
+            winner = evaluate_policy(legacy_config, ReactivePolicy(genome, legacy_config.sensor_config), genome,
+                                     1, 1, "Test family", "Legacy winner")
+            self.assertIs(winner.outcome, Outcome.SUCCESS)
+            original_score = 2000.0 + (legacy_config.step_limit - winner.steps) / legacy_config.step_limit * 1000.0
+            for version in ("ray-only-route-progress-v4", "ray-only-exploration-v5", "ray-goal-overlap-v6"):
+                old = replace(winner, fitness_version=version, fitness=original_score)
+                legacy_path = Path(tmp) / "legacy.json"
+                save_run_record(make_record("Legacy scoring", "training", legacy_config, {"evolved": (old,)}), legacy_path)
+                restored = load_run_record(legacy_path).results["evolved"][0]
+                self.assertEqual(restored.fitness, original_score)
+                verify_episode(restored)
 
             saved = json.loads(path.read_text(encoding="utf-8"))
             saved["fitness_version"] = "unknown-fitness"

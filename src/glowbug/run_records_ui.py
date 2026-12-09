@@ -28,14 +28,16 @@ class RunRecordsView:
     def _rects(layout):
         r = layout.content_rect
         y = r.y + 122
+        action_gap = 8
+        action_width = (r.width - 48 - action_gap * (len(RunRecordsView.ACTIONS) - 1)) // len(RunRecordsView.ACTIONS)
+        actions = {
+            key: pygame.Rect(r.x + 24 + index * (action_width + action_gap), y,
+                             action_width, 34)
+            for index, key in enumerate(RunRecordsView.ACTIONS)
+        }
         left_width = round((r.width - 64) * .31)
         return {
-            "capture_training": pygame.Rect(r.x + 24, y, 158, 34),
-            "capture_compare": pygame.Rect(r.x + 190, y, 158, 34),
-            "import": pygame.Rect(r.x + 356, y, 112, 34),
-            "export": pygame.Rect(r.x + 476, y, 112, 34),
-            "replay": pygame.Rect(r.x + 596, y, 112, 34),
-            "verify": pygame.Rect(r.x + 716, y, 112, 34),
+            **actions,
             "records": pygame.Rect(r.x + 24, y + 70, left_width, r.height - 216),
             "outcomes": pygame.Rect(r.x + 40 + left_width, y + 70, round((r.width - 64) * .39), r.height - 216),
         }
@@ -85,6 +87,8 @@ class RunRecordsView:
         if not any(groups.values()):
             self.message = "No completed outcomes are available to capture."
             return
+        if kind == "training" and status == "budget_complete" and len(groups["evolved"]) == config.population_size * config.generation_limit:
+            status = "completed"
         status = status if status in ("completed", "error") else "stopped"
         name = f"{kind.title()} - seed {config.seed}" + (" (partial)" if status != "completed" else "")
         try:

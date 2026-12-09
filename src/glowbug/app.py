@@ -43,6 +43,8 @@ from .training import (
     TrainingConfig,
     TrainingRun,
     policy_for_result,
+    ReactivePolicy,
+    result_from_episode,
 )
 from .comparison_ui import CompareViewState
 from .families import (
@@ -56,9 +58,12 @@ from .families import (
 )
 from .run_records_ui import RunRecordsView
 from .generation_review import GenerationReviewView
+from .generation_library_ui import draw_library_controls, handle_library_event, activate_library_action
 from .goal import GOAL_LABEL, PLATFORM_RADIUS, sensed_ray
 from .goal_drawing import draw_goal_platform
 from .family_history import FamilyHistory
+from .outcome_chart import OutcomeChart
+from .training_dashboard import control_rects as _dashboard_control_rects, draw_dashboard
 from .user_settings import DEFAULT_GRAPH_MAX_GENERATIONS, UserSettings, load_user_settings, save_user_settings
 
 INITIAL_SIZE = (1440, 900)
@@ -276,6 +281,19 @@ class TrainingViewState:
     field_text: str = ""
     population_size: int = 16
     generation_limit: int = 8
+    extension_amount: int = 1
+    extension_text: str = "1"
+    god_mode: bool = False
+    budget_complete: bool = False
+    generation_waiting: bool = False
+    library_open: bool = False
+    library_candidate: int = 1
+    library_message: str = ""
+    library_focus: str = "close"
+    library_import_blocked: bool = False
+    library_open: bool = False
+    library_message: str = ""
+    library_candidate: int = 1
     run: TrainingRun | None = None
     status: str = "ready"
     status_detail: str = "Choose run settings, then start training with a fresh random seed."
@@ -305,7 +323,7 @@ class TrainingViewState:
     population_scroll: int = 0
     family_scroll: int = 0
     playback_position: float = 0.0
-    playback_rate: float = 0.25
+    playback_rate: float = 1.0
     playback_playing: bool = False
     follow_generations: bool = True
     inspector: SpecimenInspector | None = None
@@ -319,8 +337,12 @@ class TrainingViewState:
     evaluation_backend: str = "cpu"
     backend_status: str = ""
     family_history: FamilyHistory = field(default_factory=FamilyHistory)
-    show_family_trends: bool = True
+    summary_revision: int = 0
+    outcome_chart: OutcomeChart = field(default_factory=OutcomeChart)
     graph_max_generations: int = DEFAULT_GRAPH_MAX_GENERATIONS
+    dashboard_visibility: dict[str, bool] = field(default_factory=lambda: {
+        "fitness": True, "outcomes": True, "families": True, "fuel": True,
+    })
 
     def __post_init__(self) -> None:
         if not self.seed_text:
@@ -489,6 +511,11 @@ def _draw_icon(
         _aa_line(surface, color, (cx - 4, cy + 3), (cx + 5, cy + 3))
         _aa_line(surface, color, (cx - 4, cy + 2), (cx + 5, cy + 2))
         _aa_poly(surface, color, [(cx - 2, cy), (cx - 6, cy + 3), (cx - 2, cy + 6)])
+    elif name in ("eye", "eye_off"):
+        pygame.draw.ellipse(surface, color, pygame.Rect(cx - 7, cy - 4, 14, 9), 1)
+        _aa_circle(surface, color, (cx, cy), 2)
+        if name == "eye_off":
+            _aa_line(surface, color, (cx - 7, cy + 6), (cx + 7, cy - 6))
     elif name == "play":
         _aa_poly(surface, color, [(cx - 4, cy - 5), (cx + 5, cy), (cx - 4, cy + 5)])
     elif name == "pause":
@@ -522,7 +549,23 @@ def _draw_icon(
         pygame.draw.rect(surface, color, pygame.Rect(cx - 4, cy - 4, 9, 9), border_radius=2)
 
 
-def _draw_tooltip(
+_tooltip_requests: list | None = None
+
+
+def _discard_tooltips() -> None:
+    """A newly opened modal hides tooltip requests from the layer below it."""
+    if _tooltip_requests is not None:
+        _tooltip_requests.clear()
+
+
+def _draw_tooltip(surface, text, anchor, fonts) -> None:
+    if _tooltip_requests is not None:
+        _tooltip_requests.append((surface, text, anchor.copy(), fonts))
+    else:
+        _paint_tooltip(surface, text, anchor, fonts)
+
+
+def _paint_tooltip(
     surface: pygame.Surface,
     text: str,
     anchor: pygame.Rect,
@@ -536,9 +579,12 @@ def _draw_tooltip(
     if tip.bottom > surface.get_height() - 8:
         tip.midbottom = (anchor.centerx, anchor.top - 6)
     tip.clamp_ip(surface.get_rect().inflate(-12, -12))
+    old_clip = surface.get_clip()
+    surface.set_clip(None)
     pygame.draw.rect(surface, RAISED, tip, border_radius=6)
     pygame.draw.rect(surface, EDGE_LIGHT, tip, width=1, border_radius=6)
     surface.blit(img, (tip.x + 8, tip.y + 5))
+    surface.set_clip(old_clip)
 
 
 def _text(
@@ -665,10 +711,17 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
             items.append(("training", "replay"))
         items.append(("training", "seed_save"))
         items.append(("training", "view"))
-        if not training_state.population_view:
-            items.append(("training", "family_trends"))
+        if training_state.status in ("ready", "completed", "stopped", "error", "budget_complete"):
+            items.append(("training", "import_generation"))
+        items.append(("training", "god_mode"))
+        if training_state.budget_complete:
+            items.extend(("training", key) for key in ("extension", "extend"))
+        if training_state.god_mode and training_state.run and training_state.run.running:
+            items.extend(("training", key) for key in ("manual_toggle", "manual_step"))
         if training_state.population_view:
             items.extend(("training", key) for key in ("generation_previous", "generation_next", "generation_latest", "follow_generations", "agent_previous", "playback", "agent_next", "slower", "faster", "all_specimens", "review_generation"))
+        else:
+            items.extend(("training", f"graph_{name}") for name in ("fitness", "outcomes", "families", "fuel"))
     elif page == "compare":
         items.extend(("compare", key) for key in ("start", "stop", "evolved", "random", "replay"))
     elif page == "runs":
@@ -676,12 +729,17 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
     return tuple(items)
 
 
+def _dashboard_rect(layout: Layout) -> pygame.Rect:
+    content = layout.content_rect
+    return pygame.Rect(content.x + 16, content.y + 328, content.width - 32, content.height - 344)
+
+
 def _training_rects(layout: Layout) -> dict[str, pygame.Rect]:
     content = layout.content_rect
     left = content.x + 28
     y = content.y + 162
     body_left = content.x + 16
-    chart_width = int((content.width - 32 - 16) * 0.62)
+    chart_width = (content.width - 32 - 12) // 2
     chart_right = body_left + chart_width
     return {
         "seed": pygame.Rect(left, y, 136, 34),
@@ -690,12 +748,16 @@ def _training_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "saved_seeds": pygame.Rect(left + 228, y, 162, 34),
         "population": pygame.Rect(left + 406, y, 112, 34),
         "generations": pygame.Rect(left + 530, y, 112, 34),
-        "start": pygame.Rect(left + 662, y, 116, 34),
-        "stop": pygame.Rect(left + 662, y, 116, 34),
-        "replay": pygame.Rect(left + 788, y, 128, 34),
-        "fuel_settings": pygame.Rect(left + 926, y, 122, 34),
-        "view": pygame.Rect(chart_right - 168, content.y + 324, 152, 32),
-        "family_trends": pygame.Rect(chart_right - 104, content.y + 312 + (content.height - 328) // 2 + 8, 88, 26),
+        "start": pygame.Rect(left + 662, y, 34, 34),
+        "stop": pygame.Rect(left + 662, y, 34, 34),
+        "replay": pygame.Rect(left + 706, y, 34, 34),
+        "fuel_settings": pygame.Rect(left + 750, y, 34, 34),
+        "extension": pygame.Rect(left + 88, y + 44, 88, 30),
+        "extend": pygame.Rect(left + 184, y + 44, 120, 30),
+        "god_mode": pygame.Rect(left + 328, y + 44, 116, 30),
+        "manual_toggle": pygame.Rect(left + 456, y + 44, 34, 30),
+        "manual_step": pygame.Rect(left + 502, y + 44, 120, 30),
+        "view": pygame.Rect(chart_right - 198, content.y + 340, 152, 32),
     }
 
 
@@ -864,7 +926,7 @@ def _handle_seed_overlay_event(event, layout, state):
 
 def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
     content = layout.content_rect
-    body_y = content.y + 312
+    body_y = content.y + 328
     body_height = content.bottom - 16 - body_y
     body_left = content.x + 16
     body_width = content.width - 32
@@ -896,6 +958,24 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "view": pygame.Rect(roster.right - 160, roster.y + 12, 144, 32),
         "roster_list": pygame.Rect(roster.x + 16, roster.y + 126, roster.width - 32, max(80, roster.height - 156)),
     }
+
+
+def _navigate_generation(state: TrainingViewState, target: str) -> None:
+    """Change the viewed generation without changing the playback run state."""
+    maximum = max(state.current_generation, max((state.population_results or {}).keys(), default=1))
+    if target in ("generation_previous", "generation_next"):
+        state.follow_generations = False
+        delta = -1 if target == "generation_previous" else 1
+        state.view_generation = max(1, min(maximum, state.view_generation + delta))
+    elif target == "generation_latest":
+        state.view_generation = max(1, maximum)
+        state.follow_generations = True
+    else:
+        return
+    state.selected_candidate = 1
+    state.population_scroll = 0
+    state.family_scroll = 0
+    state.playback_position = 0.0
 
 
 def _draw_header(
@@ -957,11 +1037,11 @@ def _draw_header(
         _center_text(surface, label, pygame.Rect(rect.x, rect.y + 2, rect.width, rect.height - 2), label_font, TEXT if selected or hovering else MUTED)
 
 
-def _draw_map_shape(surface, shape, point, scale):
+def _draw_map_shape(surface, shape, point, scale, color=OBSTACLE):
     if isinstance(shape, Circle):
-        pygame.draw.circle(surface, OBSTACLE, point((shape.cx, shape.cy)), max(1, round(shape.radius * scale)))
+        pygame.draw.circle(surface, color, point((shape.cx, shape.cy)), max(1, round(shape.radius * scale)))
     else:
-        pygame.draw.polygon(surface, OBSTACLE, [point(vertex) for vertex in shape_vertices(shape)])
+        pygame.draw.polygon(surface, color, [point(vertex) for vertex in shape_vertices(shape)])
 
 
 def _draw_course(
@@ -984,8 +1064,10 @@ def _draw_course(
     if episode.goal_platform_enabled:
         draw_goal_platform(surface, layout.point(episode.map_definition.waypoints[-1]), layout.world_scale)
 
-    for _, obstacle in episode.course.obstacles:
-        _draw_map_shape(surface, obstacle, layout.point, layout.world_scale)
+    for index, (_, obstacle) in enumerate(episode.course.obstacles):
+        colors = episode.map_definition.obstacle_colors
+        color = colors[index] if index < len(colors) and colors[index] else OBSTACLE
+        _draw_map_shape(surface, obstacle, layout.point, layout.world_scale, color)
 
     start_point = layout.point(episode.path[0])
     goal_point = layout.point(episode.waypoints[-1] if episode.waypoints else episode.map_definition.waypoints[-1])
@@ -1293,7 +1375,30 @@ def _draw_training_preview(surface: pygame.Surface, layout: Layout, fonts: dict[
 
 
 def _training_active(state: TrainingViewState) -> bool:
-    return state.status in ("running", "stopping")
+    return state.status in ("running", "stopping", "budget_complete")
+
+
+def _toggle_manual_generations(state: TrainingViewState) -> None:
+    run = state.run
+    if not state.god_mode or run is None or not run.running or state.budget_complete:
+        return
+    if getattr(run, "_automatic", False):
+        run.stop_generations()
+    else:
+        run.start_generations()
+
+
+def _refresh_summary_views(state, summary):
+    review = state.generation_review
+    if review and review.generation == summary.generation:
+        review.summary = summary
+    for inspector in (state.inspector, review.inspector if review else None):
+        if inspector:
+            inspector._summary_by_gen[summary.generation] = summary
+            inspector.summaries = list(state.summaries)
+            if inspector.result.generation == summary.generation:
+                inspector.selection_status = inspector._selection_for(inspector.result)
+                inspector._static_rows = inspector._build_static_rows(inspector.result, inspector.selection_status)
 
 
 def _update_training_state(state: TrainingViewState) -> None:
@@ -1304,6 +1409,49 @@ def _update_training_state(state: TrainingViewState) -> None:
         if kind == "candidate":
             generation, candidate = payload
             state.current_generation, state.current_candidate = generation, candidate
+            state.status = "running"
+            state.generation_waiting = False
+            if state.god_mode and candidate == 1:
+                state.view_generation = generation
+                state.playback_position = 0.0
+        elif kind == "generation_ready":
+            state.current_generation = payload
+            state.generation_waiting = True
+            state.status_detail = f"God mode paused at generation {payload}; edit specimens or advance one generation."
+        elif kind == "population_edited":
+            state._preview_cache = None
+            results = _view_results(state)
+            review = state.generation_review
+            for inspector in (state.inspector, review.inspector if review else None):
+                if inspector and inspector.result.generation == payload:
+                    result = next((r for r in results if r.candidate == inspector.result.candidate), None)
+                    if result:
+                        inspector._load_specimen(result, 0.0, inspector.selection_status)
+            if review and review.generation == payload:
+                review.all_results = review.results = tuple(sorted(results, key=lambda r: (-r.fitness, r.candidate)))
+        elif kind == "budget_complete":
+            state.episodes_completed, state.generations_completed = payload
+            state.budget_complete = True
+            state.status = "budget_complete"
+            state.status_detail = f"Generation {state.generation_limit} complete. Extend by an amount to continue."
+        elif kind == "budget_extended":
+            state.budget_complete = False
+            state.status = "running"
+        elif kind == "episode_updated":
+            entries = state.population_results.setdefault(payload.generation, [])
+            entries[:] = [payload if r.candidate == payload.candidate else r for r in entries]
+            state.best_episode = max((r for values in state.population_results.values() for r in values), key=lambda r: r.fitness, default=None)
+            _population_trail_cache.clear()
+            _chart_surface_cache.clear()
+            review = state.generation_review
+            inspectors = [state.inspector, review.inspector if review else None]
+            for inspector in inspectors:
+                if inspector and (inspector.result.generation, inspector.result.candidate) == (payload.generation, payload.candidate):
+                    inspector._load_specimen(payload, 0.0, inspector.selection_status)
+            if review and review.generation == payload.generation:
+                review.all_results = tuple(sorted(entries, key=lambda r: (-r.fitness, r.candidate)))
+                review.results = review.all_results
+                review._ranks = {r.candidate: i + 1 for i, r in enumerate(review.results)}
         elif kind == "episode":
             result, completed = payload
             state.current_generation = result.generation
@@ -1315,9 +1463,21 @@ def _update_training_state(state: TrainingViewState) -> None:
             if state.best_episode is None or result.fitness > state.best_episode.fitness:
                 state.best_episode = result
         elif kind == "generation":
+            state.summary_revision += 1
+            state.population_results[payload.generation].sort(key=lambda item: item.candidate)
             state.summaries.append(payload)
             state.generations_completed = payload.generation
             state.current_generation = payload.generation
+            _refresh_summary_views(state, payload)
+        elif kind == "generation_selection":
+            state.summary_revision += 1
+            existing = (len(state.summaries) - 1 if state.summaries and state.summaries[-1].generation == payload.generation
+                        else next((i for i, item in enumerate(state.summaries) if item.generation == payload.generation), None))
+            if existing is None:
+                state.summaries.append(payload)
+            else:
+                state.summaries[existing] = payload
+            _refresh_summary_views(state, payload)
         elif kind == "finished":
             status, episodes_completed, generations_completed = payload
             state.status = status
@@ -1347,10 +1507,10 @@ def _update_training_state(state: TrainingViewState) -> None:
 
     for gen in touched_generations:
         entries = state.population_results.get(gen)
-        if entries and len(entries) > 1:
+        if state.population_view and gen == state.view_generation and entries and len(entries) > 1:
             entries.sort(key=lambda item: item.candidate)
 
-    if state.status in ("running", "stopping") and not state.run.running:
+    if state.status in ("running", "stopping", "budget_complete") and not state.run.running:
         state.status = "stopped"
         state.status_detail = "Training worker stopped; completed results are retained."
 
@@ -1376,6 +1536,8 @@ def _start_training(state: TrainingViewState) -> None:
     state.seed_used = True
     state.error = None
     state.backend_status = ""
+    state.budget_complete = False
+    state.generation_waiting = False
     state.current_generation = 0
     state.current_candidate = 0
     state.episodes_completed = 0
@@ -1391,10 +1553,10 @@ def _start_training(state: TrainingViewState) -> None:
     state.generation_review = None
     state.family_history = FamilyHistory()
     state.playback_position = 0
-    state.playback_playing = True
+    state.playback_playing = not state.god_mode
     state.population_view = True
     state.all_specimens = True
-    state.follow_generations = True
+    state.follow_generations = not state.god_mode
     state.best_episode = None
     state.status = "running"
     state.status_detail = (
@@ -1404,6 +1566,7 @@ def _start_training(state: TrainingViewState) -> None:
     state.run = TrainingRun(
         TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, protect_top=state.protect_top, sensor_config=state.sensor_config, step_limit=state.step_limit, mutation_percentage=state.mutation_percentage, evaluation_backend=state.evaluation_backend)
     )
+    state.run.set_god_mode(state.god_mode)
     state.run.start()
 
 
@@ -1489,6 +1652,12 @@ def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
                 if value < 1:
                     raise ValueError("Population must be a positive whole number")
                 state.population_size = value
+            elif field == "extension":
+                value = int(state.field_text)
+                if value < 1:
+                    raise ValueError("Extension must be a positive whole number")
+                state.extension_amount = value
+                state.extension_text = str(value)
             else:
                 value = int(state.field_text)
                 if value < 1:
@@ -1498,7 +1667,8 @@ def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
             state.fuel_input_error = str(error) if field in RUN_FIELDS else None
             if field not in RUN_FIELDS:
                 state.status_detail = str(error)
-                state.status = "error"
+                if field != "extension":
+                    state.status = "error"
     state.field_text = ""
     state.editing_field = None
     state.field_replace = False
@@ -1506,9 +1676,13 @@ def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
 
 
 def _begin_training_field(state: TrainingViewState, field: str) -> None:
-    if _training_active(state) and field != "graph_max_generations":
+    if field == "extension" and not state.budget_complete:
         return
-    if field == "graph_max_generations":
+    if _training_active(state) and field not in ("graph_max_generations", "extension"):
+        return
+    if field == "extension":
+        value = state.extension_amount
+    elif field == "graph_max_generations":
         value = state.graph_max_generations
     elif field == "step_limit":
         value = state.step_limit
@@ -1525,7 +1699,7 @@ def _begin_training_field(state: TrainingViewState, field: str) -> None:
     else:
         value = state.population_size if field == "population" else state.generation_limit
     state.editing_field = field
-    state.field_text = str(value) if field in ("population", "generations", "step_limit", "protect_top", "graph_max_generations") else f"{value:g}"
+    state.field_text = str(value) if field in ("population", "generations", "extension", "step_limit", "protect_top", "graph_max_generations") else f"{value:g}"
     state.field_replace = True
     pygame.key.start_text_input()
 
@@ -1798,6 +1972,7 @@ def _draw_control_button(
     active: bool = False,
     icon: str | None = None,
 ) -> None:
+    focused = focus == ("training", key)
     hovering = enabled and rect.collidepoint(mouse)
     if not enabled:
         fill, border, color = SURFACE, EDGE, QUIET
@@ -1819,6 +1994,8 @@ def _draw_control_button(
         color = TEXT if hovering else SECONDARY
     pygame.draw.rect(surface, fill, rect, border_radius=8)
     pygame.draw.rect(surface, border, rect, width=1, border_radius=8)
+    if focused and enabled:
+        pygame.draw.rect(surface, AMBER, rect.inflate(4, 4), width=1, border_radius=10)
     if enabled and not primary and rect.width > 20:
         pygame.draw.line(surface, HIGHLIGHT, (rect.x + 8, rect.y + 1), (rect.right - 8, rect.y + 1), 1)
     if icon and label:
@@ -1835,6 +2012,15 @@ def _draw_control_button(
     elif label:
         btn_font = fonts["micro"] if primary else fonts["small"]
         _center_text(surface, label, rect, btn_font, color)
+    if icon and not label and enabled:
+        tips = {
+            "start": "Start run", "stop": "Stop run", "replay": "Replay best",
+            "fuel_settings": "Run settings", "manual_step": "Advance one generation",
+            "seed_random": "Randomize seed", "seed_save": "Save current seed",
+        }
+        tip = tips.get(key)
+        if tip and (hovering or focus == ("training", key)):
+            _draw_tooltip(surface, tip, rect, fonts)
 
 
 _population_trail_cache = {}
@@ -1890,8 +2076,9 @@ def _draw_population_map(
     pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(round(ox + bounds.x * scale), round(oy + bounds.y * scale), round(bounds.width * scale), round(bounds.height * scale)), 1)
     if not population or population[0].goal_platform_enabled:
         draw_goal_platform(surface, point(definition.waypoints[-1]), scale)
-    for _, obstacle in course.obstacles:
-        _draw_map_shape(surface, obstacle, point, scale)
+    for index, (_, obstacle) in enumerate(course.obstacles):
+        color = definition.obstacle_colors[index] if index < len(definition.obstacle_colors) and definition.obstacle_colors[index] else OBSTACLE
+        _draw_map_shape(surface, obstacle, point, scale, color)
     pygame.draw.circle(surface, SECONDARY, point(definition.start), 4, 1)
     pygame.draw.circle(surface, AMBER, point(definition.waypoints[-1]), 5, 1)
     palette = tuple(family_color(specimen.family_name) for specimen in population)
@@ -1957,7 +2144,7 @@ def _sampled_indices(total: int, max_points: int) -> list[int]:
     return [round(i * step) for i in range(max_points)]
 
 
-def _draw_generation_fuel(surface, rect, fonts, summaries) -> None:
+def _draw_generation_fuel(surface, rect, fonts, summaries, *, revision=0) -> None:
     _text(surface, "Generation fuel · per specimen average", (rect.x + 20, rect.y + 10), fonts["section"])
     series = (
         ("Spent", "mean_fuel_consumed", AMBER),
@@ -1977,7 +2164,7 @@ def _draw_generation_fuel(surface, rect, fonts, summaries) -> None:
         return
     first_gen = summaries[0].generation
     last_gen = summaries[-1].generation
-    key = (plot.size, len(summaries), first_gen, last_gen)
+    key = (plot.size, len(summaries), first_gen, last_gen, id(summaries[-1]), revision)
     cached = _chart_surface_cache.get("fuel")
     if cached is None or cached[0] != key:
         layer = pygame.Surface(plot.size, pygame.SRCALPHA)
@@ -2010,9 +2197,34 @@ def _draw_generation_fuel(surface, rect, fonts, summaries) -> None:
     _text(surface, end_label, (plot.right - fonts["number_sm"].size(end_label)[0], plot.bottom + 4), fonts["number_sm"], MUTED)
 
 
+def _view_results(state):
+    """Include unscored spawn previews for a paused God mode population."""
+    results = list((state.population_results or {}).get(state.view_generation, ()))
+    if not state.god_mode or state.run is None:
+        return results
+    generation, specimens = state.run.current_population_snapshot()
+    if generation != state.view_generation:
+        return results
+    key = (state.run.config, generation, specimens)
+    cached = getattr(state, "_preview_cache", None)
+    if cached is None or cached[0] != key:
+        previews = []
+        config = state.run.config
+        for item in specimens:
+            episode = Episode(Scenario.SCRIPTED, policy=ReactivePolicy(item.genome, config.sensor_config),
+                              fuel_config=config.fuel_config, sensor_config=config.sensor_config,
+                              map_definition=config.map_definition, step_limit=config.step_limit,
+                              goal_platform_enabled=config.goal_platform_enabled)
+            previews.append(result_from_episode(config, episode, item.genome, generation, item.candidate,
+                                                item.family_name, item.codename, item.parent_codes))
+        state._preview_cache = (key, previews)
+    existing = {r.candidate: r for r in results}
+    return [existing.get(item.candidate, item) for item in state._preview_cache[1]]
+
+
 def _population_candidate_at(layout: Layout, position: tuple[int, int], state: TrainingViewState) -> int | None:
     rects = _population_view_rects(layout)
-    roster = state.population_results.get(state.view_generation, []) if state.population_results else []
+    roster = _view_results(state)
     area = rects["roster_list"]
     if not area.collidepoint(position):
         return None
@@ -2032,7 +2244,7 @@ def _population_candidate_at(layout: Layout, position: tuple[int, int], state: T
 
 def _population_more_rects(layout, state):
     area = _population_view_rects(layout)["roster_list"]
-    results = (state.population_results or {}).get(state.view_generation, [])
+    results = _view_results(state)
     width = (area.width - 8) // 2
     pitch = 84
     visible_rows = max(1, (area.height + 6) // pitch)
@@ -2045,7 +2257,7 @@ def _population_more_rects(layout, state):
 
 
 def _open_specimen_inspector(state, candidate):
-    result = next((item for item in (state.population_results or {}).get(state.view_generation, []) if item.candidate == candidate), None)
+    result = next((item for item in _view_results(state) if item.candidate == candidate), None)
     if result is None:
         return
     summary = next((item for item in state.summaries or [] if item.generation == state.view_generation), None)
@@ -2055,6 +2267,7 @@ def _open_specimen_inspector(state, candidate):
         result, state.playback_position, selection,
         population_results=state.population_results,
         summaries=state.summaries,
+        training_run=state.run,
     )
 
 
@@ -2072,7 +2285,7 @@ def _draw_population_workspace(
     generations = sorted(state.population_results or {})
     generation_count = max(1, state.current_generation, max(generations, default=1))
     state.view_generation = max(1, min(generation_count, state.view_generation))
-    results = (state.population_results or {}).get(state.view_generation, [])
+    results = _view_results(state)
     state.selected_candidate = max(1, min(max(1, len(results)), state.selected_candidate))
     selected = None if state.all_specimens else next((item for item in results if item.candidate == state.selected_candidate), None)
 
@@ -2104,7 +2317,8 @@ def _draw_population_workspace(
         codename_img = fonts["small"].render(_fitted_text(selected.codename, fonts["small"], 240), True, CORAL if status == "Dead" else SECONDARY)
         surface.blit(codename_img, (map_panel.right - 16 - codename_img.get_width(), map_panel.y + 17))
     else:
-        summary_tag = f"All specimens · {len(results)} evaluated"
+        evaluated = sum(item.outcome is not Outcome.RUNNING for item in results)
+        summary_tag = f"All specimens · {evaluated}/{len(results)} evaluated"
         tag_img = fonts["small"].render(summary_tag, True, MUTED)
         surface.blit(tag_img, (map_panel.right - 16 - tag_img.get_width(), map_panel.y + 17))
 
@@ -2210,7 +2424,7 @@ def _draw_population_workspace(
         pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_height), border_radius=2)
     _text(surface, "Wheel to scroll · click a specimen to inspect", (area.x + 2, area.bottom + 8), fonts["small"], MUTED)
 
-    # Hover tooltips for icon-only controls in the population map panel
+    # Labels for icon-only controls in the population map panel.
     tooltips = (
         ("generation_previous", "Previous generation"),
         ("generation_next", "Next generation"),
@@ -2223,7 +2437,7 @@ def _draw_population_workspace(
         ("faster", "Faster playback"),
     )
     for key, tip in tooltips:
-        if rects[key].collidepoint(mouse):
+        if rects[key].collidepoint(mouse) or focus == ("training", key):
             _draw_tooltip(surface, tip, rects[key], fonts)
             break
 
@@ -2249,16 +2463,16 @@ def _advance_population_playback(state: TrainingViewState, elapsed: float) -> No
         return
     # Leave the final paths visible for a beat before moving to the next generation.
     hold_steps = 60.0 * state.playback_rate
-    if state.follow_generations and state.playback_position < end_step + hold_steps:
+    if state.follow_generations and not state.god_mode and state.playback_position < end_step + hold_steps:
         return
     next_generation = state.view_generation + 1
-    if state.follow_generations and next_generation in (state.population_results or {}):
+    if state.follow_generations and not state.god_mode and next_generation in (state.population_results or {}):
         state.view_generation = next_generation
         state.selected_candidate = 1
         state.population_scroll = 0
         state.family_scroll = 0
         state.playback_position = 0.0
-    elif not _training_active(state) or not state.follow_generations:
+    elif not _training_active(state) or not state.follow_generations or state.god_mode:
         state.playback_position = float(end_step)
         state.playback_playing = False
 
@@ -2302,12 +2516,14 @@ def _draw_training_page(
         detail = f"Viewing generation {state.view_generation}/{state.generation_limit} | Evaluation: {state.generations_completed}/{state.generation_limit} complete | Purge {state.kill_percentage:g}% | Protect top {state.protect_top} | Mut {state.mutation_percentage:g}%"
         if state.playback_playing and not any(item.generation == state.view_generation for item in state.summaries or []) and _training_active(state):
             detail += " | Preparing this generation"
+    if state.budget_complete or getattr(state, "generation_waiting", False):
+        detail = state.status_detail
     if state.seed_message and not state.seed_save_open and not state.seed_dropdown_open:
         detail += " | " + state.seed_message
     _text(surface, _fitted_text(detail, fonts["small"], rect.width - 48), (left, rect.y + 80), fonts["small"], status_color)
     pygame.draw.line(surface, EDGE, (left, rect.y + 108), (rect.right - 24, rect.y + 108), 1)
 
-    controls = pygame.Rect(rect.x + 16, rect.y + 124, rect.width - 32, 86)
+    controls = pygame.Rect(rect.x + 16, rect.y + 124, rect.width - 32, 116)
     _panel(surface, controls, fill=RAISED, radius=10)
     control_rects = _training_rects(layout)
     active = _training_active(state)
@@ -2339,11 +2555,6 @@ def _draw_training_page(
     _draw_control_button(surface, control_rects["saved_seeds"], dropdown_label, fonts, mouse, focus, "saved_seeds", enabled=not active)
     arrow = control_rects["saved_seeds"]
     pygame.draw.polygon(surface, SECONDARY if not active else MUTED, [(arrow.right - 14, arrow.y + 15), (arrow.right - 6, arrow.y + 15), (arrow.right - 10, arrow.y + 19)])
-    if rand_rect.collidepoint(mouse):
-        _draw_tooltip(surface, "Randomize seed", rand_rect, fonts)
-    elif save_rect.collidepoint(mouse):
-        _draw_tooltip(surface, "Save current seed", save_rect, fonts)
-
     for field, key, value in (
         ("population", "population", state.population_size),
         ("generations", "generations", state.generation_limit),
@@ -2362,13 +2573,13 @@ def _draw_training_page(
         _text(surface, _fitted_text(display + ("|" if state.editing_field == field else ""), fonts["number"], field_rect.width - 20), (field_rect.x + 10, field_rect.y + 8), fonts["number"], TEXT if not active else MUTED)
 
     if active:
-        _draw_control_button(surface, control_rects["stop"], "Stop", fonts, mouse, focus, "stop", danger=True, icon="stop")
+        _draw_control_button(surface, control_rects["stop"], "", fonts, mouse, focus, "stop", danger=True, icon="stop")
     else:
-        _draw_control_button(surface, control_rects["start"], "Start run", fonts, mouse, focus, "start", primary=True, icon="play")
+        _draw_control_button(surface, control_rects["start"], "", fonts, mouse, focus, "start", primary=True, icon="play")
     _draw_control_button(
         surface,
         control_rects["replay"],
-        "Replay best",
+        "",
         fonts,
         mouse,
         focus,
@@ -2377,9 +2588,31 @@ def _draw_training_page(
         icon="restart",
     )
 
-    _draw_control_button(surface, control_rects["fuel_settings"], "Settings", fonts, mouse, focus, "fuel_settings", enabled=not active, icon="settings")
+    _draw_control_button(surface, control_rects["fuel_settings"], "", fonts, mouse, focus, "fuel_settings", enabled=not active, icon="settings")
+    ext = control_rects["extension"]
+    _text(surface, "Extend by", (control_rects["seed"].x, ext.y + 8), fonts["small"], SECONDARY if state.budget_complete else MUTED)
+    pygame.draw.rect(surface, BG, ext, border_radius=6)
+    pygame.draw.rect(surface, EDGE_LIGHT if state.budget_complete else EDGE, ext, 1, border_radius=6)
+    extension_text = state.field_text if state.editing_field == "extension" else state.extension_text
+    _text(surface, _fitted_text(extension_text + ("|" if state.editing_field == "extension" else ""), fonts["number_sm"], ext.width - 16), (ext.x + 8, ext.y + 7), fonts["number_sm"], TEXT if state.budget_complete else MUTED)
+    _draw_control_button(surface, control_rects["extend"], "Add + Resume", fonts, mouse, focus, "extend", enabled=state.budget_complete)
+    _draw_control_button(surface, control_rects["god_mode"], "God mode", fonts, mouse, focus, "god_mode", active=state.god_mode)
+    manual_enabled = state.god_mode and state.run is not None and state.run.running and not state.budget_complete
+    auto_generations = bool(manual_enabled and getattr(state.run, "_automatic", False))
+    pending_pause = manual_enabled and not auto_generations and not state.generation_waiting
+    generation_in_progress = auto_generations or pending_pause
+    toggle_tip = (
+        "Pause requested; the current generation will finish first"
+        if pending_pause
+        else "Pause after the current generation completes"
+        if auto_generations
+        else "Resume automatic generations"
+    )
+    _draw_control_button(surface, control_rects["manual_toggle"], "", fonts, mouse, focus, "manual_toggle", enabled=manual_enabled, active=generation_in_progress, icon="pause" if generation_in_progress else "play")
+    show_toggle_tip = manual_enabled and (control_rects["manual_toggle"].collidepoint(mouse) or focus == ("training", "manual_toggle"))
+    _draw_control_button(surface, control_rects["manual_step"], "Next generation", fonts, mouse, focus, "manual_step", enabled=manual_enabled)
 
-    metric_rect = pygame.Rect(rect.x + 16, rect.y + 220, rect.width - 32, 76)
+    metric_rect = pygame.Rect(rect.x + 16, rect.y + 248, rect.width - 32, 68)
     _panel(surface, metric_rect, fill=RAISED, radius=10)
     last_summary = state.summaries[-1] if state.summaries else None
     metric_values = (
@@ -2402,139 +2635,19 @@ def _draw_training_page(
         _text(surface, label, (x, metric_rect.y + 12), fonts["small"], MUTED)
         _text(surface, value, (x, metric_rect.y + 34), fonts["metric"], value_color)
 
-    body_y = rect.y + 312
-    body_height = rect.bottom - 16 - body_y
-    body_left = rect.x + 16
-    body_width = rect.width - 32
-    gap = 16
-    chart_width = int((body_width - gap) * 0.62)
-    chart = pygame.Rect(body_left, body_y, chart_width, body_height)
-    details = pygame.Rect(chart.right + gap, body_y, body_width - chart_width - gap, body_height)
     if state.population_view:
         _draw_population_workspace(surface, _population_view_rects(layout), fonts, mouse, focus, state)
         _draw_control_button(
             surface, _population_view_rects(layout)["view"], "Fitness trends", fonts, mouse, focus, "view"
         )
+        if show_toggle_tip:
+            _draw_tooltip(surface, toggle_tip, control_rects["manual_toggle"], fonts)
         return
-    _panel(surface, chart, fill=RAISED, radius=10)
-    view_rect = control_rects["view"]
-    _draw_control_button(surface, view_rect, "Fitness trends" if state.population_view else "Population map", fonts, mouse, focus, "view")
-    _text(surface, "Fitness by generation", (chart.x + 20, chart.y + 16), fonts["section"])
-    _aa_circle(surface, AMBER, (chart.x + 208, chart.y + 25), 4)
-    _text(surface, "Best", (chart.x + 218, chart.y + 18), fonts["small"], SECONDARY)
-    _aa_circle(surface, GREEN, (chart.x + 266, chart.y + 25), 4)
-    _text(surface, "Median", (chart.x + 276, chart.y + 18), fonts["small"], SECONDARY)
-    fitness_height = chart.height // 2
-    plot = pygame.Rect(chart.x + 52, chart.y + 56, chart.width - 72, max(30, fitness_height - 82))
-    if not state.population_view:
-        pygame.draw.line(surface, EDGE_LIGHT, plot.bottomleft, plot.bottomright, 1)
-        pygame.draw.line(surface, EDGE_LIGHT, plot.topleft, plot.bottomleft, 1)
-        for fraction in (0.25, 0.5, 0.75):
-            y = round(plot.bottom - plot.height * fraction)
-            pygame.draw.line(surface, EDGE, (plot.x, y), (plot.right, y), 1)
-
-    summaries = state.summaries or []
-    visible_summaries = summaries[-state.graph_max_generations:] if (state.graph_max_generations > 0 and summaries) else summaries
-    if visible_summaries and not state.population_view:
-        first_gen = visible_summaries[0].generation
-        last_gen = visible_summaries[-1].generation
-        key = (plot.size, len(visible_summaries), first_gen, last_gen)
-        cached = _chart_surface_cache.get("fitness")
-        if cached is None or cached[0] != key:
-            layer = pygame.Surface(plot.size, pygame.SRCALPHA)
-            maximum = _chart_maximum(value for summary in visible_summaries for value in (summary.best_fitness, summary.median_fitness))
-            indices = _sampled_indices(len(visible_summaries), max(2, plot.width))
-            show_dots = len(visible_summaries) <= 60
-            denom = max(1, len(visible_summaries) - 1)
-            points = [
-                (round((idx / denom if len(visible_summaries) > 1 else 0.5) * (plot.width - 1)),
-                 round((plot.height - 1) * (1.0 - visible_summaries[idx].best_fitness / maximum)))
-                for idx in indices
-            ]
-            median_points = [
-                (round((idx / denom if len(visible_summaries) > 1 else 0.5) * (plot.width - 1)),
-                 round((plot.height - 1) * (1.0 - visible_summaries[idx].median_fitness / maximum)))
-                for idx in indices
-            ]
-            if len(points) > 1:
-                pygame.draw.lines(layer, AMBER, False, points, 2)
-            if len(median_points) > 1:
-                pygame.draw.lines(layer, GREEN, False, median_points, 2)
-            if show_dots:
-                for point in points:
-                    pygame.draw.circle(layer, AMBER, point, 4)
-                for point in median_points:
-                    pygame.draw.circle(layer, GREEN, point, 3)
-            _chart_surface_cache["fitness"] = (key, (layer, maximum))
-        layer, maximum = _chart_surface_cache["fitness"][1]
-        surface.blit(layer, plot.topleft)
-        for fraction in (0, 0.5, 1):
-            _text(surface, f"{maximum * fraction:.3g}", (chart.x + 8, round(plot.bottom - plot.height * fraction) - 7), fonts["number_sm"], MUTED)
-        _text(surface, f"{first_gen}", (plot.x, plot.bottom + 4), fonts["number_sm"], MUTED)
-        end_gen = str(last_gen)
-        _text(surface, end_gen, (plot.right - fonts["number_sm"].size(end_gen)[0], plot.bottom + 4), fonts["number_sm"], MUTED)
-    elif not state.population_view:
-        _center_text(
-            surface,
-            "A complete generation will appear here",
-            plot.inflate(-12, -12),
-            fonts["body"],
-            MUTED,
-        )
-
-    fuel_rect = pygame.Rect(chart.x, chart.y + fitness_height, chart.width, chart.height - fitness_height)
-    pygame.draw.line(surface, EDGE, (chart.x + 16, fuel_rect.y), (chart.right - 16, fuel_rect.y), 1)
-    if state.show_family_trends:
-        state.family_history.update(state.population_results or {}, summaries)
-        state.family_history.draw(surface, fuel_rect, fonts, mouse, max_generations=state.graph_max_generations)
-    else:
-        _draw_generation_fuel(surface, fuel_rect, fonts, visible_summaries)
-    _draw_control_button(surface, control_rects["family_trends"], "Show fuel" if state.show_family_trends else "Families", fonts, mouse, focus, "family_trends")
-
-    _panel(surface, details, fill=RAISED, radius=10)
-    _text(surface, "Latest generation", (details.x + 20, details.y + 16), fonts["section"])
-    if last_summary is None:
-        _text(surface, "No complete generation yet", (details.x + 20, details.y + 52), fonts["body"], MUTED)
-    else:
-        _text(surface, f"Generation {last_summary.generation}", (details.x + 20, details.y + 46), fonts["body"], TEXT)
-        stat_rows = (
-            ("Goal reached", str(last_summary.success_count), GREEN),
-            ("Collisions", str(last_summary.collision_count), CORAL),
-            ("Out of fuel", str(last_summary.out_of_fuel_count), AMBER),
-            ("Timeouts", str(last_summary.timeout_count), MUTED),
-            ("Median fitness", f"{last_summary.median_fitness:.1f}", SECONDARY),
-        )
-        for row_idx, (stat_label, stat_val, dot_color) in enumerate(stat_rows):
-            ry = details.y + 76 + row_idx * 22
-            _aa_circle(surface, dot_color, (details.x + 24, ry + 7), 3)
-            _text(surface, stat_label, (details.x + 36, ry), fonts["small"], SECONDARY)
-            val_img = fonts["number_sm"].render(stat_val, True, TEXT)
-            surface.blit(val_img, (details.right - 20 - val_img.get_width(), ry))
-        bar = pygame.Rect(details.x + 20, details.y + 194, details.width - 40, 8)
-        pygame.draw.rect(surface, BG, bar, border_radius=4)
-        total = max(1, last_summary.success_count + last_summary.collision_count + last_summary.out_of_fuel_count + last_summary.timeout_count)
-        success_width = round(bar.width * last_summary.success_count / total)
-        collision_width = round(bar.width * last_summary.collision_count / total)
-        fuel_width = round(bar.width * last_summary.out_of_fuel_count / total)
-        if success_width:
-            pygame.draw.rect(surface, GREEN, pygame.Rect(bar.x, bar.y, success_width, bar.height), border_radius=4)
-        if collision_width:
-            pygame.draw.rect(surface, CORAL, pygame.Rect(bar.x + success_width, bar.y, collision_width, bar.height))
-        if fuel_width:
-            pygame.draw.rect(surface, AMBER, pygame.Rect(bar.x + success_width + collision_width, bar.y, fuel_width, bar.height))
-        timeout_width = bar.width - success_width - collision_width - fuel_width
-        if timeout_width:
-            pygame.draw.rect(surface, MUTED, pygame.Rect(bar.right - timeout_width, bar.y, timeout_width, bar.height), border_radius=4)
-
-    separator_y = details.y + max(214, details.height // 2)
-    pygame.draw.line(surface, EDGE, (details.x + 20, separator_y), (details.right - 20, separator_y), 1)
-    _text(surface, "Best evaluated policy", (details.x + 20, separator_y + 14), fonts["section"])
-    if state.best_episode is None:
-        _text(surface, "No evaluated policy yet", (details.x + 20, separator_y + 44), fonts["small"], MUTED)
-    else:
-        best = state.best_episode
-        _text(surface, f"Generation {best.generation} · {best.outcome.value.title()}", (details.x + 20, separator_y + 44), fonts["small"], SECONDARY)
-        _text(surface, f"Fitness {best.fitness:.1f} · {best.steps} steps", (details.x + 20, separator_y + 66), fonts["number_sm"], AMBER)
+    dashboard_rect = _dashboard_rect(layout)
+    draw_dashboard(surface, dashboard_rect, fonts, mouse, state, focus)
+    _draw_control_button(surface, control_rects["view"], "Population map", fonts, mouse, focus, "view")
+    if show_toggle_tip:
+        _draw_tooltip(surface, toggle_tip, control_rects["manual_toggle"], fonts)
 
 
 def _draw_runs_preview(surface: pygame.Surface, layout: Layout, fonts: dict[str, pygame.font.Font]) -> None:
@@ -2555,7 +2668,26 @@ def _draw_runs_preview(surface: pygame.Surface, layout: Layout, fonts: dict[str,
     _center_text(surface, "No saved runs", empty, fonts["section"], SECONDARY)
 
 
-def _draw(
+def _draw(surface, episode, page, fonts, mouse, focus, paused, playback_speed,
+          training_state, map_editor=None, comparison_state=None, runs_view=None) -> None:
+    """Composite tooltips last, after every button, chart, and active modal."""
+    global _tooltip_requests
+    previous = _tooltip_requests
+    _tooltip_requests = []
+    try:
+        _draw_frame(surface, episode, page, fonts, mouse, focus, paused, playback_speed,
+                    training_state, map_editor, comparison_state, runs_view)
+        requests = _tooltip_requests
+    finally:
+        _tooltip_requests = previous
+    if previous is not None:
+        previous.extend(requests)
+    elif requests:
+        hovered = [request for request in requests if request[2].collidepoint(mouse)]
+        _paint_tooltip(*(hovered or requests)[-1])
+
+
+def _draw_frame(
     surface: pygame.Surface,
     episode: Episode,
     page: str,
@@ -2580,12 +2712,18 @@ def _draw(
     elif page == "training":
         _draw_training_page(surface, layout, fonts, mouse, focus, training_state)
         if training_state.fuel_settings_open:
+            _discard_tooltips()
             _draw_fuel_settings(surface, layout, fonts, mouse, focus, training_state)
+        if training_state.seed_save_open or training_state.seed_dropdown_open:
+            _discard_tooltips()
         _draw_seed_overlay(surface, layout, fonts, mouse, focus, training_state)
         if training_state.inspector is not None:
+            _discard_tooltips()
             training_state.inspector.draw(surface, fonts, mouse)
         if training_state.generation_review is not None:
+            _discard_tooltips()
             training_state.generation_review.draw(surface, layout, fonts, mouse, focus)
+        draw_library_controls(surface, layout, fonts, mouse, training_state, focus=focus)
     elif page == "maps" and map_editor is not None:
         map_editor.draw(surface, layout.content_rect, fonts, mouse)
     elif page == "compare":
@@ -2665,6 +2803,10 @@ def _run_app() -> None:
 
     def activate_training_control(target: str) -> None:
         nonlocal episode, page, paused, accumulator, focus
+        if target == "import_generation":
+            training_state.library_import_blocked = comparison_state.active
+            activate_library_action("import_generation_current_map", training_state)
+            return
         if target == "seed_random" and not _training_active(training_state):
             previous = training_state.seed
             while training_state.seed == previous:
@@ -2702,16 +2844,14 @@ def _run_app() -> None:
             focus = ("training", "kill_percentage")
         elif target == "review_generation":
             generation = training_state.view_generation
-            results = list((training_state.population_results or {}).get(generation, ()))
+            results = _view_results(training_state)
             summary = next((item for item in training_state.summaries or () if item.generation == generation), None)
             training_state.generation_review = GenerationReviewView(
                 results, summary=summary, generation=generation,
                 population_results=training_state.population_results,
                 summaries=training_state.summaries,
+                training_run=training_state.run,
             )
-            focus = ("training", target)
-        elif target == "family_trends":
-            training_state.show_family_trends = not training_state.show_family_trends
             focus = ("training", target)
         elif target == "preset_name":
             training_state.editing_preset_name = True
@@ -2771,6 +2911,31 @@ def _run_app() -> None:
                     _finish_training_field(training_state, commit=True)
                 _start_training(training_state)
                 focus = ("training", "stop")
+        elif target == "extension":
+            _begin_training_field(training_state, "extension")
+            focus = ("training", "extension")
+        elif target == "extend" and training_state.budget_complete and training_state.run is not None:
+            _finish_training_field(training_state, commit=True) if training_state.editing_field == "extension" else None
+            try:
+                amount = int(training_state.extension_text)
+                training_state.generation_limit = training_state.run.extend_generation_budget(amount)
+                training_state.budget_complete = False
+                training_state.status = "running"
+                training_state.status_detail = f"Extended generation budget to {training_state.generation_limit}."
+            except (ValueError, RuntimeError) as error:
+                training_state.status_detail = str(error)
+        elif target == "god_mode":
+            training_state.god_mode = not training_state.god_mode
+            training_state.follow_generations = not training_state.god_mode
+            training_state.playback_playing = not training_state.god_mode
+            if training_state.run is not None:
+                training_state.run.set_god_mode(training_state.god_mode)
+            focus = ("training", target)
+        elif target == "manual_toggle" and training_state.god_mode and training_state.run is not None:
+            _toggle_manual_generations(training_state)
+            focus = ("training", target)
+        elif target == "manual_step" and training_state.god_mode and training_state.run is not None:
+            training_state.run.step_generation()
         elif target == "stop" and _training_active(training_state):
             training_state.status = "stopping"
             training_state.status_detail = "Stopping now; completed episodes and generations will be kept."
@@ -2795,31 +2960,15 @@ def _run_app() -> None:
             accumulator = 0.0
             focus = ("nav", "course")
         elif target in ("generation_previous", "generation_next"):
-            training_state.follow_generations = False
-            maximum = max(training_state.current_generation, max((training_state.population_results or {}).keys(), default=1))
-            delta = -1 if target == "generation_previous" else 1
-            training_state.view_generation = max(1, min(maximum, training_state.view_generation + delta))
-            training_state.selected_candidate = 1
-            training_state.population_scroll = 0
-            training_state.family_scroll = 0
-            training_state.playback_position = 0.0
-            training_state.playback_playing = False
+            _navigate_generation(training_state, target)
             focus = ("training", target)
         elif target == "generation_latest":
-            maximum = max(training_state.current_generation, max((training_state.population_results or {}).keys(), default=1))
-            training_state.view_generation = max(1, maximum)
-            training_state.selected_candidate = 1
-            training_state.population_scroll = 0
-            training_state.family_scroll = 0
-            training_state.playback_position = 0.0
-            training_state.follow_generations = True
-            training_state.playback_playing = bool((training_state.population_results or {}).get(training_state.view_generation)) or _training_active(training_state)
+            _navigate_generation(training_state, target)
             focus = ("training", target)
         elif target == "follow_generations":
             training_state.follow_generations = not training_state.follow_generations
             if training_state.follow_generations:
                 training_state.all_specimens = True
-                training_state.playback_playing = True
             focus = ("training", target)
         elif target in ("agent_previous", "agent_next"):
             results = (training_state.population_results or {}).get(training_state.view_generation, [])
@@ -2828,12 +2977,10 @@ def _run_app() -> None:
             selected = next((item for item in results if item.candidate == training_state.selected_candidate), None)
             training_state.playback_position = 0.0
             training_state.all_specimens = False
-            training_state.playback_playing = False
             focus = ("training", target)
         elif target == "all_specimens":
             training_state.all_specimens = True
             training_state.playback_position = 0.0
-            training_state.playback_playing = True
         elif target == "playback":
             results = (training_state.population_results or {}).get(training_state.view_generation, [])
             if results:
@@ -2853,7 +3000,10 @@ def _run_app() -> None:
             focus = ("training", target)
         elif target == "view":
             training_state.population_view = not training_state.population_view
-            training_state.playback_playing = training_state.population_view
+        elif target.startswith("graph_"):
+            graph = target.removeprefix("graph_")
+            if graph in training_state.dashboard_visibility:
+                training_state.dashboard_visibility[graph] = not training_state.dashboard_visibility[graph]
 
     while running:
         elapsed = clock.tick(60) / 1000.0
@@ -2920,6 +3070,8 @@ def _run_app() -> None:
                         if result is not None:
                             open_comparison_result(result)
                     continue
+            if page == "training" and handle_library_event(event, layout, training_state, comparison_active=comparison_state.active):
+                continue
             if page == "training" and training_state.inspector is not None and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 if training_state.inspector.handle_event(event):
                     training_state.inspector = None
@@ -3008,7 +3160,9 @@ def _run_app() -> None:
                     index = items.index(focus) if focus in items else -1
                     step = -1 if event.mod & pygame.KMOD_SHIFT else 1
                     focus = items[(index + step) % len(items)]
-                elif (event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) or (event.key == pygame.K_SPACE and focus is not None and focus[0] in ("compare", "runs"))) and focus is not None:
+                elif (event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) or
+                      (event.key == pygame.K_SPACE and focus is not None and
+                       (focus[0] in ("compare", "runs") or (focus[0] == "training" and focus[1].startswith("graph_"))))) and focus is not None:
                     kind, target = focus
                     if kind == "nav":
                         page = target
@@ -3150,12 +3304,18 @@ def _run_app() -> None:
                         focus = ("training", "playback")
                     else:
                         selected_control = next(
-                            (key for key, rect in _training_rects(layout).items() if rect.collidepoint(event.pos) and (key != "family_trends" or not training_state.population_view)),
+                            (key for key, rect in _training_rects(layout).items() if rect.collidepoint(event.pos)),
                             None,
                         )
                         if training_state.population_view:
                             selected_control = next(
                                 (key for key, rect in _population_view_rects(layout).items() if key not in ("map", "roster", "roster_list", "family_bar") and rect.collidepoint(event.pos)),
+                                selected_control,
+                            )
+                        else:
+                            dashboard_rect = _dashboard_rect(layout)
+                            selected_control = next(
+                                (f"graph_{key}" for key, rect in _dashboard_control_rects(dashboard_rect).items() if rect.collidepoint(event.pos)),
                                 selected_control,
                             )
                         if selected_control == "start" and _training_active(training_state):

@@ -171,17 +171,26 @@ def evaluate_batch(config, genomes, generation, family_names, codenames, parent_
 
 
 def _score_from_counts(outcome, steps, step_limit, pos, start, unique_cells, last_discovery_step,
-                       bounds_width, bounds_height, goal_enabled, peak_overlap):
-    """Exact match for fitness.score_episode (ray-goal-overlap-v6)."""
+                       bounds_width, bounds_height, goal_enabled, peak_overlap, version=None):
+    """Score GPU counts with the current or v6 goal fitness formula."""
     from .fitness import (
         COLLISION_FACTOR, DISPLACEMENT_WEIGHT, EXPLORATION_WEIGHT,
         GRID_SIZE, MAX_COVERAGE_FRACTION, OUT_OF_FUEL_FACTOR,
         STAGNATION_MIN_FACTOR, SUCCESS_BASE, SUCCESS_SPEED_WEIGHT,
+        LEGACY_SUCCESS_BASE, LEGACY_SUCCESS_SPEED_WEIGHT,
+        GOAL_OVERLAP_FITNESS_VERSION, V7_OVERLAP_WEIGHT,
+        V7_EXPLORATION_WEIGHT, FITNESS_VERSION,
         TIMEOUT_FACTOR,
     )
     from .simulation import Outcome
+    version = FITNESS_VERSION if version is None else version
+    if version not in (FITNESS_VERSION, GOAL_OVERLAP_FITNESS_VERSION):
+        raise ValueError(f"Unsupported GPU fitness version: {version}")
     if outcome is Outcome.SUCCESS:
-        return SUCCESS_BASE + max(0.0, min(1.0, (step_limit - steps) / step_limit)) * SUCCESS_SPEED_WEIGHT
+        base, speed = ((LEGACY_SUCCESS_BASE, LEGACY_SUCCESS_SPEED_WEIGHT)
+                       if version == GOAL_OVERLAP_FITNESS_VERSION
+                       else (SUCCESS_BASE, SUCCESS_SPEED_WEIGHT))
+        return base + max(0.0, min(1.0, (step_limit - steps) / step_limit)) * speed
 
     arena_cells = max(1, int(bounds_width / GRID_SIZE) * int(bounds_height / GRID_SIZE))
     meaningful_cap = max(1, int(arena_cells * MAX_COVERAGE_FRACTION))
@@ -200,7 +209,9 @@ def _score_from_counts(outcome, steps, step_limit, pos, start, unique_cells, las
     combined_factor = factor * stagnation_factor
     total = max(0.0, min(999.0, raw - raw * (1.0 - combined_factor)))
     overlap = max(0.0, min(1.0, peak_overlap)) if goal_enabled else 0.0
-    return total * 0.25 + 1500.0 * overlap
+    if version == GOAL_OVERLAP_FITNESS_VERSION:
+        return total * 0.25 + 1500.0 * overlap
+    return total * V7_EXPLORATION_WEIGHT + V7_OVERLAP_WEIGHT * overlap
 
 
 def _evaluate_tile(runtime, config, genomes, generation, families, names, parents,
