@@ -160,9 +160,10 @@ def _fuel_settings_rects(layout, state=None):
             rects[f"theme_{name}"] = pygame.Rect(panel.x + 24, panel.y + 140 + row * 54, panel.width - 56, 48)
         rects["graph_max_generations"] = pygame.Rect(panel.right - 168, panel.y + 480, 144, 36)
     if section == "Presets":
-        rects["preset_name"] = pygame.Rect(panel.x + 24, panel.y + 160, 444, 36)
-        rects["preset_save"] = pygame.Rect(panel.right - 196, panel.y + 160, 172, 36)
-        rects["preset_list"] = pygame.Rect(panel.x + 24, panel.y + 232, panel.width - 48, 200)
+        rects["preset_name"] = pygame.Rect(panel.x + 24, panel.y + 156, 444, 36)
+        rects["preset_save"] = pygame.Rect(panel.right - 196, panel.y + 156, 172, 36)
+        rects["preset_list"] = pygame.Rect(panel.x + 24, panel.y + 226, panel.width - 48, 130)
+        rects["builtin_preset_list"] = pygame.Rect(panel.x + 24, panel.y + 370, panel.width - 48, 164)
     return rects
 
 NAV_ITEMS = (
@@ -347,6 +348,7 @@ class TrainingViewState:
     editing_preset_name: bool = False
     preset_name_replace: bool = False
     preset_scroll: int = 0
+    builtin_preset_scroll: int = 0
     theme_scroll: int = 0
     preset_message: str = ""
     evaluation_backend: str = "cpu"
@@ -979,7 +981,7 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "all_specimens": pygame.Rect(tb_x + 278, tb_y, 108, 30),
         "review_generation": pygame.Rect(roster.right - 128, roster.y + 72, 112, 26),
         "family_bar": pygame.Rect(roster.x + 16, roster.y + 104, roster.width - 32, 14),
-        "view": pygame.Rect(roster.right - 160, roster.y + 12, 144, 32),
+        "view": _training_rects(layout)["view"],
         "roster_list": pygame.Rect(roster.x + 16, roster.y + 126, roster.width - 32, max(80, roster.height - 156)),
     }
 
@@ -1856,13 +1858,11 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
 
 
 def _reload_run_presets(state):
-    built_ins = list(builtin_presets())
     try:
-        user_presets = list(reversed(load_presets()))
-        state.saved_presets = user_presets + built_ins
+        state.saved_presets = list(reversed(load_presets()))
         state.preset_message = ""
     except (OSError, ValueError) as error:
-        state.saved_presets = built_ins
+        state.saved_presets = []
         state.preset_message = f"Could not read presets: {error}"
 
 
@@ -1889,10 +1889,9 @@ def _save_run_preset(state):
     pygame.key.stop_text_input()
 
 
-def _load_run_preset(state, index):
-    if _training_active(state) or not 0 <= index < len(state.saved_presets):
+def _apply_run_preset(state, preset):
+    if _training_active(state):
         return
-    preset = state.saved_presets[index]
     for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "protect_top", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation"):
         setattr(state, name, getattr(preset, name))
     state.seed_mode = "random" if preset.seed_mode == "random" else "manual"
@@ -1904,13 +1903,39 @@ def _load_run_preset(state, index):
     state.preset_message = f"Loaded {preset.name}"
 
 
+def _load_run_preset(state, index):
+    if not 0 <= index < len(state.saved_presets):
+        return
+    _apply_run_preset(state, state.saved_presets[index])
+
+
+def _load_builtin_preset(state, index):
+    built_ins = builtin_presets()
+    if not 0 <= index < len(built_ins):
+        return
+    _apply_run_preset(state, built_ins[index])
+
+
 def _run_preset_rows(layout, state):
-    state.preset_scroll = max(0, min(state.preset_scroll, max(0, len(state.saved_presets) - 5)))
+    visible_count = 3
+    state.preset_scroll = max(0, min(state.preset_scroll, max(0, len(state.saved_presets) - visible_count)))
     area = _fuel_settings_rects(layout, state)["preset_list"]
-    header_height = 30
+    header_height = 28
     return [
-        (index, pygame.Rect(area.x + 6, area.y + header_height + 4 + row * 32, area.width - 12, 30))
-        for row, index in enumerate(range(state.preset_scroll, min(len(state.saved_presets), state.preset_scroll + 5)))
+        (index, pygame.Rect(area.x + 6, area.y + header_height + 4 + row * 32, area.width - 16, 30))
+        for row, index in enumerate(range(state.preset_scroll, min(len(state.saved_presets), state.preset_scroll + visible_count)))
+    ]
+
+
+def _builtin_preset_rows(layout, state):
+    built_ins = builtin_presets()
+    visible_count = 4
+    state.builtin_preset_scroll = max(0, min(state.builtin_preset_scroll, max(0, len(built_ins) - visible_count)))
+    area = _fuel_settings_rects(layout, state)["builtin_preset_list"]
+    header_height = 28
+    return [
+        (index, pygame.Rect(area.x + 6, area.y + header_height + 4 + row * 32, area.width - 16, 30))
+        for row, index in enumerate(range(state.builtin_preset_scroll, min(len(built_ins), state.builtin_preset_scroll + visible_count)))
     ]
 
 
@@ -1935,7 +1960,13 @@ def _handle_run_preset_event(event, layout, state):
             pygame.key.stop_text_input()
         return True
     if event.type == pygame.MOUSEWHEEL:
-        state.preset_scroll = max(0, min(max(0, len(state.saved_presets) - 5), state.preset_scroll - event.y))
+        rects = _fuel_settings_rects(layout, state)
+        if rects["builtin_preset_list"].collidepoint(pygame.mouse.get_pos()):
+            max_b = max(0, len(builtin_presets()) - 4)
+            state.builtin_preset_scroll = max(0, min(max_b, state.builtin_preset_scroll - event.y))
+        else:
+            max_u = max(0, len(state.saved_presets) - 3)
+            state.preset_scroll = max(0, min(max_u, state.preset_scroll - event.y))
         return True
     if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
         state.editing_preset_name = False
@@ -1944,13 +1975,17 @@ def _handle_run_preset_event(event, layout, state):
             if rect.collidepoint(event.pos):
                 _load_run_preset(state, index)
                 return True
+        for index, rect in _builtin_preset_rows(layout, state):
+            if rect.collidepoint(event.pos):
+                _load_builtin_preset(state, index)
+                return True
     return False
 
 
 def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
     rects = _fuel_settings_rects(layout, state)
     panel, name_rect = rects["panel"], rects["preset_name"]
-    _text(surface, "Preset name", (name_rect.x, name_rect.y - 22), fonts["small"], SECONDARY)
+    _text(surface, "Preset name", (name_rect.x, name_rect.y - 20), fonts["small"], SECONDARY)
     pygame.draw.rect(surface, BG, name_rect, border_radius=8)
     pygame.draw.rect(surface, AMBER if state.editing_preset_name or focus == ("training", "preset_name") else EDGE_LIGHT if name_rect.collidepoint(mouse) else EDGE, name_rect, 1, border_radius=8)
     label = state.preset_name + ("|" if state.editing_preset_name else "")
@@ -1959,22 +1994,20 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
     else:
         _text(surface, "Enter a preset name", (name_rect.x + 12, name_rect.y + 9), fonts["body"], MUTED)
     _draw_control_button(surface, rects["preset_save"], "Save current settings", fonts, mouse, focus, "preset_save", primary=True)
-    _text(surface, "Includes population, generations, seed mode, evolution, fuel, and detectors", (panel.x + 24, panel.y + 206), fonts["small"], MUTED)
+    _text(surface, "Includes population, generations, seed mode, evolution, fuel, and detectors", (panel.x + 24, panel.y + 200), fonts["small"], MUTED)
 
+    # Top scrollable box: user-saved presets
     area = rects["preset_list"]
     pygame.draw.rect(surface, BG, area, border_radius=10)
     pygame.draw.rect(surface, EDGE, area, width=1, border_radius=10)
-
-    # Structured table header: Name | Saved | Action
-    header_rect = pygame.Rect(area.x + 1, area.y + 1, area.width - 2, 29)
+    header_rect = pygame.Rect(area.x + 1, area.y + 1, area.width - 2, 27)
     pygame.draw.rect(surface, RAISED, header_rect, border_top_left_radius=9, border_top_right_radius=9)
-    pygame.draw.line(surface, EDGE, (area.x + 1, area.y + 30), (area.right - 1, area.y + 30), 1)
+    pygame.draw.line(surface, EDGE, (area.x + 1, area.y + 28), (area.right - 1, area.y + 28), 1)
     date_col_x = area.right - 226
-    action_col_x = area.right - 102
-    _text(surface, "Name", (area.x + 16, area.y + 7), fonts["micro"], MUTED)
-    _text(surface, "Saved", (date_col_x, area.y + 7), fonts["micro"], MUTED)
-    _text(surface, "Action", (action_col_x, area.y + 7), fonts["micro"], MUTED)
-
+    action_col_x = area.right - 96
+    _text(surface, "Saved presets", (area.x + 16, area.y + 6), fonts["micro"], MUTED)
+    _text(surface, "Saved", (date_col_x, area.y + 6), fonts["micro"], MUTED)
+    _text(surface, "Action", (action_col_x, area.y + 6), fonts["micro"], MUTED)
     for index, rect in _run_preset_rows(layout, state):
         preset = state.saved_presets[index]
         hovered = rect.collidepoint(mouse) or focus == ("training", f"preset_load_{index}")
@@ -1983,23 +2016,51 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
         name_max_w = max(80, date_col_x - (rect.x + 10) - 16)
         _text(surface, _fitted_text(preset.name, fonts["body"], name_max_w), (rect.x + 10, rect.y + 6), fonts["body"], TEXT)
         saved_label = preset.saved_at or "—"
-        saved_color = AMBER if saved_label == "Built-in" else SECONDARY
-        _text(surface, _fitted_text(saved_label, fonts["number_sm"], action_col_x - date_col_x - 12), (date_col_x, rect.y + 8), fonts["number_sm"], saved_color)
+        _text(surface, _fitted_text(saved_label, fonts["number_sm"], action_col_x - date_col_x - 12), (date_col_x, rect.y + 8), fonts["number_sm"], SECONDARY)
         _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if hovered else SECONDARY)
-    if len(state.saved_presets) > 5:
-        max_scroll = len(state.saved_presets) - 5
-        track = pygame.Rect(area.right - 6, area.y + 34, 3, area.height - 40)
+    if len(state.saved_presets) > 3:
+        max_scroll = len(state.saved_presets) - 3
+        track = pygame.Rect(area.right - 6, area.y + 32, 3, area.height - 38)
         pygame.draw.rect(surface, SURFACE, track, border_radius=2)
-        thumb_h = max(18, round(track.height * 5 / len(state.saved_presets)))
+        thumb_h = max(18, round(track.height * 3 / len(state.saved_presets)))
         thumb_y = track.y + round((track.height - thumb_h) * state.preset_scroll / max_scroll)
         pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
     if not state.saved_presets:
-        empty_area = pygame.Rect(area.x, area.y + 30, area.width, area.height - 30)
-        _center_text(surface, "No saved presets yet", empty_area, fonts["body"], MUTED)
+        empty_area = pygame.Rect(area.x, area.y + 28, area.width, area.height - 28)
+        _center_text(surface, "No saved presets yet — save current settings above", empty_area, fonts["small"], MUTED)
 
-    _text(surface, _fitted_text(str(default_preset_path()), fonts["small"], panel.width - 48), (panel.x + 24, area.bottom + 14), fonts["small"], MUTED)
+    # Bottom scrollable box: built-in presets
+    b_area = rects["builtin_preset_list"]
+    pygame.draw.rect(surface, BG, b_area, border_radius=10)
+    pygame.draw.rect(surface, EDGE, b_area, width=1, border_radius=10)
+    b_header = pygame.Rect(b_area.x + 1, b_area.y + 1, b_area.width - 2, 27)
+    pygame.draw.rect(surface, RAISED, b_header, border_top_left_radius=9, border_top_right_radius=9)
+    pygame.draw.line(surface, EDGE, (b_area.x + 1, b_area.y + 28), (b_area.right - 1, b_area.y + 28), 1)
+    _text(surface, "Built-in presets", (b_area.x + 16, b_area.y + 6), fonts["micro"], AMBER)
+    _text(surface, "Profile", (date_col_x, b_area.y + 6), fonts["micro"], MUTED)
+    _text(surface, "Action", (action_col_x, b_area.y + 6), fonts["micro"], MUTED)
+    built_ins = builtin_presets()
+    brain_short = {"linear": "Linear", "mlp": "MLP", "recurrent": "Recurrent"}
+    for index, rect in _builtin_preset_rows(layout, state):
+        preset = built_ins[index]
+        hovered = rect.collidepoint(mouse)
+        if hovered:
+            pygame.draw.rect(surface, HOVER, rect, border_radius=6)
+        name_max_w = max(80, date_col_x - (rect.x + 10) - 16)
+        _text(surface, _fitted_text(preset.name, fonts["body"], name_max_w), (rect.x + 10, rect.y + 6), fonts["body"], TEXT)
+        profile = f"{brain_short.get(preset.brain_type, preset.brain_type)} · P{preset.population_size}"
+        _text(surface, _fitted_text(profile, fonts["number_sm"], action_col_x - date_col_x - 12), (date_col_x, rect.y + 8), fonts["number_sm"], SECONDARY)
+        _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if hovered else SECONDARY)
+    if len(built_ins) > 4:
+        max_scroll = len(built_ins) - 4
+        track = pygame.Rect(b_area.right - 6, b_area.y + 32, 3, b_area.height - 38)
+        pygame.draw.rect(surface, SURFACE, track, border_radius=2)
+        thumb_h = max(18, round(track.height * 4 / len(built_ins)))
+        thumb_y = track.y + round((track.height - thumb_h) * state.builtin_preset_scroll / max_scroll)
+        pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
+
     pygame.draw.line(surface, EDGE, (panel.x + 24, panel.bottom - 72), (panel.right - 24, panel.bottom - 72), 1)
-    _text(surface, _fitted_text(state.preset_message or "Click a preset row to load it · scroll to view more", fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], SECONDARY)
+    _text(surface, _fitted_text(state.preset_message or "Click a preset row to load it · scroll each list to view more", fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], SECONDARY)
 
 
 _theme_swatch_cache: dict[str, pygame.Surface] = {}
@@ -2996,6 +3057,30 @@ def _enable_dpi_awareness() -> None:
             pass
 
 
+def _quit_confirm_rects(size: tuple[int, int]) -> dict[str, pygame.Rect]:
+    panel = pygame.Rect(0, 0, 380, 168)
+    panel.center = (size[0] // 2, size[1] // 2)
+    return {
+        "panel": panel,
+        "cancel": pygame.Rect(panel.right - 224, panel.bottom - 52, 98, 34),
+        "confirm": pygame.Rect(panel.right - 116, panel.bottom - 52, 96, 34),
+    }
+
+
+def _draw_quit_confirm(surface: pygame.Surface, fonts: dict, mouse: tuple[int, int], training_active: bool) -> None:
+    surface.blit(_get_scrim(surface.get_size(), 185), (0, 0))
+    rects = _quit_confirm_rects(surface.get_size())
+    panel = rects["panel"]
+    _panel(surface, panel, fill=SURFACE, radius=12)
+    pygame.draw.rect(surface, EDGE_LIGHT, panel, 1, border_radius=12)
+    _text(surface, "Exit Glowbug?", (panel.x + 22, panel.y + 20), fonts["title"], TEXT)
+    body = "Active training will be stopped and unsaved progress lost." if training_active else "Are you sure you want to close Glowbug?"
+    _text(surface, _fitted_text(body, fonts["small"], panel.width - 44), (panel.x + 22, panel.y + 58), fonts["small"], SECONDARY)
+    _text(surface, "Press Enter to exit · Esc to cancel", (panel.x + 22, panel.y + 84), fonts["small"], MUTED)
+    _draw_control_button(surface, rects["cancel"], "Cancel", fonts, mouse, None, "quit_cancel")
+    _draw_control_button(surface, rects["confirm"], "Exit", fonts, mouse, None, "quit_confirm", primary=True)
+
+
 def _run_app() -> None:
     _enable_dpi_awareness()
     pygame.init()
@@ -3015,6 +3100,7 @@ def _run_app() -> None:
     paused = False
     speed_index = PLAYBACK_SPEEDS.index(1.0)
     running = True
+    quit_confirm_open = False
 
     def open_comparison_result(result: EpisodeResult) -> None:
         nonlocal episode, page, paused, accumulator, focus
@@ -3297,6 +3383,22 @@ def _run_app() -> None:
         layout = Layout.for_size(*screen.get_size())
 
         for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+                continue
+            if quit_confirm_open:
+                if event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        quit_confirm_open = False
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                        running = False
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    qrects = _quit_confirm_rects(screen.get_size())
+                    if qrects["confirm"].collidepoint(event.pos):
+                        running = False
+                    elif qrects["cancel"].collidepoint(event.pos) or not qrects["panel"].collidepoint(event.pos):
+                        quit_confirm_open = False
+                continue
             if event.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL,
                               pygame.WINDOWLEAVE, pygame.WINDOWFOCUSLOST):
                 keyboard_navigation = False
@@ -3416,7 +3518,7 @@ def _run_app() -> None:
                     training_state.fuel_settings_open = False
                     continue
                 if event.key == pygame.K_ESCAPE:
-                    running = False
+                    quit_confirm_open = True
                 elif event.key == pygame.K_TAB:
                     items = _focus_items(page, training_state)
                     index = items.index(focus) if focus in items else -1
@@ -3608,6 +3710,8 @@ def _run_app() -> None:
             comparison_state,
             runs_view,
         )
+        if quit_confirm_open:
+            _draw_quit_confirm(screen, fonts, mouse, _training_active(training_state))
         pygame.display.flip()
 
     if training_state.run is not None and training_state.run.running:
