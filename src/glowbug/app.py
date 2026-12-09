@@ -290,6 +290,7 @@ class TrainingViewState:
     library_candidate: int = 1
     library_message: str = ""
     library_focus: str = "close"
+    library_keyboard_focus: bool = False
     library_import_blocked: bool = False
     library_open: bool = False
     library_message: str = ""
@@ -937,6 +938,8 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
     # Generation controls beside "Population path" title
     gen_x = map_panel.x + 152
     gen_y = map_panel.y + 12
+    counter_width = min(224, max(156, map_panel.width // 4))
+    next_x = gen_x + 36 + counter_width + 8
     # Playback icon toolbar grouped cleanly: [prev | play | next]  [slower | speed | faster]  [all]
     tb_y = map_panel.y + 50
     tb_x = map_panel.x + 16
@@ -944,9 +947,10 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "map": map_panel,
         "roster": roster,
         "generation_previous": pygame.Rect(gen_x, gen_y, 30, 28),
-        "generation_next": pygame.Rect(gen_x + 114, gen_y, 30, 28),
-        "generation_latest": pygame.Rect(gen_x + 150, gen_y, 30, 28),
-        "follow_generations": pygame.Rect(gen_x + 186, gen_y, 30, 28),
+        "generation_label": pygame.Rect(gen_x + 36, gen_y, counter_width, 28),
+        "generation_next": pygame.Rect(next_x, gen_y, 30, 28),
+        "generation_latest": pygame.Rect(next_x + 36, gen_y, 30, 28),
+        "follow_generations": pygame.Rect(next_x + 72, gen_y, 30, 28),
         "agent_previous": pygame.Rect(tb_x, tb_y, 34, 30),
         "playback": pygame.Rect(tb_x + 40, tb_y, 40, 30),
         "agent_next": pygame.Rect(tb_x + 86, tb_y, 34, 30),
@@ -958,6 +962,18 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "view": pygame.Rect(roster.right - 160, roster.y + 12, 144, 32),
         "roster_list": pygame.Rect(roster.x + 16, roster.y + 126, roster.width - 32, max(80, roster.height - 156)),
     }
+
+
+def _visible_training_control_rects(layout: Layout, state: TrainingViewState):
+    """Use the same visible view's controls for mouse hit testing."""
+    controls = _training_rects(layout)
+    if state.population_view:
+        controls.pop("view")
+        containers = {"map", "roster", "roster_list", "family_bar", "generation_label"}
+        controls.update((key, rect) for key, rect in _population_view_rects(layout).items() if key not in containers)
+    else:
+        controls.update((f"graph_{key}", rect) for key, rect in _dashboard_control_rects(_dashboard_rect(layout)).items())
+    return controls
 
 
 def _navigate_generation(state: TrainingViewState, target: str) -> None:
@@ -2291,8 +2307,12 @@ def _draw_population_workspace(
 
     _text(surface, "Population path", (map_panel.x + 16, map_panel.y + 15), fonts["section"])
     _draw_control_button(surface, rects["generation_previous"], "", fonts, mouse, focus, "generation_previous", enabled=state.view_generation > 1, icon="chevron_left")
-    gen_label_rect = pygame.Rect(rects["generation_previous"].right + 4, rects["generation_previous"].y, rects["generation_next"].x - rects["generation_previous"].right - 8, rects["generation_previous"].height)
-    _center_text(surface, f"Gen {state.view_generation} / {state.generation_limit}", gen_label_rect, fonts["number_sm"], TEXT)
+    gen_label_rect = rects["generation_label"]
+    generation_label = f"Gen {state.view_generation} / {state.generation_limit}"
+    displayed_label = _fitted_text(generation_label, fonts["number_sm"], gen_label_rect.width - 8)
+    _center_text(surface, displayed_label, gen_label_rect, fonts["number_sm"], TEXT)
+    if displayed_label != generation_label and gen_label_rect.collidepoint(mouse):
+        _draw_tooltip(surface, _fitted_text(generation_label, fonts["small"], surface.get_width() - 40), gen_label_rect, fonts)
     _draw_control_button(surface, rects["generation_next"], "", fonts, mouse, focus, "generation_next", enabled=state.view_generation < generation_count, icon="chevron_right")
     _draw_control_button(surface, rects["generation_latest"], "", fonts, mouse, focus, "generation_latest", enabled=state.view_generation < generation_count, icon="latest")
     _draw_control_button(surface, rects["follow_generations"], "", fonts, mouse, focus, "follow_generations", enabled=bool(results) or _training_active(state), active=state.follow_generations, icon="follow")
@@ -2314,12 +2334,14 @@ def _draw_population_workspace(
             ) - AGENT_RADIUS
             clearance = min(clearance, wall_clearance)
         charge_rate = MAX_CHARGE_PER_SECOND * config.recharge_multiplier * (1.0 - clearance / config.charge_range) if 0.0 < clearance < config.charge_range else 0.0
-        codename_img = fonts["small"].render(_fitted_text(selected.codename, fonts["small"], 240), True, CORAL if status == "Dead" else SECONDARY)
+        status_width = max(0, map_panel.right - 16 - (rects["follow_generations"].right + 12))
+        codename_img = fonts["small"].render(_fitted_text(selected.codename, fonts["small"], min(240, status_width)), True, CORAL if status == "Dead" else SECONDARY)
         surface.blit(codename_img, (map_panel.right - 16 - codename_img.get_width(), map_panel.y + 17))
     else:
         evaluated = sum(item.outcome is not Outcome.RUNNING for item in results)
         summary_tag = f"All specimens · {evaluated}/{len(results)} evaluated"
-        tag_img = fonts["small"].render(summary_tag, True, MUTED)
+        status_width = max(0, map_panel.right - 16 - (rects["follow_generations"].right + 12))
+        tag_img = fonts["small"].render(_fitted_text(summary_tag, fonts["small"], status_width), True, MUTED)
         surface.blit(tag_img, (map_panel.right - 16 - tag_img.get_width(), map_panel.y + 17))
 
     _draw_control_button(surface, rects["agent_previous"], "", fonts, mouse, focus, "agent_previous", enabled=state.selected_candidate > 1, icon="step_back")
@@ -2401,7 +2423,7 @@ def _draw_population_workspace(
         codename = _fitted_text(codename, fonts["small"], card.width - 54)
         _aa_circle(surface, identity, (card.x + 14, card.y + 14), 4)
         _text(surface, codename, (card.x + 24, card.y + 7), fonts["small"], TEXT)
-        _text(surface, f"G{item.generation:02d}-{item.candidate:02d} · {len(item.genome.ray_angles)} rays", (card.x + 10, card.y + 26), fonts["number_sm"], MUTED)
+        _text(surface, _fitted_text(f"G{item.generation:02d}-{item.candidate:02d} · {len(item.genome.ray_angles)} rays", fonts["number_sm"], card.width - 20), (card.x + 10, card.y + 26), fonts["number_sm"], MUTED)
         life_state = f"Dead: {item.outcome.value}" if dead else item.outcome.value.title() if ended else "Alive · moving"
         _text(surface, _fitted_text(life_state, fonts["small"], card.width - 20), (card.x + 10, card.y + 43), fonts["small"], outcome_color)
         _text(surface, f"{item.fitness:.1f} fit", (card.x + 10, card.y + 59), fonts["number_sm"], SECONDARY)
@@ -2770,6 +2792,7 @@ def _run_app() -> None:
     map_editor = MapEditor(training_state.map_definition)
     page = "course"
     focus: tuple[str, str] | None = ("nav", "course")
+    keyboard_navigation = False
     accumulator = 0.0
     paused = False
     speed_index = PLAYBACK_SPEEDS.index(1.0)
@@ -3042,10 +3065,16 @@ def _run_app() -> None:
                 training_state.inspector.update(elapsed)
             elif training_state.generation_review is None:
                 _advance_population_playback(training_state, elapsed)
-        mouse = pygame.mouse.get_pos()
         layout = Layout.for_size(*screen.get_size())
 
         for event in pygame.event.get():
+            if event.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL,
+                              pygame.WINDOWLEAVE, pygame.WINDOWFOCUSLOST):
+                keyboard_navigation = False
+                if event.type in (pygame.MOUSEBUTTONDOWN, pygame.WINDOWFOCUSLOST):
+                    focus = None
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_TAB:
+                keyboard_navigation = True
             if page == "compare" and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 header_click = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[1] < HEADER_HEIGHT
                 global_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_TAB, pygame.K_ESCAPE)
@@ -3304,20 +3333,9 @@ def _run_app() -> None:
                         focus = ("training", "playback")
                     else:
                         selected_control = next(
-                            (key for key, rect in _training_rects(layout).items() if rect.collidepoint(event.pos)),
+                            (key for key, rect in _visible_training_control_rects(layout, training_state).items() if rect.collidepoint(event.pos)),
                             None,
                         )
-                        if training_state.population_view:
-                            selected_control = next(
-                                (key for key, rect in _population_view_rects(layout).items() if key not in ("map", "roster", "roster_list", "family_bar") and rect.collidepoint(event.pos)),
-                                selected_control,
-                            )
-                        else:
-                            dashboard_rect = _dashboard_rect(layout)
-                            selected_control = next(
-                                (f"graph_{key}" for key, rect in _dashboard_control_rects(dashboard_rect).items() if rect.collidepoint(event.pos)),
-                                selected_control,
-                            )
                         if selected_control == "start" and _training_active(training_state):
                             selected_control = "stop"
                         if selected_control is not None:
@@ -3335,13 +3353,14 @@ def _run_app() -> None:
             paused = True
             accumulator = 0.0
 
+        mouse = pygame.mouse.get_pos() if pygame.mouse.get_focused() else (-1, -1)
         _draw(
             screen,
             episode,
             page,
             fonts,
             mouse,
-            focus,
+            focus if keyboard_navigation else None,
             paused,
             PLAYBACK_SPEEDS[speed_index],
             training_state,

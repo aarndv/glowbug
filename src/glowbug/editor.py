@@ -302,6 +302,9 @@ class MapEditor:
         if not preview: pygame.draw.polygon(surface, color, points, 2)
 
     def handle_event(self, event, content_rect: pygame.Rect) -> str | None:
+        if event.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL,
+                          pygame.WINDOWLEAVE, pygame.WINDOWFOCUSLOST):
+            self._focus = None
         if event.type == pygame.KEYDOWN:
             if event.key==pygame.K_f:
                 self._fill_index=(self._fill_index+1)%len(self.PALETTE); self._say(f"Fill color {self._fill_index+1} selected."); return None

@@ -88,7 +88,8 @@ def draw_library_controls(surface, layout, fonts, mouse, state, *, focus=None):
                        ("export_specimen", "Save specimen"), ("import_specimen", "Replace from file"),
                        ("previous", "<"), ("next", ">"), ("close", "Close")):
         enabled = _enabled(key, state)
-        focus = ("training", getattr(state, "library_focus", "close"))
+        focus = (("training", getattr(state, "library_focus", "close"))
+                 if getattr(state, "library_keyboard_focus", False) else None)
         _draw_control_button(surface, rects[key], label, fonts, mouse, focus, key, enabled=enabled)
     _text(surface, "Specimen in current unfinished generation", (panel.x + 24, panel.y + 146), fonts["small"], MUTED)
     identity = _candidate_label(state)
@@ -111,6 +112,9 @@ def draw_library_controls(surface, layout, fonts, mouse, state, *, focus=None):
 
 def handle_library_event(event, layout, state, *, comparison_active=False):
     state.library_import_blocked = comparison_active
+    if event.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL,
+                      pygame.WINDOWLEAVE, pygame.WINDOWFOCUSLOST):
+        state.library_keyboard_focus = False
     if event.type in (pygame.QUIT, pygame.VIDEORESIZE):
         return False
     rects = _rects(layout)
@@ -135,6 +139,7 @@ def handle_library_event(event, layout, state, *, comparison_active=False):
     if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
         state.library_open = False
     elif event.type == pygame.KEYDOWN and event.key == pygame.K_TAB:
+        state.library_keyboard_focus = True
         keys = [key for key in rects if key not in ("panel", "open", "import_direct") and _enabled(key, state)]
         current = getattr(state, "library_focus", "close")
         index = keys.index(current) if current in keys else -1
@@ -146,6 +151,7 @@ def handle_library_event(event, layout, state, *, comparison_active=False):
     elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
         for key, rect in rects.items():
             if key not in ("panel", "open", "import_direct") and rect.collidepoint(event.pos) and _enabled(key, state):
+                state.library_focus = key
                 activate_library_action(key, state)
                 break
     return True
@@ -200,6 +206,7 @@ def activate_library_action(target, state):
     if target == "open":
         state.library_open = True
         state.library_focus = "close"
+        state.library_keyboard_focus = False
         inspector = _inspector(state)
         review = state.generation_review
         state.library_candidate = (inspector.result.candidate if inspector else
