@@ -28,6 +28,224 @@ def default_map()->MapDefinition:
         ('Barrier 1',Rect(200,70,60,430)),('Barrier 2',Rect(430,130,60,490)),('Barrier 3',Rect(650,70,60,430)))),
         (80.0,550.0),((300.,550.),(300.,70.),(520.,70.),(520.,550.),(760.,550.),(820.,550.)))
 
+
+def pinball_gauntlet_map()->MapDefinition:
+    obstacles=(
+        ('Top Wedge',Polygon(((150.,30.),(265.,30.),(150.,145.)))),
+        ('Bottom Wedge',Polygon(((150.,620.),(265.,620.),(150.,505.)))),
+        ('Bumper 1',Circle(240.,325.,42.)),
+        ('Bumper 2',Circle(355.,190.,44.)),
+        ('Bumper 3',Circle(355.,460.,44.)),
+        ('Center Diamond',Polygon(((450.,255.),(512.,325.),(450.,395.),(388.,325.)))),
+        ('Bumper 4',Circle(545.,190.,44.)),
+        ('Bumper 5',Circle(545.,460.,44.)),
+        ('Bumper 6',Circle(660.,325.,42.)),
+        ('Exit North',Polygon(((635.,30.),(750.,30.),(750.,145.)))),
+        ('Exit South',Polygon(((635.,620.),(750.,620.),(750.,505.)))),
+    )
+    colors=(
+        (78,85,98),(78,85,98),
+        (178,99,80),(77,132,158),(77,132,158),
+        (172,139,73),
+        (77,132,158),(77,132,158),(178,99,80),
+        (78,85,98),(78,85,98),
+    )
+    return MapDefinition(
+        'Pinball Gauntlet',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (85.0,325.0),
+        ((165.,235.),(295.,275.),(450.,115.),(605.,275.),(735.,235.),(815.,325.)),
+        colors,
+    )
+
+
+def twin_spiral_map()->MapDefinition:
+    obstacles=(
+        ('Outer West',Rect(145,130,38,490)),
+        ('Outer North',Rect(183,130,535,38)),
+        ('Outer East',Rect(680,168,38,355)),
+        ('Inner South',Rect(275,485,405,38)),
+        ('Inner West',Rect(275,255,38,230)),
+        ('Inner North',Rect(313,255,255,38)),
+    )
+    colors=(
+        (77,132,158),(77,132,158),(77,132,158),
+        (104,145,112),(104,145,112),(104,145,112),
+    )
+    return MapDefinition(
+        'Twin Spiral',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (85.0,565.0),
+        ((85.,80.),(785.,80.),(785.,565.),(228.,565.),(228.,212.),(622.,212.),(622.,385.),(450.,385.)),
+        colors,
+    )
+
+
+def canyon_split_map()->MapDefinition:
+    obstacles=(
+        ('Central Ridge',Rect(220,285,460,80)),
+        ('North Tooth 1',Polygon(((310.,30.),(390.,30.),(350.,175.)))),
+        ('North Tooth 2',Polygon(((435.,285.),(515.,285.),(475.,140.)))),
+        ('North Tooth 3',Polygon(((555.,30.),(635.,30.),(595.,175.)))),
+        ('South Pillar 1',Circle(330.,485.,45.)),
+        ('South Pillar 2',Circle(465.,545.,40.)),
+        ('South Pillar 3',Circle(595.,470.,45.)),
+    )
+    colors=(
+        (78,85,98),
+        (178,99,80),(178,99,80),(178,99,80),
+        (104,145,112),(104,145,112),(104,145,112),
+    )
+    return MapDefinition(
+        'Canyon Split',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (80.0,325.0),
+        ((170.,160.),(275.,220.),(350.,235.),(475.,85.),(595.,235.),(730.,175.),(820.,325.)),
+        colors,
+    )
+
+
+def diamond_vault_map()->MapDefinition:
+    obstacles=(
+        ('West Chevron',Polygon(((185.,165.),(235.,165.),(165.,325.),(235.,485.),(185.,485.),(115.,325.)))),
+        ('East Chevron',Polygon(((715.,165.),(665.,165.),(735.,325.),(665.,485.),(715.,485.),(785.,325.)))),
+        ('North Bar',Polygon(((305.,115.),(595.,115.),(545.,165.),(355.,165.)))),
+        ('South Bar',Polygon(((355.,485.),(545.,485.),(595.,535.),(305.,535.)))),
+        ('Vault NW',Polygon(((325.,225.),(415.,225.),(325.,295.)))),
+        ('Vault NE',Polygon(((575.,225.),(485.,225.),(575.,295.)))),
+        ('Vault SW',Polygon(((325.,425.),(415.,425.),(325.,355.)))),
+        ('Vault SE',Polygon(((575.,425.),(485.,425.),(575.,355.)))),
+    )
+    colors=(
+        (132,116,157),(132,116,157),
+        (77,132,158),(77,132,158),
+        (172,139,73),(172,139,73),(172,139,73),(172,139,73),
+    )
+    return MapDefinition(
+        'Diamond Vault',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (85.0,555.0),
+        ((245.,570.),(265.,325.),(450.,325.)),
+        colors,
+    )
+
+
+def _hex_poly(cx: float, cy: float, r: float) -> Polygon:
+    return Polygon(tuple((cx + r * math.cos(math.pi / 3 * k), cy + r * math.sin(math.pi / 3 * k)) for k in range(6)))
+
+
+def honeycomb_hive_map()->MapDefinition:
+    obstacles=(
+        ('Cell 1',_hex_poly(235.,170.,56.)),
+        ('Cell 2',_hex_poly(235.,325.,56.)),
+        ('Cell 3',_hex_poly(235.,480.,56.)),
+        ('Cell 4',_hex_poly(385.,248.,56.)),
+        ('Cell 5',_hex_poly(385.,402.,56.)),
+        ('Cell 6',_hex_poly(535.,170.,56.)),
+        ('Cell 7',_hex_poly(535.,325.,56.)),
+        ('Cell 8',_hex_poly(535.,480.,56.)),
+        ('Cell 9',_hex_poly(685.,248.,56.)),
+        ('Cell 10',_hex_poly(685.,402.,56.)),
+    )
+    colors=(
+        (172,139,73),(172,139,73),(172,139,73),
+        (178,99,80),(178,99,80),
+        (172,139,73),(172,139,73),(172,139,73),
+        (178,99,80),(178,99,80),
+    )
+    return MapDefinition(
+        'Honeycomb Hive',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (85.0,325.0),
+        ((155.,248.),(310.,248.),(310.,325.),(460.,325.),(460.,248.),(610.,248.),(770.,325.),(815.,325.)),
+        colors,
+    )
+
+
+def hourglass_choke_map()->MapDefinition:
+    obstacles=(
+        ('North Funnel',Polygon(((220.,30.),(680.,30.),(500.,230.),(400.,230.)))),
+        ('South Funnel',Polygon(((220.,620.),(680.,620.),(500.,420.),(400.,420.)))),
+        ('Throat Core',Circle(450.,325.,34.)),
+        ('West Guard N',Circle(205.,205.,36.)),
+        ('West Guard S',Circle(205.,445.,36.)),
+        ('East Guard N',Circle(695.,205.,36.)),
+        ('East Guard S',Circle(695.,445.,36.)),
+    )
+    colors=(
+        (77,132,158),(77,132,158),
+        (172,139,73),
+        (132,116,157),(132,116,157),
+        (132,116,157),(132,116,157),
+    )
+    return MapDefinition(
+        'Hourglass Choke',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (85.0,325.0),
+        ((280.,325.),(450.,265.),(620.,325.),(815.,325.)),
+        colors,
+    )
+
+
+def asteroid_belt_map()->MapDefinition:
+    obstacles=(
+        ('Rock 1',Polygon(((185.,135.),(240.,110.),(275.,155.),(245.,205.),(190.,190.)))),
+        ('Rock 2',Circle(225.,465.,48.)),
+        ('Rock 3',Polygon(((330.,260.),(395.,235.),(430.,285.),(400.,345.),(335.,330.)))),
+        ('Rock 4',Circle(410.,525.,38.)),
+        ('Rock 5',Polygon(((485.,115.),(555.,95.),(595.,150.),(555.,200.),(495.,180.)))),
+        ('Rock 6',Circle(560.,365.,52.)),
+        ('Rock 7',Polygon(((665.,195.),(725.,175.),(755.,230.),(720.,285.),(665.,265.)))),
+        ('Rock 8',Circle(695.,495.,44.)),
+    )
+    colors=(
+        (78,85,98),(104,145,112),(178,99,80),(77,132,158),
+        (132,116,157),(172,139,73),(78,85,98),(104,145,112),
+    )
+    return MapDefinition(
+        'Asteroid Belt',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (80.0,550.0),
+        ((150.,340.),(290.,400.),(465.,430.),(465.,255.),(620.,275.),(815.,100.)),
+        colors,
+    )
+
+
+def switchback_fortress_map()->MapDefinition:
+    obstacles=(
+        ('Tier 1 Wall',Rect(30,175,670,34)),
+        ('Tier 2 Wall',Rect(200,320,670,34)),
+        ('Tier 3 Wall',Rect(30,465,670,34)),
+        ('Guard 1',Circle(785.,192.,26.)),
+        ('Guard 2',Circle(115.,337.,26.)),
+        ('Guard 3',Circle(785.,482.,26.)),
+    )
+    colors=(
+        (78,85,98),(78,85,98),(78,85,98),
+        (178,99,80),(178,99,80),(178,99,80),
+    )
+    return MapDefinition(
+        'Switchback Fortress',
+        Course(900,650,Rect(30,30,840,590),obstacles),
+        (85.0,565.0),
+        ((730.,565.),(730.,410.),(170.,410.),(170.,265.),(730.,265.),(730.,105.),(85.,105.)),
+        colors,
+    )
+
+
+def builtin_maps()->tuple[MapDefinition,...]:
+    return (
+        default_map(),
+        pinball_gauntlet_map(),
+        twin_spiral_map(),
+        canyon_split_map(),
+        diamond_vault_map(),
+        honeycomb_hive_map(),
+        hourglass_choke_map(),
+        asteroid_belt_map(),
+        switchback_fortress_map(),
+    )
+
 def _number(v:Any,where:str)->float:
     if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v): raise ValueError(f'{where} must be a finite number')
     return float(v)
@@ -233,3 +451,111 @@ def load_map(path:str|Path)->MapDefinition:
     if p.stat().st_size>MAX_FILE_BYTES: raise ValueError('map file exceeds 2 MB')
     with p.open(encoding='utf-8') as f: data=json.load(f,parse_constant=lambda x: (_ for _ in ()).throw(ValueError(f'invalid number {x}')))
     return map_from_dict(data)
+
+
+_GEO_CACHE: dict[int, tuple[MapDefinition, tuple]] = {}
+
+
+def geodesic_field(d: MapDefinition, cell_size: float = 20.0) -> tuple[list[float], int, int, float, float]:
+    """Compute shortest obstacle-free distance-to-goal on a 2D grid (cached per map)."""
+    key = id(d)
+    cached = _GEO_CACHE.get(key)
+    if cached is not None and cached[0] == d:
+        return cached[1]
+    bounds = d.course.bounds
+    cols = max(1, int(math.ceil(bounds.width / cell_size)) + 1)
+    rows = max(1, int(math.ceil(bounds.height / cell_size)) + 1)
+    total = cols * rows
+    inf = 1e9
+    dist = [inf] * total
+    if not d.waypoints:
+        payload = (dist, cols, rows, cell_size, 0.0)
+        _GEO_CACHE[key] = (d, payload)
+        return payload
+
+    obstacles = d.course.obstacles
+    walkable = [False] * total
+    for r in range(rows):
+        py = bounds.top + (r + 0.5) * cell_size
+        if py < bounds.top + AGENT_RADIUS or py > bounds.bottom - AGENT_RADIUS:
+            continue
+        base = r * cols
+        for c in range(cols):
+            px = bounds.left + (c + 0.5) * cell_size
+            if px < bounds.left + AGENT_RADIUS or px > bounds.right - AGENT_RADIUS:
+                continue
+            if all(shape_clearance((px, py), shape) >= AGENT_RADIUS * 0.75 for _, shape in obstacles):
+                walkable[base + c] = True
+
+    goal = d.waypoints[-1]
+    gc = max(0, min(cols - 1, int((goal[0] - bounds.left) // cell_size)))
+    gr = max(0, min(rows - 1, int((goal[1] - bounds.top) // cell_size)))
+    g_idx = gr * cols + gc
+    walkable[g_idx] = True
+    dist[g_idx] = 0.0
+    heap = [(0.0, gr, gc)]
+    # Seed adjacent cells within goal platform radius so the field starts smoothly at the pad.
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            nr, nc = gr + dr, gc + dc
+            if 0 <= nr < rows and 0 <= nc < cols:
+                n_idx = nr * cols + nc
+                if walkable[n_idx]:
+                    px = bounds.left + (nc + 0.5) * cell_size
+                    py = bounds.top + (nr + 0.5) * cell_size
+                    dd = math.hypot(px - goal[0], py - goal[1])
+                    if dd <= 28.0 and dd < dist[n_idx]:
+                        dist[n_idx] = dd
+                        heappush(heap, (dd, nr, nc))
+
+    diag = cell_size * 1.4142135623730951
+    neighbors = ((-1, 0, cell_size), (1, 0, cell_size), (0, -1, cell_size), (0, 1, cell_size),
+                 (-1, -1, diag), (-1, 1, diag), (1, -1, diag), (1, 1, diag))
+    while heap:
+        cur_d, r, c = heappop(heap)
+        idx = r * cols + c
+        if cur_d > dist[idx]:
+            continue
+        for dr, dc, step_d in neighbors:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < cols:
+                n_idx = nr * cols + nc
+                if not walkable[n_idx]:
+                    continue
+                nd = cur_d + step_d
+                if nd < dist[n_idx]:
+                    dist[n_idx] = nd
+                    heappush(heap, (nd, nr, nc))
+
+    sc = max(0, min(cols - 1, int((d.start[0] - bounds.left) // cell_size)))
+    sr = max(0, min(rows - 1, int((d.start[1] - bounds.top) // cell_size)))
+    start_dist = dist[sr * cols + sc]
+    if start_dist >= inf * 0.5:
+        # Fallback to nearest finite neighbor around start.
+        best = inf
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = sr + dr, sc + dc
+                if 0 <= nr < rows and 0 <= nc < cols:
+                    best = min(best, dist[nr * cols + nc])
+        start_dist = best if best < inf * 0.5 else math.hypot(goal[0] - d.start[0], goal[1] - d.start[1])
+
+    payload = (dist, cols, rows, cell_size, float(start_dist))
+    if len(_GEO_CACHE) > 8:
+        _GEO_CACHE.clear()
+    _GEO_CACHE[key] = (d, payload)
+    return payload
+
+
+def geodesic_progress(d: MapDefinition, point: Vec2) -> float:
+    """Return normalized [0, 1] corridor progress toward the goal at point."""
+    dist, cols, rows, cell_size, start_dist = geodesic_field(d)
+    if start_dist <= 1e-6:
+        return 0.0
+    bounds = d.course.bounds
+    c = max(0, min(cols - 1, int((point[0] - bounds.left) // cell_size)))
+    r = max(0, min(rows - 1, int((point[1] - bounds.top) // cell_size)))
+    val = dist[r * cols + c]
+    if val >= 1e8:
+        return 0.0
+    return max(0.0, min(1.0, 1.0 - val / start_dist))

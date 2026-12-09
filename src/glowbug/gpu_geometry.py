@@ -1,7 +1,8 @@
-"""OpenCL C geometry helpers for the GPU physics kernels.
+"""OpenCL C geometry helpers for the GPU physics and sensing kernels.
 
-The host packs obstacle types as 1=rectangle, 2=circle, 3=polygon. Geometry
-records use four doubles per obstacle; polygon vertices use a 64-vertex stride.
+The host packs obstacle types as 1=rectangle, 2=circle, 3=polygon.
+FP32 buffers (geom_f, aabb_f, verts_f) accelerate sensor raycasting while
+FP64 buffers (geom_d, aabb_d, verts_d) preserve exact CPU-replayable physics.
 """
 
 OPENCL_GEOMETRY = r"""
@@ -11,137 +12,156 @@ inline double gb_clamp(double x, double lo, double hi) {
     return gb_min(hi, gb_max(lo, x));
 }
 
-inline int gb_vertex_count(int o, __global const int *types,
-                           __global const int *vcounts) {
-    return types[o] == 1 ? 4 : (types[o] == 3 ? vcounts[o] : 0);
+// ---------------------------------------------------------------------------
+// FP32 Sensor Raycasting (fast path for consumer GPUs)
+// ---------------------------------------------------------------------------
+
+inline float bounds_exit_f32(float2 o, float2 d, float4 bounds, float max_dist) {
+    float best = max_dist;
+    if (d.x > 1e-7f) best = fmin(best, (bounds.z - o.x) / d.x);
+    else if (d.x < -1e-7f) best = fmin(best, (bounds.x - o.x) / d.x);
+    if (d.y > 1e-7f) best = fmin(best, (bounds.w - o.y) / d.y);
+    else if (d.y < -1e-7f) best = fmin(best, (bounds.y - o.y) / d.y);
+    return best >= 0.0f ? best : max_dist;
 }
 
-inline double2 gb_vertex(int o, int i, __global const double *geom,
-                         __global const int *types,
-                         __global const double2 *verts) {
-    if (types[o] == 1) {
-        double l = geom[4 * o], t = geom[4 * o + 1];
-        double r = geom[4 * o + 2], b = geom[4 * o + 3];
-        if (i == 0) return (double2)(l, t);
-        if (i == 1) return (double2)(r, t);
-        if (i == 2) return (double2)(r, b);
-        return (double2)(l, b);
+inline float gb_ray_aabb_f32(float2 o, float2 inv_d, int parallel_x, int parallel_y,
+                             float4 box, float best) {
+    float near_t = -1e30f;
+    float far_t = best;
+    if (parallel_x) {
+        if (o.x < box.x || o.x > box.z) return best;
+    } else {
+        float t1 = (box.x - o.x) * inv_d.x;
+        float t2 = (box.z - o.x) * inv_d.x;
+        near_t = fmax(near_t, fmin(t1, t2));
+        far_t = fmin(far_t, fmax(t1, t2));
+        if (near_t > far_t) return best;
     }
-    return verts[o * 64 + i];
+    if (parallel_y) {
+        if (o.y < box.y || o.y > box.w) return best;
+    } else {
+        float t1 = (box.y - o.y) * inv_d.y;
+        float t2 = (box.w - o.y) * inv_d.y;
+        near_t = fmax(near_t, fmin(t1, t2));
+        far_t = fmin(far_t, fmax(t1, t2));
+        if (near_t > far_t) return best;
+    }
+    if (near_t >= 0.0f) return near_t;
+    return far_t >= 0.0f ? far_t : best;
 }
 
-inline double gb_point_segment(double2 p, double2 a, double2 b) {
+inline float ray_distance_f32(float2 origin, float2 direction, float2 inv_d,
+                              int parallel_x, int parallel_y, float best, int o,
+                              __global const int *types,
+                              __global const float4 *geom_f,
+                              __global const float4 *aabb_f,
+                              __global const int *vcounts,
+                              __global const float2 *verts_f) {
+    int type = types[o];
+    if (type == 2) {
+        float4 g = geom_f[o];
+        float2 q = origin - g.xy;
+        float c = dot(q, q) - g.w;
+        if (c <= 0.0f) return 0.0f;
+        float b = dot(q, direction);
+        if (b > 0.0f) return best;
+        float disc = b * b - c;
+        if (disc < 0.0f) return best;
+        float t = -b - sqrt(disc);
+        return (t >= 0.0f && t < best) ? t : best;
+    }
+    if (type == 1) {
+        return gb_ray_aabb_f32(origin, inv_d, parallel_x, parallel_y, geom_f[o], best);
+    }
+    // Polygon: cull against precomputed AABB before testing edges.
+    if (gb_ray_aabb_f32(origin, inv_d, parallel_x, parallel_y, aabb_f[o], best) >= best) {
+        return best;
+    }
+    int n = vcounts[o];
+    if (n <= 0) return best;
+    const __global float2 *pv = verts_f + o * 64;
+    float2 a = pv[n - 1];
+    for (int i = 0; i < n; ++i) {
+        float2 b = pv[i];
+        float2 e = b - a;
+        float den = direction.x * e.y - direction.y * e.x;
+        if (fabs(den) >= 1e-7f) {
+            float inv_den = 1.0f / den;
+            float2 q = a - origin;
+            float ray_t = (q.x * e.y - q.y * e.x) * inv_den;
+            if (ray_t >= 0.0f && ray_t < best) {
+                float edge_t = (q.x * direction.y - q.y * direction.x) * inv_den;
+                if (edge_t >= 0.0f && edge_t <= 1.0f) {
+                    best = ray_t;
+                }
+            }
+        }
+        a = b;
+    }
+    return best;
+}
+
+// ---------------------------------------------------------------------------
+// FP64 Physics Geometry (exact parity with CPU simulation)
+// ---------------------------------------------------------------------------
+
+inline double gb_point_segment_sq(double2 p, double2 a, double2 b) {
     double2 v = b - a;
     double d = dot(v, v);
     double t = d == 0.0 ? 0.0 : gb_clamp(dot(p - a, v) / d, 0.0, 1.0);
-    return length(p - (a + t * v));
+    double2 diff = p - (a + t * v);
+    return dot(diff, diff);
 }
 
-inline int gb_inside_polygon(double2 p, int o, int n,
-                             __global const double *geom,
-                             __global const int *types,
-                             __global const double2 *verts) {
+inline int gb_inside_polygon_d(double2 p, const __global double2 *pv, int n) {
     int inside = 0;
+    double2 a = pv[n - 1];
     for (int i = 0; i < n; ++i) {
-        double2 a = gb_vertex(o, i, geom, types, verts);
-        double2 b = gb_vertex(o, (i + 1) % n, geom, types, verts);
+        double2 b = pv[i];
         if ((a.y > p.y) != (b.y > p.y) &&
             p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
             inside = !inside;
+        a = b;
     }
     return inside;
 }
 
-double shape_clearance_gpu(double2 p, int o, __global const int *types,
-                           __global const double *geom,
-                           __global const int *vcounts,
-                           __global const double2 *verts) {
-    int type = types[o];
-    if (type == 2) {
-        double2 c = (double2)(geom[4 * o], geom[4 * o + 1]);
-        return length(p - c) - geom[4 * o + 2];
+inline double shape_clearance_gpu(double2 p, double max_range, int o,
+                                  __global const int *types,
+                                  __global const double4 *geom_d,
+                                  __global const double4 *aabb_d,
+                                  __global const int *vcounts,
+                                  __global const double2 *verts_d) {
+    // Quick AABB rejection for clearance queries bounded by recharge range.
+    double4 box = aabb_d[o];
+    double adx = gb_max(gb_max(box.x - p.x, 0.0), p.x - box.z);
+    double ady = gb_max(gb_max(box.y - p.y, 0.0), p.y - box.w);
+    if (adx * adx + ady * ady >= max_range * max_range) {
+        return INFINITY;
     }
+    int type = types[o];
     if (type == 1) {
-        double l = geom[4 * o], t = geom[4 * o + 1];
-        double r = geom[4 * o + 2], b = geom[4 * o + 3];
-        double dx = gb_max(gb_max(l - p.x, 0.0), p.x - r);
-        double dy = gb_max(gb_max(t - p.y, 0.0), p.y - b);
-        if (dx != 0.0 || dy != 0.0) return hypot(dx, dy);
-        return -gb_min(gb_min(p.x - l, r - p.x), gb_min(p.y - t, b - p.y));
+        if (adx != 0.0 || ady != 0.0) return sqrt(adx * adx + ady * ady);
+        return -gb_min(gb_min(p.x - box.x, box.z - p.x), gb_min(p.y - box.y, box.w - p.y));
+    }
+    if (type == 2) {
+        double4 g = geom_d[o];
+        double2 diff = p - g.xy;
+        return sqrt(dot(diff, diff)) - g.z;
     }
     int n = vcounts[o];
     if (n <= 0) return INFINITY;
-    double best = INFINITY;
+    const __global double2 *pv = verts_d + o * 64;
+    double best_sq = INFINITY;
+    double2 a = pv[n - 1];
     for (int i = 0; i < n; ++i) {
-        double2 a = gb_vertex(o, i, geom, types, verts);
-        double2 b = gb_vertex(o, (i + 1) % n, geom, types, verts);
-        best = gb_min(best, gb_point_segment(p, a, b));
+        double2 b = pv[i];
+        best_sq = gb_min(best_sq, gb_point_segment_sq(p, a, b));
+        a = b;
     }
-    return gb_inside_polygon(p, o, n, geom, types, verts) ? -best : best;
-}
-
-inline double gb_ray_rect(double2 o, double2 d, double l, double t,
-                          double r, double b) {
-    double near_t = -INFINITY, far_t = INFINITY;
-    if (fabs(d.x) < 1e-10) {
-        if (o.x < l || o.x > r) return INFINITY;
-    } else {
-        double inv_x = 1.0 / d.x;
-        double t1 = (l - o.x) * inv_x;
-        double t2 = (r - o.x) * inv_x;
-        near_t = gb_max(near_t, gb_min(t1, t2));
-        far_t = gb_min(far_t, gb_max(t1, t2));
-        if (near_t > far_t) return INFINITY;
-    }
-    if (fabs(d.y) < 1e-10) {
-        if (o.y < t || o.y > b) return INFINITY;
-    } else {
-        double inv_y = 1.0 / d.y;
-        double t1 = (t - o.y) * inv_y;
-        double t2 = (b - o.y) * inv_y;
-        near_t = gb_max(near_t, gb_min(t1, t2));
-        far_t = gb_min(far_t, gb_max(t1, t2));
-        if (near_t > far_t) return INFINITY;
-    }
-    if (near_t >= 0.0) return near_t;
-    return far_t >= 0.0 ? far_t : INFINITY;
-}
-
-double ray_distance_gpu(double2 origin, double2 direction, int o,
-                        __global const int *types,
-                        __global const double *geom,
-                        __global const int *vcounts,
-                        __global const double2 *verts) {
-    int type = types[o];
-    if (type == 2) {
-        double2 q = origin - (double2)(geom[4 * o], geom[4 * o + 1]);
-        double b = 2.0 * dot(q, direction);
-        double radius = geom[4 * o + 2];
-        double c = dot(q, q) - radius * radius;
-        double disc = b * b - 4.0 * c;
-        if (disc < 0.0) return INFINITY;
-        double root = sqrt(disc);
-        double x1 = (-b - root) / 2.0, x2 = (-b + root) / 2.0;
-        if (x1 >= 0.0) return x1;
-        return x2 >= 0.0 ? x2 : INFINITY;
-    }
-    if (type == 1)
-        return gb_ray_rect(origin, direction, geom[4 * o], geom[4 * o + 1],
-                           geom[4 * o + 2], geom[4 * o + 3]);
-    int n = vcounts[o];
-    double best = INFINITY;
-    for (int i = 0; i < n; ++i) {
-        double2 a = gb_vertex(o, i, geom, types, verts);
-        double2 b = gb_vertex(o, (i + 1) % n, geom, types, verts);
-        double2 e = b - a, q = a - origin;
-        double den = direction.x * e.y - direction.y * e.x;
-        if (fabs(den) < 1e-10) continue;
-        double ray_t = (q.x * e.y - q.y * e.x) / den;
-        double edge_t = (q.x * direction.y - q.y * direction.x) / den;
-        if (ray_t >= 0.0 && edge_t >= 0.0 && edge_t <= 1.0)
-            best = gb_min(best, ray_t);
-    }
-    return best;
+    double best = sqrt(best_sq);
+    return gb_inside_polygon_d(p, pv, n) ? -best : best;
 }
 
 inline double gb_orient(double2 p, double2 q, double2 r) {
@@ -161,37 +181,64 @@ inline int gb_segments_intersect(double2 a, double2 b, double2 c, double2 d) {
            (fabs(w) <= 1e-9 && gb_on_segment(c, d, b));
 }
 
-inline double gb_segment_shape_distance(double2 a, double2 b, int o,
-                        __global const int *types,
-                        __global const double *geom,
-                        __global const int *vcounts,
-                        __global const double2 *verts) {
-    if (types[o] == 2) {
-        double2 c = (double2)(geom[4 * o], geom[4 * o + 1]);
-        return gb_max(0.0, gb_point_segment(c, a, b) - geom[4 * o + 2]);
+inline int gb_segment_rect_clear(double2 a, double2 b, double radius_sq, double4 box) {
+    double l = box.x, t = box.y, r = box.z, bot = box.w;
+    // Endpoint inside rectangle
+    if ((a.x >= l && a.x <= r && a.y >= t && a.y <= bot) ||
+        (b.x >= l && b.x <= r && b.y >= t && b.y <= bot)) {
+        return 0;
     }
-    int n = gb_vertex_count(o, types, vcounts);
-    if (n <= 0) return INFINITY;
-    if (gb_inside_polygon(a, o, n, geom, types, verts) ||
-        gb_inside_polygon(b, o, n, geom, types, verts)) return 0.0;
-    double best = INFINITY;
-    for (int i = 0; i < n; ++i) {
-        double2 c = gb_vertex(o, i, geom, types, verts);
-        double2 d = gb_vertex(o, (i + 1) % n, geom, types, verts);
-        if (gb_segments_intersect(a, b, c, d)) return 0.0;
-        best = gb_min(best, gb_point_segment(a, c, d));
-        best = gb_min(best, gb_point_segment(b, c, d));
-        best = gb_min(best, gb_point_segment(c, a, b));
-        best = gb_min(best, gb_point_segment(d, a, b));
+    // Analytical slab test for segment intersection with [l, r] x [t, bot]
+    double dx = b.x - a.x;
+    double dy = b.y - a.y;
+    double t0 = 0.0, t1 = 1.0;
+    int hit = 1;
+    if (fabs(dx) < 1e-12) {
+        if (a.x < l || a.x > r) hit = 0;
+    } else {
+        double inv_x = 1.0 / dx;
+        double u1 = (l - a.x) * inv_x;
+        double u2 = (r - a.x) * inv_x;
+        t0 = gb_max(t0, gb_min(u1, u2));
+        t1 = gb_min(t1, gb_max(u1, u2));
+        if (t0 > t1) hit = 0;
     }
-    return best;
+    if (hit) {
+        if (fabs(dy) < 1e-12) {
+            if (a.y < t || a.y > bot) hit = 0;
+        } else {
+            double inv_y = 1.0 / dy;
+            double u1 = (t - a.y) * inv_y;
+            double u2 = (bot - a.y) * inv_y;
+            t0 = gb_max(t0, gb_min(u1, u2));
+            t1 = gb_min(t1, gb_max(u1, u2));
+            if (t0 > t1) hit = 0;
+        }
+    }
+    if (hit) return 0;
+
+    // Closest distance from endpoints a, b to rectangle
+    double ax = gb_max(gb_max(l - a.x, 0.0), a.x - r);
+    double ay = gb_max(gb_max(t - a.y, 0.0), a.y - bot);
+    if (ax * ax + ay * ay <= radius_sq) return 0;
+    double bx = gb_max(gb_max(l - b.x, 0.0), b.x - r);
+    double by = gb_max(gb_max(t - b.y, 0.0), b.y - bot);
+    if (bx * bx + by * by <= radius_sq) return 0;
+
+    // Closest distance from rectangle corners to segment a->b
+    if (gb_point_segment_sq((double2)(l, t), a, b) <= radius_sq) return 0;
+    if (gb_point_segment_sq((double2)(r, t), a, b) <= radius_sq) return 0;
+    if (gb_point_segment_sq((double2)(r, bot), a, b) <= radius_sq) return 0;
+    if (gb_point_segment_sq((double2)(l, bot), a, b) <= radius_sq) return 0;
+    return 1;
 }
 
-int segment_clear_gpu(double2 a, double2 b, double radius, double4 bounds,
-                      int nobs, __global const int *types,
-                      __global const double *geom,
-                      __global const int *vcounts,
-                      __global const double2 *verts) {
+inline int segment_clear_gpu(double2 a, double2 b, double radius, double4 bounds,
+                             int nobs, __global const int *types,
+                             __global const double4 *geom_d,
+                             __global const double4 *aabb_d,
+                             __global const int *vcounts,
+                             __global const double2 *verts_d) {
     if (a.x < bounds.x + radius || a.x > bounds.z - radius ||
         a.y < bounds.y + radius || a.y > bounds.w - radius ||
         b.x < bounds.x + radius || b.x > bounds.z - radius ||
@@ -200,33 +247,34 @@ int segment_clear_gpu(double2 a, double2 b, double radius, double4 bounds,
     double seg_max_x = gb_max(a.x, b.x) + radius;
     double seg_min_y = gb_min(a.y, b.y) - radius;
     double seg_max_y = gb_max(a.y, b.y) + radius;
+    double radius_sq = radius * radius;
     for (int o = 0; o < nobs; ++o) {
+        double4 box = aabb_d[o];
+        if (seg_max_x < box.x || seg_min_x > box.z || seg_max_y < box.y || seg_min_y > box.w)
+            continue;
         int type = types[o];
         if (type == 1) {
-            double l = geom[4 * o], t = geom[4 * o + 1];
-            double r = geom[4 * o + 2], bot = geom[4 * o + 3];
-            if (seg_max_x < l || seg_min_x > r || seg_max_y < t || seg_min_y > bot)
-                continue;
+            if (!gb_segment_rect_clear(a, b, radius_sq, box)) return 0;
         } else if (type == 2) {
-            double cx = geom[4 * o], cy = geom[4 * o + 1], cr = geom[4 * o + 2];
-            if (seg_max_x < cx - cr || seg_min_x > cx + cr || seg_max_y < cy - cr || seg_min_y > cy + cr)
-                continue;
+            double4 g = geom_d[o];
+            double lim = g.z + radius;
+            if (gb_point_segment_sq(g.xy, a, b) <= lim * lim) return 0;
+        } else {
+            int n = vcounts[o];
+            if (n <= 0) continue;
+            const __global double2 *pv = verts_d + o * 64;
+            if (gb_inside_polygon_d(a, pv, n) || gb_inside_polygon_d(b, pv, n)) return 0;
+            double2 c = pv[n - 1];
+            for (int i = 0; i < n; ++i) {
+                double2 d = pv[i];
+                if (gb_segments_intersect(a, b, c, d)) return 0;
+                if (gb_point_segment_sq(a, c, d) <= radius_sq) return 0;
+                if (gb_point_segment_sq(b, c, d) <= radius_sq) return 0;
+                if (gb_point_segment_sq(c, a, b) <= radius_sq) return 0;
+                c = d;
+            }
         }
-        if (gb_segment_shape_distance(a, b, o, types, geom, vcounts, verts) <= radius)
-            return 0;
     }
     return 1;
-}
-
-double bounds_exit_gpu(double2 o, double2 d, double4 bounds) {
-    double best = INFINITY;
-    double x = INFINITY, y = INFINITY;
-    if (d.x > 1e-9) x = (bounds.z - o.x) / d.x;
-    else if (d.x < -1e-9) x = (bounds.x - o.x) / d.x;
-    if (d.y > 1e-9) y = (bounds.w - o.y) / d.y;
-    else if (d.y < -1e-9) y = (bounds.y - o.y) / d.y;
-    if (x >= 0.0) best = gb_min(best, x);
-    if (y >= 0.0) best = gb_min(best, y);
-    return best;
 }
 """

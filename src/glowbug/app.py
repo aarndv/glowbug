@@ -18,7 +18,7 @@ from .maps import MapDefinition, default_map
 from .editor import MapEditor
 from .seeds import SavedSeed, default_seed_path, load_seeds, save_seed, random_seed
 from .specimen_inspector import SpecimenInspector
-from .presets import RunPreset, default_preset_path, load_presets, save_preset
+from .presets import RunPreset, builtin_presets, default_preset_path, load_presets, save_preset
 from .simulation import (
     AGENT_RADIUS,
     ARENA_HEIGHT,
@@ -63,7 +63,12 @@ from .goal import GOAL_LABEL, PLATFORM_RADIUS, sensed_ray
 from .goal_drawing import draw_goal_platform
 from .family_history import FamilyHistory
 from .outcome_chart import OutcomeChart
-from .training_dashboard import control_rects as _dashboard_control_rects, draw_dashboard
+from .training_dashboard import (
+    GraphExplorer,
+    control_rects as _dashboard_control_rects,
+    draw_dashboard,
+    graph_at as _dashboard_graph_at,
+)
 from .user_settings import DEFAULT_GRAPH_MAX_GENERATIONS, UserSettings, load_user_settings, save_user_settings
 
 INITIAL_SIZE = (1440, 900)
@@ -138,13 +143,21 @@ def _fuel_settings_rects(layout, state=None):
     tab_w = (panel.width - 48 - tab_gap * (len(SETTINGS_SECTIONS) - 1)) // len(SETTINGS_SECTIONS)
     for index, label in enumerate(SETTINGS_SECTIONS):
         rects["section_" + label] = pygame.Rect(panel.x + 24 + index * (tab_w + tab_gap), panel.y + 84, tab_w, 34)
-    for index, key in enumerate(SETTINGS_SECTIONS[section]):
-        rects[key] = pygame.Rect(panel.right - 168, panel.y + 140 + index * 62, 144, 36)
     if section == "Evolution":
-        rects["evaluation_backend"] = pygame.Rect(panel.right - 168, panel.y + 140 + len(SETTINGS_SECTIONS[section]) * 62, 144, 36)
+        pitch, row_h, top_y = 50, 32, panel.y + 134
+        for index, key in enumerate(SETTINGS_SECTIONS[section]):
+            rects[key] = pygame.Rect(panel.right - 168, top_y + index * pitch, 144, row_h)
+        base_idx = len(SETTINGS_SECTIONS[section])
+        for offset, extra_key in enumerate(("evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation")):
+            rects[extra_key] = pygame.Rect(panel.right - 168, top_y + (base_idx + offset) * pitch, 144, row_h)
+    else:
+        for index, key in enumerate(SETTINGS_SECTIONS[section]):
+            rects[key] = pygame.Rect(panel.right - 168, panel.y + 140 + index * 62, 144, 36)
     if section == "Themes":
-        for index, name in enumerate(family_palette_names()):
-            rects[f"theme_{name}"] = pygame.Rect(panel.x + 24, panel.y + 140 + index * 54, panel.width - 48, 48)
+        names = family_palette_names()
+        scroll = max(0, min(getattr(state, "theme_scroll", 0), max(0, len(names) - 6))) if state is not None else 0
+        for row, name in enumerate(names[scroll:scroll + 6]):
+            rects[f"theme_{name}"] = pygame.Rect(panel.x + 24, panel.y + 140 + row * 54, panel.width - 56, 48)
         rects["graph_max_generations"] = pygame.Rect(panel.right - 168, panel.y + 480, 144, 36)
     if section == "Presets":
         rects["preset_name"] = pygame.Rect(panel.x + 24, panel.y + 160, 444, 36)
@@ -334,16 +347,21 @@ class TrainingViewState:
     editing_preset_name: bool = False
     preset_name_replace: bool = False
     preset_scroll: int = 0
+    theme_scroll: int = 0
     preset_message: str = ""
     evaluation_backend: str = "cpu"
+    brain_type: str = "mlp"
+    geodesic_shaping: bool = True
+    adaptive_mutation: bool = True
     backend_status: str = ""
     family_history: FamilyHistory = field(default_factory=FamilyHistory)
     summary_revision: int = 0
     outcome_chart: OutcomeChart = field(default_factory=OutcomeChart)
     graph_max_generations: int = DEFAULT_GRAPH_MAX_GENERATIONS
     dashboard_visibility: dict[str, bool] = field(default_factory=lambda: {
-        "fitness": True, "outcomes": True, "families": True, "fuel": True,
+        "fitness": True, "outcomes": True, "families": True, "progress": True,
     })
+    graph_explorer: GraphExplorer | None = None
 
     def __post_init__(self) -> None:
         if not self.seed_text:
@@ -405,6 +423,7 @@ def _get_scrim(size: tuple[int, int], alpha: int = 175) -> pygame.Surface:
     return surf
 
 
+@lru_cache(maxsize=16)
 def _match_font_path(candidates: tuple[str, ...]) -> str | None:
     for name in candidates:
         path = pygame.font.match_font(name)
@@ -418,6 +437,7 @@ _SANS_REGULAR = ("bahnschrift", "segoeui", "inter", "helvetica", "dejavusans", "
 _MONO_MEDIUM = ("jetbrainsmonomedium", "jetbrainsmonoregular", "cascadiamonoregular", "consolas", "dejavusansmono")
 
 
+@lru_cache(maxsize=64)
 def _font(size: float, *, mono: bool = False, bold: bool = False) -> _SmoothFont:
     candidates = _MONO_MEDIUM if mono else (_SANS_SEMIBOLD if bold else _SANS_REGULAR)
     return _SmoothFont(_match_font_path(candidates), size)
@@ -685,7 +705,7 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
             return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), *(f"theme_{name}" for name in family_palette_names()), "graph_max_generations", "fuel_close"))
         if training_state.settings_section == "Presets":
             return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), "preset_name", "preset_save", *(f"preset_load_{index}" for index in range(training_state.preset_scroll, min(len(training_state.saved_presets), training_state.preset_scroll + 5))), "fuel_close"))
-        extra = ("evaluation_backend",) if training_state.settings_section == "Evolution" else ()
+        extra = ("evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation") if training_state.settings_section == "Evolution" else ()
         return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), *SETTINGS_SECTIONS[training_state.settings_section], *extra, "fuel_close"))
     items = [("nav", key) for key, _ in NAV_ITEMS]
     if page == "course":
@@ -722,7 +742,7 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
         if training_state.population_view:
             items.extend(("training", key) for key in ("generation_previous", "generation_next", "generation_latest", "follow_generations", "agent_previous", "playback", "agent_next", "slower", "faster", "all_specimens", "review_generation"))
         else:
-            items.extend(("training", f"graph_{name}") for name in ("fitness", "outcomes", "families", "fuel"))
+            items.extend(("training", f"graph_{name}") for name in ("fitness", "outcomes", "families", "progress"))
     elif page == "compare":
         items.extend(("compare", key) for key in ("start", "stop", "evolved", "random", "replay"))
     elif page == "runs":
@@ -758,7 +778,7 @@ def _training_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "god_mode": pygame.Rect(left + 328, y + 44, 116, 30),
         "manual_toggle": pygame.Rect(left + 456, y + 44, 34, 30),
         "manual_step": pygame.Rect(left + 502, y + 44, 120, 30),
-        "view": pygame.Rect(chart_right - 198, content.y + 340, 152, 32),
+        "view": pygame.Rect(max(left + 640, content.right - 180), y + 44, 152, 30),
     }
 
 
@@ -1394,6 +1414,16 @@ def _training_active(state: TrainingViewState) -> bool:
     return state.status in ("running", "stopping", "budget_complete")
 
 
+def _can_explore_graphs(state: TrainingViewState) -> bool:
+    if not state.summaries:
+        return False
+    if state.status in ("completed", "stopped", "error", "idle", "budget_complete"):
+        return True
+    if state.generation_waiting:
+        return True
+    return not _training_active(state)
+
+
 def _toggle_manual_generations(state: TrainingViewState) -> None:
     run = state.run
     if not state.god_mode or run is None or not run.running or state.budget_complete:
@@ -1478,12 +1508,29 @@ def _update_training_state(state: TrainingViewState) -> None:
             touched_generations.add(result.generation)
             if state.best_episode is None or result.fitness > state.best_episode.fitness:
                 state.best_episode = result
+        elif kind == "episodes_batch":
+            batch, completed = payload
+            if batch:
+                gen = batch[0].generation
+                state.current_generation = gen
+                state.current_candidate = batch[-1].candidate
+                state.episodes_completed = completed
+                generation_results = state.population_results.setdefault(gen, [])
+                if not generation_results:
+                    generation_results.extend(batch)
+                else:
+                    generation_results.extend(batch)
+                    touched_generations.add(gen)
+                batch_best = max(batch, key=lambda r: r.fitness)
+                if state.best_episode is None or batch_best.fitness > state.best_episode.fitness:
+                    state.best_episode = batch_best
         elif kind == "generation":
             state.summary_revision += 1
             state.population_results[payload.generation].sort(key=lambda item: item.candidate)
             state.summaries.append(payload)
             state.generations_completed = payload.generation
             state.current_generation = payload.generation
+            _compact_old_generations(state, payload.generation)
             _refresh_summary_views(state, payload)
         elif kind == "generation_selection":
             state.summary_revision += 1
@@ -1574,13 +1621,24 @@ def _start_training(state: TrainingViewState) -> None:
     state.all_specimens = True
     state.follow_generations = not state.god_mode
     state.best_episode = None
+    state.graph_explorer = None
     state.status = "running"
     state.status_detail = (
         f"Running seed {seed} · population {state.population_size} · "
         f"{state.generation_limit} generations."
     )
     state.run = TrainingRun(
-        TrainingConfig(seed, state.population_size, state.generation_limit, fuel_config=state.fuel_config, map_definition=state.map_definition, kill_percentage=state.kill_percentage, protect_top=state.protect_top, sensor_config=state.sensor_config, step_limit=state.step_limit, mutation_percentage=state.mutation_percentage, evaluation_backend=state.evaluation_backend)
+        TrainingConfig(
+            seed, state.population_size, state.generation_limit,
+            fuel_config=state.fuel_config, map_definition=state.map_definition,
+            kill_percentage=state.kill_percentage, protect_top=state.protect_top,
+            sensor_config=state.sensor_config, step_limit=state.step_limit,
+            mutation_percentage=state.mutation_percentage,
+            evaluation_backend=state.evaluation_backend,
+            brain_type=state.brain_type,
+            geodesic_shaping=state.geodesic_shaping,
+            adaptive_mutation=state.adaptive_mutation,
+        )
     )
     state.run.set_god_mode(state.god_mode)
     state.run.start()
@@ -1768,10 +1826,22 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
         value = state.field_text + "|" if editing else str(current) if key in ("step_limit", "protect_top") else f"{current:g}"
         _text(surface, _fitted_text(value, fonts["number"], rect.width - 24), (rect.x + 12, rect.y + 9), fonts["number"])
     if state.settings_section == "Evolution":
-        rect = rects["evaluation_backend"]
-        _text(surface, "Evaluation backend", (panel.x + 24, rect.y + 1), fonts["body"])
-        _text(surface, _fitted_text("GPU uses OpenCL when available; otherwise falls back to CPU", fonts["small"], rect.x - panel.x - 40), (panel.x + 24, rect.y + 22), fonts["small"], MUTED)
-        _draw_control_button(surface, rect, state.evaluation_backend.upper(), fonts, mouse, focus, "evaluation_backend", active=state.evaluation_backend == "gpu")
+        brain_labels = {"linear": "Linear", "mlp": "MLP (8)", "recurrent": "Recurrent (6)"}
+        extra_rows = (
+            ("evaluation_backend", "Evaluation backend", "GPU uses OpenCL when available; otherwise falls back to CPU",
+             state.evaluation_backend.upper(), state.evaluation_backend == "gpu"),
+            ("brain_type", "Brain architecture", "MLP adds fuel-aware hidden layer; Recurrent adds corridor memory",
+             brain_labels.get(state.brain_type, state.brain_type), state.brain_type != "linear"),
+            ("geodesic_shaping", "Corridor shaping", "Smooth obstacle-aware progress gradient toward the goal",
+             "On" if state.geodesic_shaping else "Off", state.geodesic_shaping),
+            ("adaptive_mutation", "Adaptive mutation", "Boosts mutation + immigrants when stagnant; anneals on wins",
+             "On" if state.adaptive_mutation else "Off", state.adaptive_mutation),
+        )
+        for key, label, help_text, btn_label, is_active in extra_rows:
+            rect = rects[key]
+            _text(surface, label, (panel.x + 24, rect.y), fonts["body"])
+            _text(surface, _fitted_text(help_text, fonts["small"], rect.x - panel.x - 40), (panel.x + 24, rect.y + 19), fonts["small"], MUTED)
+            _draw_control_button(surface, rect, btn_label, fonts, mouse, focus, key, active=is_active)
     pygame.draw.line(surface, EDGE, (panel.x + 24, panel.bottom - 72), (panel.right - 24, panel.bottom - 72), 1)
     if state.fuel_input_error:
         _text(surface, _fitted_text(state.fuel_input_error, fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], CORAL)
@@ -1786,10 +1856,13 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
 
 
 def _reload_run_presets(state):
+    built_ins = list(builtin_presets())
     try:
-        state.saved_presets = list(reversed(load_presets()))
+        user_presets = list(reversed(load_presets()))
+        state.saved_presets = user_presets + built_ins
         state.preset_message = ""
     except (OSError, ValueError) as error:
+        state.saved_presets = built_ins
         state.preset_message = f"Could not read presets: {error}"
 
 
@@ -1802,6 +1875,9 @@ def _save_run_preset(state):
             fuel_config=state.fuel_config,
             sensor_config=state.sensor_config, seed_mode=state.seed_mode, seed=state.seed,
             evaluation_backend=state.evaluation_backend,
+            brain_type=state.brain_type,
+            geodesic_shaping=state.geodesic_shaping,
+            adaptive_mutation=state.adaptive_mutation,
             saved_at=date.today().isoformat(),
         )
         save_preset(preset)
@@ -1817,7 +1893,7 @@ def _load_run_preset(state, index):
     if _training_active(state) or not 0 <= index < len(state.saved_presets):
         return
     preset = state.saved_presets[index]
-    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "protect_top", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend"):
+    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "protect_top", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation"):
         setattr(state, name, getattr(preset, name))
     state.seed_mode = "random" if preset.seed_mode == "random" else "manual"
     state.seed = random_seed() if state.seed_mode == "random" else preset.seed
@@ -1907,8 +1983,16 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
         name_max_w = max(80, date_col_x - (rect.x + 10) - 16)
         _text(surface, _fitted_text(preset.name, fonts["body"], name_max_w), (rect.x + 10, rect.y + 6), fonts["body"], TEXT)
         saved_label = preset.saved_at or "—"
-        _text(surface, _fitted_text(saved_label, fonts["number_sm"], action_col_x - date_col_x - 12), (date_col_x, rect.y + 8), fonts["number_sm"], SECONDARY)
+        saved_color = AMBER if saved_label == "Built-in" else SECONDARY
+        _text(surface, _fitted_text(saved_label, fonts["number_sm"], action_col_x - date_col_x - 12), (date_col_x, rect.y + 8), fonts["number_sm"], saved_color)
         _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if hovered else SECONDARY)
+    if len(state.saved_presets) > 5:
+        max_scroll = len(state.saved_presets) - 5
+        track = pygame.Rect(area.right - 6, area.y + 34, 3, area.height - 40)
+        pygame.draw.rect(surface, SURFACE, track, border_radius=2)
+        thumb_h = max(18, round(track.height * 5 / len(state.saved_presets)))
+        thumb_y = track.y + round((track.height - thumb_h) * state.preset_scroll / max_scroll)
+        pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
     if not state.saved_presets:
         empty_area = pygame.Rect(area.x, area.y + 30, area.width, area.height - 30)
         _center_text(surface, "No saved presets yet", empty_area, fonts["body"], MUTED)
@@ -1918,11 +2002,18 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
     _text(surface, _fitted_text(state.preset_message or "Click a preset row to load it · scroll to view more", fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], SECONDARY)
 
 
+_theme_swatch_cache: dict[str, pygame.Surface] = {}
+
+
 def _draw_theme_settings(surface, layout, fonts, mouse, focus, state):
+    names = family_palette_names()
+    max_scroll = max(0, len(names) - 6)
+    state.theme_scroll = max(0, min(state.theme_scroll, max_scroll))
     rects = _fuel_settings_rects(layout, state)
     panel = rects["panel"]
     current = active_family_palette()
-    for name in family_palette_names():
+    visible_names = names[state.theme_scroll:state.theme_scroll + 6]
+    for name in visible_names:
         rect = rects[f"theme_{name}"]
         selected = name == current
         hovering = rect.collidepoint(mouse)
@@ -1938,15 +2029,18 @@ def _draw_theme_settings(surface, layout, fonts, mouse, focus, state):
             fonts["small"],
             SECONDARY if selected else MUTED,
         )
-        swatches = family_palette_swatches(name, steps=180)
         bar_w, bar_h = 180, 14
         bar_rect = pygame.Rect(rect.right - 14 - bar_w, rect.centery - bar_h // 2, bar_w, bar_h)
-        grad_surf = pygame.Surface((bar_w, bar_h), pygame.SRCALPHA)
-        for px, color in enumerate(swatches):
-            pygame.draw.line(grad_surf, color, (px, 0), (px, bar_h - 1))
-        mask = pygame.Surface((bar_w, bar_h), pygame.SRCALPHA)
-        pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=4)
-        grad_surf.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+        grad_surf = _theme_swatch_cache.get(name)
+        if grad_surf is None:
+            swatches = family_palette_swatches(name, steps=bar_w)
+            grad_surf = pygame.Surface((bar_w, bar_h), pygame.SRCALPHA)
+            for px, color in enumerate(swatches):
+                pygame.draw.line(grad_surf, color, (px, 0), (px, bar_h - 1))
+            mask = pygame.Surface((bar_w, bar_h), pygame.SRCALPHA)
+            pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=4)
+            grad_surf.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+            _theme_swatch_cache[name] = grad_surf
         surface.blit(grad_surf, bar_rect.topleft)
         pygame.draw.rect(surface, EDGE_LIGHT if selected else EDGE, bar_rect, width=1, border_radius=4)
         if selected:
@@ -1954,6 +2048,12 @@ def _draw_theme_settings(surface, layout, fonts, mouse, focus, state):
             badge = pygame.Rect(rect.x + 14 + fonts["section"].size(name)[0] + 10, rect.y + 6, badge_w, 18)
             pygame.draw.rect(surface, AMBER, badge, border_radius=4)
             _center_text(surface, "Active", badge, fonts["micro"], BG)
+    if max_scroll > 0:
+        track = pygame.Rect(panel.right - 22, panel.y + 140, 4, 6 * 54 - 6)
+        pygame.draw.rect(surface, BG, track, border_radius=2)
+        thumb_h = max(24, round(track.height * 6 / len(names)))
+        thumb_y = track.y + round((track.height - thumb_h) * state.theme_scroll / max_scroll)
+        pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
 
     # User-level sliding graph window setting (stored in user-settings.json, not run presets)
     gw_rect = rects["graph_max_generations"]
@@ -2040,37 +2140,97 @@ def _draw_control_button(
 
 
 _population_trail_cache = {}
+_population_map_bg_cache = {}
+_focused_rays_cache = {}
+_gen_meta_cache: dict[int, tuple[tuple, int, dict[str, int]]] = {}
+_FULL_TRACE_WINDOW = 20
+_FULL_PATH_WINDOW = 60
 
 
-def _draw_population_trails(surface, rect, population, selected, step, point, palette):
-    """Extend the viewed trails instead of transforming every past point each frame."""
+def _compact_old_generations(state: TrainingViewState, latest_generation: int) -> None:
+    """Bound RAM over long runs by trimming traces on archived generations."""
+    pop_results = state.population_results
+    if not pop_results:
+        return
+    keep_trace_min = latest_generation - _FULL_TRACE_WINDOW
+    keep_path_min = latest_generation - _FULL_PATH_WINDOW
+    view_gen = state.view_generation
+    best = state.best_episode
+    for gen in list(pop_results.keys()):
+        if gen == view_gen or gen >= keep_trace_min:
+            continue
+        entries = pop_results[gen]
+        if not entries:
+            continue
+        if gen < keep_path_min:
+            # Keep endpoints so roster/inspector remain intact without holding thousands of path points.
+            first = entries[0]
+            if len(first.path) > 2 or first.action_trace:
+                pop_results[gen] = [
+                    r if r is best else replace(
+                        r,
+                        action_trace=(),
+                        path=(r.path[0], r.path[-1]) if len(r.path) > 2 else r.path,
+                        path_steps=(r.path_steps[0], r.path_steps[-1]) if len(r.path_steps) > 2 else r.path_steps,
+                        path_headings=(r.path_headings[0], r.path_headings[-1]) if len(r.path_headings) > 2 else r.path_headings,
+                        path_fuel=(r.path_fuel[0], r.path_fuel[-1]) if len(r.path_fuel) > 2 else r.path_fuel,
+                    )
+                    for r in entries
+                ]
+        else:
+            if any(r.action_trace for r in entries[:3]):
+                pop_results[gen] = [r if r is best or not r.action_trace else replace(r, action_trace=()) for r in entries]
+
+
+def _summary_for_generation(state: TrainingViewState, generation: int):
+    summaries = state.summaries
+    if not summaries:
+        return None
+    if 1 <= generation <= len(summaries) and summaries[generation - 1].generation == generation:
+        return summaries[generation - 1]
+    return next((item for item in summaries if item.generation == generation), None)
+
+
+def _draw_population_trails(surface, rect, population, selected, step, ox, oy, scale):
+    """Extend the viewed trails on a rect-sized surface without reallocating as specimens stream in."""
     cache = _population_trail_cache
-    key = (surface.get_size(), tuple(rect), tuple(id(item) for item in population),
-           selected.candidate if selected else None)
+    generation_id = population[0].generation if population else None
+    key = (rect.size, generation_id, selected.candidate if selected else None, active_family_palette())
     if cache.get("key") != key or step < cache.get("step", 0):
+        layer = cache.get("layer")
+        if layer is None or layer.get_size() != rect.size:
+            layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+        else:
+            layer.fill((0, 0, 0, 0))
         cache.clear()
-        cache.update(key=key, step=step, records=tuple(population),
-                     layer=pygame.Surface(surface.get_size(), pygame.SRCALPHA),
-                     points={}, indices={})
-        cache["layer"].set_clip(rect)
+        cache.update(key=key, step=step, layer=layer, points={}, indices={})
+    lx = ox - rect.x
+    ly = oy - rect.y
+    layer = cache["layer"]
+    points_map = cache["points"]
+    indices_map = cache["indices"]
     for specimen in population:
         if not specimen.path:
             continue
         identity = id(specimen)
         last = _population_path_index(specimen, step)
-        points = cache["points"].setdefault(identity, [])
+        points = points_map.get(identity)
+        if points is None:
+            points = []
+            points_map[identity] = points
         if len(points) <= last:
-            points.extend(point(position) for position in specimen.path[len(points):last + 1])
-        previous = cache["indices"].get(identity, 0)
+            points.extend((round(lx + pos[0] * scale), round(ly + pos[1] * scale))
+                          for pos in specimen.path[len(points):last + 1])
+        previous = indices_map.get(identity, 0)
         if last > previous:
             focused = selected is not None and selected.candidate == specimen.candidate
             color = family_color(specimen.family_name)
             if selected is not None and not focused:
                 color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * .12) for i in range(3))
-            pygame.draw.lines(cache["layer"], color, False, points[previous:last + 1], 3 if focused else 1)
-        cache["indices"][identity] = last
+            pygame.draw.lines(layer, color, False, points[previous:last + 1], 3 if focused else 1)
+        indices_map[identity] = last
     cache["step"] = step
-    surface.blit(cache["layer"], (0, 0))
+    surface.blit(layer, rect.topleft)
 
 
 def _draw_population_map(
@@ -2080,60 +2240,98 @@ def _draw_population_map(
     population: list[EpisodeResult],
     playback_position: float,
 ) -> None:
-    pygame.draw.rect(surface, COURSE, rect, border_radius=6)
     scale = min((rect.width - 20) / ARENA_WIDTH, (rect.height - 20) / ARENA_HEIGHT)
     width, height = round(ARENA_WIDTH * scale), round(ARENA_HEIGHT * scale)
     ox, oy = rect.x + (rect.width - width) // 2, rect.y + (rect.height - height) // 2
     def point(pos):
         return round(ox + pos[0] * scale), round(oy + pos[1] * scale)
     definition = population[0].map_definition if population else default_map()
-    course = definition.course
-    bounds = course.bounds
-    pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(round(ox + bounds.x * scale), round(oy + bounds.y * scale), round(bounds.width * scale), round(bounds.height * scale)), 1)
-    if not population or population[0].goal_platform_enabled:
-        draw_goal_platform(surface, point(definition.waypoints[-1]), scale)
-    for index, (_, obstacle) in enumerate(course.obstacles):
-        color = definition.obstacle_colors[index] if index < len(definition.obstacle_colors) and definition.obstacle_colors[index] else OBSTACLE
-        _draw_map_shape(surface, obstacle, point, scale, color)
-    pygame.draw.circle(surface, SECONDARY, point(definition.start), 4, 1)
-    pygame.draw.circle(surface, AMBER, point(definition.waypoints[-1]), 5, 1)
-    palette = tuple(family_color(specimen.family_name) for specimen in population)
+    goal_enabled = (not population) or population[0].goal_platform_enabled
+    bg_key = (id(definition), rect.size, goal_enabled)
+    bg_entry = _population_map_bg_cache.get(bg_key)
+    bg_surf = bg_entry[1] if (bg_entry is not None and bg_entry[0] == definition) else None
+    if bg_surf is None:
+        if len(_population_map_bg_cache) > 4:
+            _population_map_bg_cache.clear()
+        bg_surf = pygame.Surface(rect.size)
+        local_rect = pygame.Rect(0, 0, rect.width, rect.height)
+        pygame.draw.rect(bg_surf, COURSE, local_rect, border_radius=6)
+        lox, loy = (rect.width - width) // 2, (rect.height - height) // 2
+        def local_point(pos):
+            return round(lox + pos[0] * scale), round(loy + pos[1] * scale)
+        course = definition.course
+        bounds = course.bounds
+        pygame.draw.rect(bg_surf, EDGE_LIGHT, pygame.Rect(round(lox + bounds.x * scale), round(loy + bounds.y * scale), round(bounds.width * scale), round(bounds.height * scale)), 1)
+        if goal_enabled:
+            draw_goal_platform(bg_surf, local_point(definition.waypoints[-1]), scale)
+        for index, (_, obstacle) in enumerate(course.obstacles):
+            color = definition.obstacle_colors[index] if index < len(definition.obstacle_colors) and definition.obstacle_colors[index] else OBSTACLE
+            _draw_map_shape(bg_surf, obstacle, local_point, scale, color)
+        pygame.draw.circle(bg_surf, SECONDARY, local_point(definition.start), 4, 1)
+        pygame.draw.circle(bg_surf, AMBER, local_point(definition.waypoints[-1]), 5, 1)
+        _population_map_bg_cache[bg_key] = (definition, bg_surf)
+    surface.blit(bg_surf, rect.topleft)
     if not population:
         _center_text(surface, "Evaluated specimens appear here", rect, _font(13), MUTED)
         return
-    _draw_population_trails(surface, rect, population, result, playback_position, point, palette)
-    draw_order = sorted(population, key=lambda specimen: result is not None and specimen.candidate == result.candidate)
-    for specimen in draw_order:
+    _draw_population_trails(surface, rect, population, result, playback_position, ox, oy, scale)
+    radius = max(3, round(AGENT_RADIUS * scale))
+    selected_candidate = result.candidate if result is not None else None
+    focused_specimen = None
+    for specimen in population:
         if not specimen.path:
             continue
-        focused = result is not None and specimen.candidate == result.candidate
-        dimmed = result is not None and not focused
+        if selected_candidate is not None and specimen.candidate == selected_candidate:
+            focused_specimen = specimen
+            continue
+        dimmed = selected_candidate is not None
         color = family_color(specimen.family_name)
         if dimmed:
             color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * 0.12) for i in range(3))
         last_index = _population_path_index(specimen, playback_position)
         position = specimen.path[last_index]
         dead = playback_position >= specimen.steps and specimen.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
-        marker_color = color
-        if focused:
-            heading = specimen.path_headings[last_index]
-            for ray_index in specimen.genome.ray_angles:
-                ray = sensed_ray(specimen.map_definition.course, position, heading + ray_index, specimen.sensor_config.ray_length,
-                                 specimen.map_definition.waypoints[-1] if specimen.goal_platform_enabled else None)
-                pygame.draw.line(surface, GREEN if ray.hit_label == GOAL_LABEL else AMBER if ray.hit else RAY_MISS, point(position), point(ray.end), 2 if ray.hit else 1)
-                if ray.hit:
-                    pygame.draw.circle(surface, GREEN if ray.hit_label == GOAL_LABEL else AMBER, point(ray.end), 2)
         center = point(position)
-        radius = max(3, round(AGENT_RADIUS * scale))
         pygame.draw.circle(surface, BG, center, radius + 2)
-        pygame.draw.circle(surface, marker_color, center, radius)
+        pygame.draw.circle(surface, color, center, radius)
         if dead and not dimmed:
             pygame.draw.circle(surface, CORAL, center, radius + 2, 2)
             pygame.draw.line(surface, BG, (center[0]-3, center[1]-3), (center[0]+3, center[1]+3), 2)
             pygame.draw.line(surface, BG, (center[0]-3, center[1]+3), (center[0]+3, center[1]-3), 2)
-        if focused:
-            fuel = specimen.path_fuel[last_index]
-            _text(surface, f"#{specimen.candidate} Fuel {fuel:.1f}/{specimen.fuel_config.capacity:g}", (center[0] + 10, center[1] - 20), _font(12), TEXT)
+    if focused_specimen is not None:
+        specimen = focused_specimen
+        color = family_color(specimen.family_name)
+        last_index = _population_path_index(specimen, playback_position)
+        position = specimen.path[last_index]
+        dead = playback_position >= specimen.steps and specimen.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
+        ray_key = (id(specimen), last_index)
+        rays = _focused_rays_cache.get(ray_key)
+        if rays is None:
+            if len(_focused_rays_cache) > 8:
+                _focused_rays_cache.clear()
+            heading = specimen.path_headings[last_index]
+            goal_pt = specimen.map_definition.waypoints[-1] if specimen.goal_platform_enabled else None
+            rays = tuple(
+                sensed_ray(specimen.map_definition.course, position, heading + ray_index,
+                           specimen.sensor_config.ray_length, goal_pt)
+                for ray_index in specimen.genome.ray_angles
+            )
+            _focused_rays_cache[ray_key] = rays
+        center = point(position)
+        for ray in rays:
+            end_pt = point(ray.end)
+            ray_col = GREEN if ray.hit_label == GOAL_LABEL else AMBER if ray.hit else RAY_MISS
+            pygame.draw.line(surface, ray_col, center, end_pt, 2 if ray.hit else 1)
+            if ray.hit:
+                pygame.draw.circle(surface, GREEN if ray.hit_label == GOAL_LABEL else AMBER, end_pt, 2)
+        pygame.draw.circle(surface, BG, center, radius + 2)
+        pygame.draw.circle(surface, color, center, radius)
+        if dead:
+            pygame.draw.circle(surface, CORAL, center, radius + 2, 2)
+            pygame.draw.line(surface, BG, (center[0]-3, center[1]-3), (center[0]+3, center[1]+3), 2)
+            pygame.draw.line(surface, BG, (center[0]-3, center[1]+3), (center[0]+3, center[1]-3), 2)
+        fuel = specimen.path_fuel[last_index]
+        _text(surface, f"#{specimen.candidate} Fuel {fuel:.1f}/{specimen.fuel_config.capacity:g}", (center[0] + 10, center[1] - 20), _font(12), TEXT)
 
 
 def _population_path_index(result: EpisodeResult, step: float) -> int:
@@ -2298,8 +2496,7 @@ def _draw_population_workspace(
     map_panel, roster_panel = rects["map"], rects["roster"]
     _panel(surface, map_panel, fill=RAISED, radius=8)
     _panel(surface, roster_panel, fill=RAISED, radius=8)
-    generations = sorted(state.population_results or {})
-    generation_count = max(1, state.current_generation, max(generations, default=1))
+    generation_count = max(1, state.current_generation, max(state.population_results or (), default=1))
     state.view_generation = max(1, min(generation_count, state.view_generation))
     results = _view_results(state)
     state.selected_candidate = max(1, min(max(1, len(results)), state.selected_candidate))
@@ -2371,16 +2568,30 @@ def _draw_population_workspace(
         _text(surface, "Select a specimen in the grid to inspect its fuel and sensors", (fuel_strip.x + 12, fuel_strip.y + 8), fonts["small"], MUTED)
 
 
-    dead_count = sum(state.playback_position >= item.steps and item.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL) for item in results)
+    meta_key = (state.view_generation, len(results), id(results[0]) if results else 0, id(results[-1]) if results else 0)
+    cached_meta = _gen_meta_cache.get(state.view_generation)
+    if cached_meta is not None and cached_meta[0] == meta_key:
+        max_steps, family_counts = cached_meta[1], cached_meta[2]
+    else:
+        max_steps = 0
+        family_counts = {}
+        for item in results:
+            if item.steps > max_steps:
+                max_steps = item.steps
+            family_counts[item.family_name] = family_counts.get(item.family_name, 0) + 1
+        if len(_gen_meta_cache) > 8:
+            _gen_meta_cache.clear()
+        _gen_meta_cache[state.view_generation] = (meta_key, max_steps, family_counts)
+    playback_pos = state.playback_position
+    dead_count = sum(1 for item in results if playback_pos >= item.steps and item.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL))
     living_count = len(results) - dead_count
     _text(surface, f"Population · {state.population_size}", (roster_panel.x + 16, roster_panel.y + 16), fonts["section"])
-    summary = next((item for item in state.summaries or [] if item.generation == state.view_generation), None)
+    summary = _summary_for_generation(state, state.view_generation)
     survivors = set(summary.survivor_candidates) if summary else set()
+    protected_set = set(getattr(summary, "protected_candidates", ())) if summary else set()
+    show_selection_badges = bool(summary and playback_pos >= max_steps)
     _text(surface, f"Alive {living_count} | Dead {dead_count} | Parents {len(survivors)}", (roster_panel.x + 16, roster_panel.y + 50), fonts["small"], SECONDARY)
 
-    family_counts: dict[str, int] = {}
-    for item in results:
-        family_counts[item.family_name] = family_counts.get(item.family_name, 0) + 1
     review_rect = rects["review_generation"]
     _draw_control_button(surface, review_rect, "Review gen", fonts, mouse, focus, "review_generation")
     bar = rects["family_bar"]
@@ -2399,16 +2610,20 @@ def _draw_population_workspace(
     pygame.draw.rect(surface, EDGE, area, 1, border_radius=8)
     cell_width = (area.width - 8) // 2
     row_height, row_gap = 78, 6
+    pitch = row_height + row_gap
     total_rows = (len(results) + 1) // 2
-    visible_rows = max(1, (area.height + row_gap) // (row_height + row_gap))
+    visible_rows = max(1, (area.height + row_gap) // pitch)
     state.population_scroll = max(0, min(state.population_scroll, max(0, total_rows - visible_rows)))
     clip = surface.get_clip()
     surface.set_clip(area.inflate(-4, -4))
-    for index, item in enumerate(results):
+    start_idx = state.population_scroll * 2
+    end_idx = min(len(results), (state.population_scroll + visible_rows) * 2)
+    for index in range(start_idx, end_idx):
+        item = results[index]
         row, col = divmod(index, 2)
-        if not state.population_scroll <= row < state.population_scroll + visible_rows:
-            continue
-        card = pygame.Rect(area.x + 4 + col * (cell_width + 6), area.y + 4 + (row - state.population_scroll) * (row_height + row_gap), cell_width - 4, row_height)
+        card_x = area.x + 4 + col * (cell_width + 6)
+        card_y = area.y + 4 + (row - state.population_scroll) * pitch
+        card = pygame.Rect(card_x, card_y, cell_width - 4, row_height)
         is_selected = not state.all_specimens and item.candidate == state.selected_candidate
         is_hovered = card.collidepoint(mouse)
         identity = family_color(item.family_name)
@@ -2416,7 +2631,7 @@ def _draw_population_workspace(
         border_color = AMBER if is_selected else (EDGE_LIGHT if is_hovered else EDGE)
         pygame.draw.rect(surface, card_color, card, border_radius=8)
         pygame.draw.rect(surface, border_color, card, width=1, border_radius=8)
-        ended = state.playback_position >= item.steps
+        ended = playback_pos >= item.steps
         dead = ended and item.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
         outcome_color = CORAL if dead else GREEN if ended and item.outcome is Outcome.SUCCESS else SECONDARY
         codename = short_family_name(item.family_name)
@@ -2427,13 +2642,13 @@ def _draw_population_workspace(
         life_state = f"Dead: {item.outcome.value}" if dead else item.outcome.value.title() if ended else "Alive · moving"
         _text(surface, _fitted_text(life_state, fonts["small"], card.width - 20), (card.x + 10, card.y + 43), fonts["small"], outcome_color)
         _text(surface, f"{item.fitness:.1f} fit", (card.x + 10, card.y + 59), fonts["number_sm"], SECONDARY)
-        if summary and state.playback_position >= max((entry.steps for entry in results), default=0):
+        if show_selection_badges:
             retained = item.candidate in survivors
-            protected = item.candidate in set(getattr(summary, "protected_candidates", ()))
+            protected = item.candidate in protected_set
             status_label = "Protected" if protected else "Parent" if retained else "Purged"
             status_color = GREEN if protected else AMBER if retained else CORAL
             _text(surface, status_label, (card.right - fonts["micro"].size(status_label)[0] - 10, card.y + 59), fonts["micro"], status_color)
-    for candidate, more_rect in _population_more_rects(Layout.for_size(*surface.get_size()), state).items():
+        more_rect = pygame.Rect(card_x + cell_width - 34, card_y + 6, 24, 20)
         hover = more_rect.collidepoint(mouse)
         pygame.draw.rect(surface, EDGE_LIGHT if hover else SURFACE, more_rect, border_radius=4)
         for offset in (-5, 0, 5):
@@ -2471,7 +2686,7 @@ def _advance_population_playback(state: TrainingViewState, elapsed: float) -> No
     if not results:
         # The worker can still be evaluating this generation; keep playback queued.
         return
-    generation_complete = any(item.generation == state.view_generation for item in state.summaries or [])
+    generation_complete = _summary_for_generation(state, state.view_generation) is not None
     if not generation_complete and _training_active(state):
         return
     selected = next((item for item in results if item.candidate == state.selected_candidate), results[0])
@@ -2746,6 +2961,9 @@ def _draw_frame(
             _discard_tooltips()
             training_state.generation_review.draw(surface, layout, fonts, mouse, focus)
         draw_library_controls(surface, layout, fonts, mouse, training_state, focus=focus)
+        if training_state.graph_explorer is not None:
+            _discard_tooltips()
+            training_state.graph_explorer.draw(surface, layout.content_rect, fonts, mouse, training_state)
     elif page == "maps" and map_editor is not None:
         map_editor.draw(surface, layout.content_rect, fonts, mouse)
     elif page == "compare":
@@ -2920,6 +3138,16 @@ def _run_app() -> None:
         elif target == "evaluation_backend" and not _training_active(training_state):
             training_state.evaluation_backend = "gpu" if training_state.evaluation_backend == "cpu" else "cpu"
             focus = ("training", target)
+        elif target == "brain_type" and not _training_active(training_state):
+            order = ("linear", "mlp", "recurrent")
+            training_state.brain_type = order[(order.index(training_state.brain_type) + 1) % len(order)] if training_state.brain_type in order else "mlp"
+            focus = ("training", target)
+        elif target == "geodesic_shaping" and not _training_active(training_state):
+            training_state.geodesic_shaping = not training_state.geodesic_shaping
+            focus = ("training", target)
+        elif target == "adaptive_mutation" and not _training_active(training_state):
+            training_state.adaptive_mutation = not training_state.adaptive_mutation
+            focus = ("training", target)
         elif target in ("population", "generations", "graph_max_generations", *RUN_FIELDS):
             _begin_training_field(training_state, target)
             focus = ("training", target)
@@ -3029,7 +3257,8 @@ def _run_app() -> None:
                 training_state.dashboard_visibility[graph] = not training_state.dashboard_visibility[graph]
 
     while running:
-        elapsed = clock.tick(60) / 1000.0
+        target_fps = 30 if (page == "training" and _training_active(training_state) and not training_state.population_view) else 60
+        elapsed = clock.tick(target_fps) / 1000.0
         _update_training_state(training_state)
         comparison_state.update()
         runs_view.update()
@@ -3075,6 +3304,10 @@ def _run_app() -> None:
                     focus = None
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_TAB:
                 keyboard_navigation = True
+            if page == "training" and training_state.graph_explorer is not None and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
+                if not training_state.graph_explorer.handle_event(event, len(training_state.summaries or ())):
+                    training_state.graph_explorer = None
+                continue
             if page == "compare" and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 header_click = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[1] < HEADER_HEIGHT
                 global_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_TAB, pygame.K_ESCAPE)
@@ -3257,7 +3490,10 @@ def _run_app() -> None:
                     paused = False
                     accumulator = 0.0
             elif event.type == pygame.MOUSEWHEEL:
-                if page == "training" and training_state.population_view:
+                if page == "training" and training_state.fuel_settings_open and training_state.settings_section == "Themes":
+                    max_t_scroll = max(0, len(family_palette_names()) - 6)
+                    training_state.theme_scroll = max(0, min(max_t_scroll, training_state.theme_scroll - event.y))
+                elif page == "training" and training_state.population_view:
                     pop_rects = _population_view_rects(layout)
                     list_rect = pop_rects["roster_list"]
                     if list_rect.collidepoint(pygame.mouse.get_pos()):
@@ -3340,6 +3576,10 @@ def _run_app() -> None:
                             selected_control = "stop"
                         if selected_control is not None:
                             activate_training_control(selected_control)
+                        elif not training_state.population_view and _can_explore_graphs(training_state):
+                            hit_graph = _dashboard_graph_at(_dashboard_rect(layout), event.pos)
+                            if hit_graph is not None:
+                                training_state.graph_explorer = GraphExplorer(hit_graph)
 
         if page == "course" and not paused and not episode.terminal:
             accumulator += elapsed * PLAYBACK_SPEEDS[speed_index]

@@ -8,7 +8,7 @@ from math import atan2, cos, hypot, isfinite, pi, sin
 from typing import Protocol
 
 from .geometry import Course, RayResult, Rect, Vec2, shape_clearance
-from .maps import MapDefinition, default_map
+from .maps import MapDefinition, default_map, geodesic_progress
 from .goal import PLATFORM_RADIUS, body_overlap, sensed_ray
 
 ARENA_WIDTH = 900
@@ -149,6 +149,7 @@ class Episode:
         self.steps = 0
         self.position: Vec2 = self.map_definition.start
         self.peak_goal_overlap = self.goal_overlap if self.goal_platform_enabled else 0.0
+        self.peak_goal_progress = geodesic_progress(self.map_definition, self.position) if self.map_definition.waypoints else 0.0
         self.heading = 0.0
         self.path: list[Vec2] = [self.position]
         self.path_steps: list[int] = [0]
@@ -195,6 +196,9 @@ class Episode:
             set_step = getattr(self.policy, "set_step", None)
             if set_step is not None:
                 set_step(self.steps + 1)
+            set_fuel = getattr(self.policy, "set_fuel", None)
+            if set_fuel is not None:
+                set_fuel(self.fuel / self.fuel_config.capacity if self.fuel_config.capacity > 0 else 0.0)
             steering, speed = self.policy.act(self.sensors())
             steering = max(-1.0, min(1.0, steering))
             heading = self.heading + steering * MAX_TURN_RATE * FIXED_STEP
@@ -286,7 +290,9 @@ class Episode:
                     self.path.append(end)
                     self._record_path_state()
             self.peak_goal_overlap = max(self.peak_goal_overlap, self.goal_overlap)
+            self.peak_goal_progress = max(self.peak_goal_progress, geodesic_progress(self.map_definition, self.position))
             if moved and hypot(self.position[0] - self.map_definition.waypoints[-1][0], self.position[1] - self.map_definition.waypoints[-1][1]) <= PLATFORM_RADIUS - AGENT_RADIUS:
+                self.peak_goal_progress = 1.0
                 self.outcome = Outcome.SUCCESS
             return
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from math import hypot
+from math import ceil, hypot
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -11,8 +11,10 @@ from tkinter import filedialog, messagebox
 import pygame
 
 from .geometry import Circle, Polygon, Rect, shape_clearance, shape_vertices
-from .maps import MapDefinition, auto_route, default_map, load_map, save_map, validate_map
+from .maps import MapDefinition, auto_route, builtin_maps, default_map, load_map, save_map, validate_map
 from .goal_drawing import draw_goal_platform
+from .goal import PLATFORM_RADIUS
+from .simulation import AGENT_SPEED, FIXED_STEP
 
 BG = (14, 16, 19)
 PANEL = (21, 24, 29)
@@ -26,6 +28,7 @@ AMBER = (245, 185, 66)
 OBSTACLE = (78, 85, 98)
 ROUTE = (245, 185, 66)
 AGENT_RADIUS = 12
+MAX_POLYGON_VERTICES = 64
 
 
 class MapEditor:
@@ -33,31 +36,55 @@ class MapEditor:
 
     TOOLS = ("Select", "Rectangle", "Circle", "Triangle", "Diamond", "Free draw", "Fill", "Start", "Goal", "Waypoint")
     ACTIONS = ("Auto route", "Undo", "Redo", "Delete", "Clear route", "New blank", "Built-in", "Load JSON", "Save JSON", "Use map")
-    PALETTE = ((78,85,98),(178,99,80),(104,145,112),(77,132,158),(172,139,73),(132,116,157))
+    PALETTE = ((78, 85, 98), (178, 99, 80), (104, 145, 112), (77, 132, 158), (172, 139, 73), (132, 116, 157))
 
     def __init__(self, definition: MapDefinition):
         self.draft = definition
         self.saved_definition = definition
         self.tool = "Select"
-        self.selected: int | str | None = None
+        self.selected_items: set[tuple[str, int | None]] = set()
+        self._primary_selected: tuple[str, int | None] | None = None
         self._drag_start: tuple[float, float] | None = None
+        self._drag_origin: tuple[float, float] | None = None
         self._drag_current: tuple[float, float] | None = None
         self._drag_target: tuple[str, int | None] | None = None
+        self._drag_moved = False
+        self._pending_narrow: tuple[str, int | None] | None = None
+        self._marquee_start: tuple[int, int] | None = None
+        self._marquee_current: tuple[int, int] | None = None
+        self._marquee_additive = False
         self._buttons: dict[str, pygame.Rect] = {}
         self._tool_buttons: dict[str, pygame.Rect] = {}
+        self._builtin_menu_open = False
+        self._builtin_menu_rects: list[tuple[pygame.Rect, MapDefinition]] = []
         self._focus: tuple[str, str] | None = None
         self._focus_order: list[tuple[str, str]] = []
         self._canvas = pygame.Rect(0, 0, 1, 1)
         self.message = "Select a tool, then edit the course."
         self.message_error = False
         self._dialog_root: tk.Tk | None = None
-        self._free_points: list[tuple[float,float]] = []
+        self._free_points: list[tuple[float, float]] = []
         self._edit_before: MapDefinition | None = None
         self._undo: list[MapDefinition] = []
         self._redo: list[MapDefinition] = []
         self._fill_index = 0
-        self._palette_buttons = {}
-        self._tool_tip: tuple[str, tuple[int,int]] | None = None
+        self._palette_buttons: dict[int, pygame.Rect] = {}
+        self._tool_tip: tuple[str, tuple[int, int]] | None = None
+
+    @property
+    def selected(self) -> tuple[str, int | None] | None:
+        if self._primary_selected in self.selected_items:
+            return self._primary_selected
+        return next(iter(self.selected_items), None)
+
+    @selected.setter
+    def selected(self, value: tuple[str, int | None] | None) -> None:
+        if value is None:
+            self.selected_items.clear()
+            self._primary_selected = None
+        else:
+            self.selected_items = {value}
+            self._primary_selected = value
 
     @property
     def dirty(self) -> bool:
@@ -82,22 +109,50 @@ class MapEditor:
     def _say(self, text: str, error: bool = False) -> None:
         self.message, self.message_error = text, error
 
+    def _push_undo(self, before: MapDefinition | None) -> None:
+        if before is not None and before != self.draft:
+            self._undo.append(before)
+            if len(self._undo) > 100:
+                self._undo = self._undo[-100:]
+            self._redo.clear()
+
     def _remember_edit(self) -> None:
-        if self._edit_before is not None and self._edit_before != self.draft:
-            self._undo.append(self._edit_before); self._undo=self._undo[-100:]; self._redo.clear()
-        self._edit_before=None
+        self._push_undo(self._edit_before)
+        self._edit_before = None
 
     def _undo_edit(self, redo: bool = False) -> None:
-        source, target = (self._redo,self._undo) if redo else (self._undo,self._redo)
-        if not source: self._say("Nothing to redo." if redo else "Nothing to undo."); return
-        target.append(self.draft); self.draft=source.pop(); self.selected=None
+        source, target = (self._redo, self._undo) if redo else (self._undo, self._redo)
+        if not source:
+            self._say("Nothing to redo." if redo else "Nothing to undo.")
+            return
+        target.append(self.draft)
+        if len(target) > 100:
+            del target[:-100]
+        self.draft = source.pop()
+        self._prune_selection()
         self._say("Redone." if redo else "Undone.")
+
+    def _prune_selection(self) -> None:
+        n_obs = len(self.draft.course.obstacles)
+        n_wps = len(self.draft.waypoints)
+        self.selected_items = {
+            item for item in self.selected_items
+            if (item[0] == "start")
+            or (item[0] == "shape" and item[1] is not None and 0 <= item[1] < n_obs)
+            or (item[0] == "waypoint" and item[1] is not None and 0 <= item[1] < n_wps)
+        }
+        if self._primary_selected not in self.selected_items:
+            self._primary_selected = next(iter(self.selected_items), None)
 
     def _confirm_replace(self) -> bool:
         if not self.dirty:
             return True
         try:
-            return messagebox.askyesnocancel("Discard map changes?", "The current map has unsaved changes. Discard them?", parent=self._root()) is True
+            return messagebox.askyesnocancel(
+                "Discard map changes?",
+                "The current map has unsaved changes. Discard them?",
+                parent=self._root(),
+            ) is True
         except Exception as exc:
             self._say(f"Could not confirm discard: {exc}", True)
             return False
@@ -106,6 +161,9 @@ class MapEditor:
         self.draft = definition
         self.saved_definition = definition
         self.selected = None
+        self._undo.clear()
+        self._redo.clear()
+        self._builtin_menu_open = False
         self.tool = "Select"
         self._say(f"Loaded {definition.name}.")
 
@@ -116,6 +174,11 @@ class MapEditor:
         w, h = self._course_size()
         return ((p[0] - self._canvas.x) * w / self._canvas.width,
                 (p[1] - self._canvas.y) * h / self._canvas.height)
+
+    def _clamped_point(self, p: tuple[float, float]) -> tuple[float, float]:
+        w, h = self._course_size()
+        wx, wy = self._point(p)
+        return (max(0.0, min(w, wx)), max(0.0, min(h, wy)))
 
     def _screen(self, p: tuple[float, float]) -> tuple[int, int]:
         w, h = self._course_size()
@@ -134,8 +197,28 @@ class MapEditor:
                 return ("waypoint", i)
         return None
 
+    def _items_in_marquee(self, screen_a: tuple[int, int], screen_b: tuple[int, int]) -> set[tuple[str, int | None]]:
+        wa = self._point(screen_a)
+        wb = self._point(screen_b)
+        min_x, max_x = min(wa[0], wb[0]), max(wa[0], wb[0])
+        min_y, max_y = min(wa[1], wb[1]), max(wa[1], wb[1])
+        found: set[tuple[str, int | None]] = set()
+        for index, (_, shape) in enumerate(self.draft.course.obstacles):
+            s_min_x, s_min_y, s_max_x, s_max_y = _shape_bounds(shape)
+            if not (s_max_x < min_x or s_min_x > max_x or s_max_y < min_y or s_min_y > max_y):
+                found.add(("shape", index))
+        for i, pt in enumerate(self.draft.waypoints):
+            if min_x <= pt[0] <= max_x and min_y <= pt[1] <= max_y:
+                found.add(("waypoint", i))
+        sx, sy = self.draft.start
+        if min_x <= sx <= max_x and min_y <= sy <= max_y:
+            found.add(("start", None))
+        return found
+
     def _new_shape(self, start: tuple[float, float], end: tuple[float, float]):
-        x1, y1 = start; x2, y2 = end
+        w, h = self._course_size()
+        x1, y1 = max(0.0, min(w, start[0])), max(0.0, min(h, start[1]))
+        x2, y2 = max(0.0, min(w, end[0])), max(0.0, min(h, end[1]))
         left, top = min(x1, x2), min(y1, y2)
         width, height = abs(x2 - x1), abs(y2 - y1)
         if width < 8 or height < 8:
@@ -154,18 +237,89 @@ class MapEditor:
         return None
 
     def _move_selected(self, dx: float, dy: float) -> None:
-        kind, index = self._drag_target or (None, None)
-        if kind == "shape" and index is not None:
-            obstacles = list(self.draft.course.obstacles)
-            label, shape = obstacles[index]
-            obstacles[index] = (label, _translate(shape, dx, dy))
-            self.draft = replace(self.draft, course=replace(self.draft.course, obstacles=tuple(obstacles)))
-        elif kind == "start":
-            self.draft = replace(self.draft, start=(self.draft.start[0] + dx, self.draft.start[1] + dy))
-        elif kind == "waypoint" and index is not None:
-            points = list(self.draft.waypoints)
-            points[index] = (points[index][0] + dx, points[index][1] + dy)
-            self.draft = replace(self.draft, waypoints=tuple(points))
+        items = self.selected_items or ({self._drag_target} if self._drag_target else set())
+        if not items or (dx == 0.0 and dy == 0.0):
+            return
+        w, h = self._course_size()
+        # Clamp group delta so every moved item stays inside the canvas.
+        min_dx, max_dx = -w, w
+        min_dy, max_dy = -h, h
+        for kind, index in items:
+            if kind == "shape" and index is not None and 0 <= index < len(self.draft.course.obstacles):
+                bx0, by0, bx1, by1 = _shape_bounds(self.draft.course.obstacles[index][1])
+                min_dx = max(min_dx, -bx0); max_dx = min(max_dx, w - bx1)
+                min_dy = max(min_dy, -by0); max_dy = min(max_dy, h - by1)
+            elif kind == "start":
+                sx, sy = self.draft.start
+                min_dx = max(min_dx, -sx); max_dx = min(max_dx, w - sx)
+                min_dy = max(min_dy, -sy); max_dy = min(max_dy, h - sy)
+            elif kind == "waypoint" and index is not None and 0 <= index < len(self.draft.waypoints):
+                wx, wy = self.draft.waypoints[index]
+                min_dx = max(min_dx, -wx); max_dx = min(max_dx, w - wx)
+                min_dy = max(min_dy, -wy); max_dy = min(max_dy, h - wy)
+        dx = max(min_dx, min(max_dx, dx))
+        dy = max(min_dy, min(max_dy, dy))
+        if dx == 0.0 and dy == 0.0:
+            return
+
+        obstacles = list(self.draft.course.obstacles)
+        obs_changed = False
+        points = list(self.draft.waypoints)
+        wps_changed = False
+        new_start = self.draft.start
+        start_changed = False
+        for kind, index in items:
+            if kind == "shape" and index is not None and 0 <= index < len(obstacles):
+                label, shape = obstacles[index]
+                obstacles[index] = (label, _translate(shape, dx, dy))
+                obs_changed = True
+            elif kind == "start":
+                new_start = (new_start[0] + dx, new_start[1] + dy)
+                start_changed = True
+            elif kind == "waypoint" and index is not None and 0 <= index < len(points):
+                points[index] = (points[index][0] + dx, points[index][1] + dy)
+                wps_changed = True
+        if obs_changed or wps_changed or start_changed:
+            course = replace(self.draft.course, obstacles=tuple(obstacles)) if obs_changed else self.draft.course
+            self.draft = replace(
+                self.draft,
+                course=course,
+                start=new_start if start_changed else self.draft.start,
+                waypoints=tuple(points) if wps_changed else self.draft.waypoints,
+            )
+
+    def _duplicate_selected(self) -> None:
+        shape_indices = sorted(idx for kind, idx in self.selected_items if kind == "shape" and idx is not None)
+        if not shape_indices:
+            self._say("Select one or more obstacles to duplicate.")
+            return
+        before = self.draft
+        w, h = self._course_size()
+        obstacles = list(self.draft.course.obstacles)
+        colors = list(self._colors())
+        new_selection: set[tuple[str, int | None]] = set()
+        for idx in shape_indices:
+            if idx >= len(before.course.obstacles):
+                continue
+            _, shape = before.course.obstacles[idx]
+            bx0, by0, bx1, by1 = _shape_bounds(shape)
+            dx = 20.0 if bx1 + 20.0 <= w else max(-bx0, w - bx1)
+            dy = 20.0 if by1 + 20.0 <= h else max(-by0, h - by1)
+            new_idx = len(obstacles)
+            obstacles.append((f"Obstacle {new_idx + 1}", _translate(shape, dx, dy)))
+            colors.append(colors[idx] if idx < len(colors) else None)
+            new_selection.add(("shape", new_idx))
+        if new_selection:
+            self.draft = replace(
+                self.draft,
+                course=replace(self.draft.course, obstacles=tuple(obstacles)),
+                obstacle_colors=tuple(colors) if any(c is not None for c in colors) else (),
+            )
+            self.selected_items = new_selection
+            self._primary_selected = max(new_selection, key=lambda item: item[1] or 0)
+            self._push_undo(before)
+            count = len(new_selection)
+            self._say(f"Duplicated {count} obstacle{'s' if count != 1 else ''}.")
 
     def draw(self, surface: pygame.Surface, content_rect: pygame.Rect, fonts: dict, mouse) -> None:
         surface.fill(BG, content_rect)
@@ -183,20 +337,22 @@ class MapEditor:
         tool_h, tool_gap = (24, 3) if tight else (29, 5)
         y = sidebar.y + 78
         _text(surface, "Tools", (sidebar.x + 16, y), small, MUTED); y += 22
-        gap = 4; tool_cols=5; bw = (sidebar.width - 32 - gap*(tool_cols-1)) // tool_cols
+        gap = 4; tool_cols = 5; bw = (sidebar.width - 32 - gap * (tool_cols - 1)) // tool_cols
         for i, tool in enumerate(self.TOOLS):
             rect = pygame.Rect(sidebar.x + 16 + (i % tool_cols) * (bw + gap), y + (i // tool_cols) * (tool_h + tool_gap), bw, tool_h)
             self._tool_buttons[tool] = rect
             if tool == self.tool or rect.collidepoint(mouse):
                 pygame.draw.rect(surface, (68, 54, 32) if tool == self.tool else HOVER, rect, border_radius=6)
-            ink=AMBER if tool==self.tool else TEXT
-            _draw_editor_icon(surface,tool,rect.center,ink)
-            if rect.collidepoint(mouse): self._tool_tip=(tool,mouse)
+            ink = AMBER if tool == self.tool else TEXT
+            _draw_editor_icon(surface, tool, rect.center, ink)
+            if rect.collidepoint(mouse):
+                self._tool_tip = (tool, mouse)
             if tool == "Fill":
-                swatch=pygame.Rect(rect.right-9,rect.y+3,6,6)
-                pygame.draw.rect(surface,self.PALETTE[self._fill_index],swatch,border_radius=2)
-                pygame.draw.rect(surface,EDGE,swatch,1,border_radius=2)
-            if self._focus == ("tool", tool): pygame.draw.rect(surface, TEXT, rect.inflate(4, 4), 1, border_radius=7)
+                swatch = pygame.Rect(rect.right - 9, rect.y + 3, 6, 6)
+                pygame.draw.rect(surface, self.PALETTE[self._fill_index], swatch, border_radius=2)
+                pygame.draw.rect(surface, EDGE, swatch, 1, border_radius=2)
+            if self._focus == ("tool", tool):
+                pygame.draw.rect(surface, TEXT, rect.inflate(4, 4), 1, border_radius=7)
         y += ((len(self.TOOLS) + 4) // 5) * (tool_h + tool_gap) + (8 if tight else 14)
         self._palette_buttons = {}
         _text(surface, "Fill", (sidebar.x + 16, y + 4), small, MUTED)
@@ -211,25 +367,48 @@ class MapEditor:
         action_h = 24 if tight else 29
         action_gap = 4 if tight else 6
         action_w = (sidebar.width - 32 - gap) // 2
+        shortcuts = {
+            "Undo": "Undo (Ctrl+Z)",
+            "Redo": "Redo (Ctrl+Y / Ctrl+Shift+Z)",
+            "Delete": "Delete selected (Del)",
+            "Save JSON": "Save JSON (Ctrl+S)",
+            "Load JSON": "Load JSON (Ctrl+O)",
+            "Built-in": "Choose a built-in map",
+        }
         for i, action in enumerate(self.ACTIONS):
             row, col = divmod(i, 2)
             rect = pygame.Rect(sidebar.x + 16 + col * (action_w + gap), y + row * (action_h + action_gap), action_w, action_h)
             self._buttons[action] = rect
-            icon_name={"Save JSON":"Save","Load JSON":"Load"}.get(action)
-            _button(surface, rect, "" if icon_name else action, font, action == "Use map", rect.collidepoint(mouse))
+            icon_name = {"Save JSON": "Save", "Load JSON": "Load"}.get(action)
+            enabled = True
+            if action == "Undo":
+                enabled = bool(self._undo)
+            elif action == "Redo":
+                enabled = bool(self._redo)
+            elif action == "Delete":
+                enabled = bool(self.selected_items)
+            active = action == "Use map" or (action == "Built-in" and self._builtin_menu_open)
+            _button(surface, rect, "" if icon_name else action, font, active, rect.collidepoint(mouse) and enabled, enabled=enabled)
             if icon_name:
-                _draw_editor_icon(surface,icon_name,rect.center,AMBER if action==self.tool else SECONDARY)
-                if rect.collidepoint(mouse): self._tool_tip=(action.replace(" JSON",""),mouse)
-            if self._focus == ("action", action): pygame.draw.rect(surface, TEXT, rect.inflate(4, 4), 1, border_radius=7)
-        y += ((len(self.ACTIONS)+1)//2)*(action_h+action_gap)
+                _draw_editor_icon(surface, icon_name, rect.center, AMBER if action == self.tool else SECONDARY)
+            if rect.collidepoint(mouse) and action in shortcuts:
+                self._tool_tip = (shortcuts[action], mouse)
+            if self._focus == ("action", action):
+                pygame.draw.rect(surface, TEXT, rect.inflate(4, 4), 1, border_radius=7)
+        y += ((len(self.ACTIONS) + 1) // 2) * (action_h + action_gap)
         self._focus_order = [("tool", k) for k in self.TOOLS] + [("action", k) for k in self.ACTIONS]
         if self._tool_tip is None and self._focus:
-            kind,key=self._focus; anchor=(self._tool_buttons if kind=="tool" else self._buttons).get(key)
-            if anchor: self._tool_tip=(key.replace(" JSON",""),(anchor.centerx,anchor.centery))
+            kind, key = self._focus
+            anchor = (self._tool_buttons if kind == "tool" else self._buttons).get(key)
+            if anchor:
+                self._tool_tip = (shortcuts.get(key, key.replace(" JSON", "")), (anchor.centerx, anchor.centery))
         status = self.message
         color = (224, 126, 116) if self.message_error else SECONDARY
-        _wrap_text(surface, status, pygame.Rect(sidebar.x + 16, min(y + 2, sidebar.bottom - 58), sidebar.width - 32, 48), small, color)
-        _text(surface, "Drag to draw or move  ·  Del removes selected", (sidebar.x + 16, sidebar.bottom - 26), small, MUTED)
+        _wrap_text(surface, status, pygame.Rect(sidebar.x + 16, min(y + 2, sidebar.bottom - 62), sidebar.width - 32, 42), small, color)
+        hint = (f"{len(self.selected_items)} selected · Drag/Arrows move · Del"
+                if len(self.selected_items) > 1
+                else "Ctrl/Shift+Click or drag box · Ctrl+Z/Y")
+        _text(surface, hint, (sidebar.x + 16, sidebar.bottom - 24), small, MUTED)
 
         # Fit the map's native dimensions into its available area without distortion.
         bounds = self.draft.course.bounds
@@ -241,6 +420,18 @@ class MapEditor:
         self._canvas = pygame.Rect(0, 0, cw, ch); self._canvas.center = (canvas_area.centerx, canvas_area.centery + 8)
         pygame.draw.rect(surface, (31, 31, 33), self._canvas, border_radius=4)
         _text(surface, "Course", (canvas_area.x + 8, canvas_area.y + 8), small, MUTED)
+        if self.draft.waypoints:
+            route_pts = (self.draft.start, *self.draft.waypoints)
+            route_dist = sum(hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route_pts, route_pts[1:]))
+            step_dist = AGENT_SPEED * FIXED_STEP
+            reach_dist = max(0.0, route_dist - max(0.0, PLATFORM_RADIUS - AGENT_RADIUS))
+            min_steps = ceil(reach_dist / step_dist) if reach_dist > 0.0 else 0
+            route_info = f"Min steps: {min_steps} ({round(route_dist)} px)"
+            info_color = SECONDARY
+        else:
+            route_info = "Min steps: —"
+            info_color = MUTED
+        _text(surface, route_info, (canvas_area.x + 76, canvas_area.y + 8), small, info_color)
         _text(surface, f"{int(self.draft.course.width)} × {int(self.draft.course.height)}", (canvas_area.right - 120, canvas_area.y + 8), small, MUTED)
         bx, by, bworld, hworld = bounds.x, bounds.y, bounds.width, bounds.height
         brect = self._world_rect((bx, by, bworld, hworld))
@@ -249,231 +440,513 @@ class MapEditor:
         if self.draft.waypoints:
             draw_goal_platform(surface, self._screen(self.draft.waypoints[-1]), self._canvas.width / self.draft.course.width)
         for index, (label, shape) in enumerate(self.draft.course.obstacles):
-            colors=self.draft.obstacle_colors
-            color = AMBER if self.selected == ("shape", index) else (colors[index] if index<len(colors) and colors[index] else OBSTACLE)
-            self._draw_shape(surface, shape, color)
+            colors = self.draft.obstacle_colors
+            is_sel = ("shape", index) in self.selected_items
+            base_color = colors[index] if index < len(colors) and colors[index] else OBSTACLE
+            color = AMBER if is_sel else base_color
+            self._draw_shape(surface, shape, color, selected=is_sel)
             pts = ((shape.cx, shape.cy),) if isinstance(shape, Circle) else shape_vertices(shape)
             if pts:
-                _text(surface, label, (self._screen(pts[0])[0] + 4, self._screen(pts[0])[1] + 3), small, SECONDARY)
+                _text(surface, label, (self._screen(pts[0])[0] + 4, self._screen(pts[0])[1] + 3), small, TEXT if is_sel else SECONDARY)
         route = (self.draft.start, *self.draft.waypoints)
         if len(route) > 1:
             pygame.draw.lines(surface, ROUTE, False, [self._screen(p) for p in route], 2)
-        label_stride=max(1,(len(self.draft.waypoints)+11)//12)
+        label_stride = max(1, (len(self.draft.waypoints) + 11) // 12)
         for i, point in enumerate(self.draft.waypoints):
-            p = self._screen(point); pygame.draw.circle(surface, AMBER, p, 6)
+            p = self._screen(point)
+            if ("waypoint", i) in self.selected_items:
+                pygame.draw.circle(surface, TEXT, p, 10, 2)
+            pygame.draw.circle(surface, AMBER, p, 6)
             pygame.draw.circle(surface, BG, p, 2)
-            if i == len(self.draft.waypoints)-1: label="G"
-            elif len(self.draft.waypoints)<=15 or (i+1)%label_stride==0: label=str(i+1)
-            else: label=""
-            if label: _text(surface,label,(p[0]+8,p[1]-9),small,TEXT)
+            if i == len(self.draft.waypoints) - 1:
+                label = "G"
+            elif len(self.draft.waypoints) <= 15 or (i + 1) % label_stride == 0:
+                label = str(i + 1)
+            else:
+                label = ""
+            if label:
+                _text(surface, label, (p[0] + 8, p[1] - 9), small, TEXT)
         p = self._screen(self.draft.start)
+        if ("start", None) in self.selected_items:
+            pygame.draw.circle(surface, AMBER, p, AGENT_RADIUS + 6, 2)
         pygame.draw.circle(surface, (113, 194, 145), p, AGENT_RADIUS + 2)
         pygame.draw.circle(surface, BG, p, 4)
         _text(surface, "S", (p[0] + 10, p[1] - 20), small, TEXT)
         if self._drag_start and self._drag_current and self.tool in ("Rectangle", "Circle", "Triangle", "Diamond"):
             shape = self._new_shape(self._point(self._drag_start), self._point(self._drag_current))
-            if shape: self._draw_shape(surface, shape, AMBER, preview=True)
-        if self.tool=="Free draw" and len(self._free_points)>1:
-            pygame.draw.lines(surface,AMBER,False,[self._screen(p) for p in self._free_points],2)
+            if shape:
+                self._draw_shape(surface, shape, AMBER, preview=True)
+        if self.tool == "Free draw" and len(self._free_points) > 1:
+            pygame.draw.lines(surface, AMBER, False, [self._screen(pt) for pt in self._free_points], 2)
+        if self._marquee_start and self._marquee_current:
+            mx1, my1 = self._marquee_start
+            mx2, my2 = self._marquee_current
+            mrect = pygame.Rect(min(mx1, mx2), min(my1, my2), abs(mx2 - mx1), abs(my2 - my1))
+            if mrect.width > 1 and mrect.height > 1:
+                overlay = pygame.Surface(mrect.size, pygame.SRCALPHA)
+                overlay.fill((245, 185, 66, 36))
+                surface.blit(overlay, mrect.topleft)
+                pygame.draw.rect(surface, AMBER, mrect, 1)
+        self._builtin_menu_rects = []
+        if self._builtin_menu_open and "Built-in" in self._buttons:
+            anchor = self._buttons["Built-in"]
+            maps = builtin_maps()
+            menu_w = 204
+            row_h = 26
+            menu_h = len(maps) * row_h + 8
+            menu_rect = pygame.Rect(anchor.right + 8, anchor.y, menu_w, menu_h)
+            menu_rect.clamp_ip(surface.get_rect().inflate(-8, -8))
+            pygame.draw.rect(surface, RAISED, menu_rect, border_radius=8)
+            pygame.draw.rect(surface, EDGE, menu_rect, 1, border_radius=8)
+            for idx, mdef in enumerate(maps):
+                item_rect = pygame.Rect(menu_rect.x + 4, menu_rect.y + 4 + idx * row_h, menu_w - 8, row_h - 2)
+                self._builtin_menu_rects.append((item_rect, mdef))
+                is_current = mdef.name == self.draft.name
+                hovered = item_rect.collidepoint(mouse)
+                if hovered or is_current:
+                    pygame.draw.rect(surface, (68, 54, 32) if is_current else HOVER, item_rect, border_radius=5)
+                _text(surface, mdef.name, (item_rect.x + 10, item_rect.y + 4), small, AMBER if is_current else TEXT)
         if self._tool_tip:
-            label,anchor=self._tool_tip
-            img=small.render(label,True,TEXT); tip=pygame.Rect(0,0,img.get_width()+12,img.get_height()+8)
-            tip.topleft=(anchor[0]+12,anchor[1]+10); tip.clamp_ip(surface.get_rect().inflate(-8,-8))
-            pygame.draw.rect(surface,RAISED,tip,border_radius=4); pygame.draw.rect(surface,EDGE,tip,1,border_radius=4)
-            surface.blit(img,(tip.x+6,tip.y+4))
-        self._tool_tip=None
+            label, anchor = self._tool_tip
+            img = small.render(label, True, TEXT)
+            tip = pygame.Rect(0, 0, img.get_width() + 12, img.get_height() + 8)
+            tip.topleft = (anchor[0] + 12, anchor[1] + 10)
+            tip.clamp_ip(surface.get_rect().inflate(-8, -8))
+            pygame.draw.rect(surface, RAISED, tip, border_radius=4)
+            pygame.draw.rect(surface, EDGE, tip, 1, border_radius=4)
+            surface.blit(img, (tip.x + 6, tip.y + 4))
+        self._tool_tip = None
 
     def _world_rect(self, values) -> pygame.Rect:
         x, y, w, h = values; cw, ch = self._course_size()
-        return pygame.Rect(round(self._canvas.x + x * self._canvas.width / cw), round(self._canvas.y + y * self._canvas.height / ch), max(1, round(w * self._canvas.width / cw)), max(1, round(h * self._canvas.height / ch)))
+        return pygame.Rect(
+            round(self._canvas.x + x * self._canvas.width / cw),
+            round(self._canvas.y + y * self._canvas.height / ch),
+            max(1, round(w * self._canvas.width / cw)),
+            max(1, round(h * self._canvas.height / ch)),
+        )
 
-    def _draw_shape(self, surface, shape, color, preview=False):
+    def _draw_shape(self, surface, shape, color, preview=False, selected=False):
         if isinstance(shape, Circle):
             center = self._screen((shape.cx, shape.cy))
             sx = shape.radius * self._canvas.width / self.draft.course.width
             sy = shape.radius * self._canvas.height / self.draft.course.height
             radius = max(1, round(min(sx, sy)))
             pygame.draw.circle(surface, color, center, radius, 2 if preview else 0)
-            if not preview: pygame.draw.circle(surface, color, center, radius, 2)
+            if not preview:
+                pygame.draw.circle(surface, TEXT if selected else color, center, radius, 2)
             return
         points = [self._screen(p) for p in shape_vertices(shape)]
-        if len(points) < 3: return
+        if len(points) < 3:
+            return
         pygame.draw.polygon(surface, color, points, 2 if preview else 0)
-        if not preview: pygame.draw.polygon(surface, color, points, 2)
+        if not preview:
+            pygame.draw.polygon(surface, TEXT if selected else color, points, 2)
 
     def handle_event(self, event, content_rect: pygame.Rect) -> str | None:
         if event.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL,
                           pygame.WINDOWLEAVE, pygame.WINDOWFOCUSLOST):
             self._focus = None
         if event.type == pygame.KEYDOWN:
-            if event.key==pygame.K_f:
-                self._fill_index=(self._fill_index+1)%len(self.PALETTE); self._say(f"Fill color {self._fill_index+1} selected."); return None
+            mods = getattr(event, "mod", 0)
+            ctrl = bool(mods & pygame.KMOD_CTRL)
+            shift = bool(mods & pygame.KMOD_SHIFT)
+            if ctrl and event.key == pygame.K_z:
+                self._undo_edit(redo=shift)
+                return None
+            if ctrl and event.key == pygame.K_y:
+                self._undo_edit(redo=True)
+                return None
+            if ctrl and event.key == pygame.K_a:
+                self.tool = "Select"
+                self.selected_items = {("shape", i) for i in range(len(self.draft.course.obstacles))}
+                self._primary_selected = ("shape", 0) if self.selected_items else None
+                self._say(f"Selected all {len(self.selected_items)} obstacles." if self.selected_items else "No obstacles to select.")
+                return None
+            if ctrl and event.key == pygame.K_d:
+                self._duplicate_selected()
+                return None
+            if ctrl and event.key == pygame.K_s:
+                self._save_dialog()
+                return None
+            if ctrl and event.key == pygame.K_o:
+                self._load_dialog()
+                return None
+            if event.key == pygame.K_f:
+                self._fill_index = (self._fill_index + 1) % len(self.PALETTE)
+                self._say(f"Fill color {self._fill_index + 1} selected.")
+                return None
             if event.key == pygame.K_TAB:
                 if not self._focus_order:
                     self._focus_order = [("tool", k) for k in self.TOOLS] + [("action", k) for k in self.ACTIONS]
                 index = self._focus_order.index(self._focus) if self._focus in self._focus_order else -1
-                self._focus = self._focus_order[(index + (-1 if getattr(event, "mod", 0) & pygame.KMOD_SHIFT else 1)) % len(self._focus_order)]
+                self._focus = self._focus_order[(index + (-1 if shift else 1)) % len(self._focus_order)]
                 return None
             if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and self._focus:
                 kind, key = self._focus
-                if kind == "tool": self.tool = key; self._say("Fill selected. Press F to change its color." if key=="Fill" else f"{key} tool selected.")
-                else: return self._action(key)
+                if kind == "tool":
+                    self.tool = key
+                    self._say("Fill selected. Press F to change its color." if key == "Fill" else f"{key} tool selected.")
+                else:
+                    return self._action(key)
                 return None
             if event.key == pygame.K_ESCAPE:
-                self._drag_start = self._drag_current = None; self._drag_target = None
+                if self._builtin_menu_open:
+                    self._builtin_menu_open = False
+                elif self._drag_start or self._marquee_start or self._free_points:
+                    self._drag_start = self._drag_origin = self._drag_current = None
+                    self._drag_target = None
+                    self._marquee_start = self._marquee_current = None
+                    self._free_points = []
+                    if self._edit_before is not None:
+                        self.draft = self._edit_before
+                        self._edit_before = None
+                elif self.selected_items:
+                    self.selected = None
+                    self._say("Selection cleared.")
                 return None
-            if getattr(event,"mod",0)&pygame.KMOD_CTRL and event.key==pygame.K_z: self._undo_edit(); return None
-            if getattr(event,"mod",0)&pygame.KMOD_CTRL and event.key==pygame.K_y: self._undo_edit(True); return None
-            if event.key == pygame.K_DELETE or event.key == pygame.K_BACKSPACE:
-                before=self.draft; self._delete_selected()
-                if before!=self.draft: self._undo.append(before); self._redo.clear()
+            if event.key in (pygame.K_DELETE, pygame.K_BACKSPACE):
+                before = self.draft
+                self._delete_selected()
+                self._push_undo(before)
                 return None
-            mods = getattr(event, "mod", 0)
-            if mods & pygame.KMOD_CTRL and event.key == pygame.K_s: self._save_dialog()
-            elif mods & pygame.KMOD_CTRL and event.key == pygame.K_o: self._load_dialog()
+            if event.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN) and self.selected_items:
+                step = 10.0 if shift else 2.0
+                dx = -step if event.key == pygame.K_LEFT else step if event.key == pygame.K_RIGHT else 0.0
+                dy = -step if event.key == pygame.K_UP else step if event.key == pygame.K_DOWN else 0.0
+                before = self.draft
+                self._move_selected(dx, dy)
+                self._push_undo(before)
+                return None
             return None
+
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             pos = event.pos
+            if self._builtin_menu_open:
+                for rect, mdef in self._builtin_menu_rects:
+                    if rect.collidepoint(pos):
+                        self._builtin_menu_open = False
+                        if self._confirm_replace():
+                            self._replace(mdef)
+                        return None
+                self._builtin_menu_open = False
+                if "Built-in" in self._buttons and self._buttons["Built-in"].collidepoint(pos):
+                    return None
             for index, rect in self._palette_buttons.items():
                 if rect.collidepoint(pos):
                     self._fill_index = index
-                    self.tool = "Fill"
-                    self._say("Click an obstacle to apply this fill color")
+                    selected_shapes = [idx for kind, idx in self.selected_items if kind == "shape" and idx is not None]
+                    if selected_shapes:
+                        before = self.draft
+                        colors = list(self._colors())
+                        for idx in selected_shapes:
+                            if idx < len(colors):
+                                colors[idx] = self.PALETTE[index]
+                        self.draft = replace(self.draft, obstacle_colors=tuple(colors))
+                        self._push_undo(before)
+                        self._say(f"Applied fill color {index + 1} to {len(selected_shapes)} obstacle{'s' if len(selected_shapes) != 1 else ''}.")
+                    else:
+                        self.tool = "Fill"
+                        self._say("Click an obstacle to apply this fill color")
                     return None
             for tool, rect in self._tool_buttons.items():
-                if rect.collidepoint(pos): self.tool = tool; self._say("Fill selected. Press F to change its color." if tool=="Fill" else f"{tool} tool selected."); return None
+                if rect.collidepoint(pos):
+                    self.tool = tool
+                    self._say("Fill selected. Press F to change its color." if tool == "Fill" else f"{tool} tool selected.")
+                    return None
             for action, rect in self._buttons.items():
-                if rect.collidepoint(pos): return self._action(action)
+                if rect.collidepoint(pos):
+                    return self._action(action)
             if self._canvas.collidepoint(pos):
-                self._edit_before=self.draft
-                world = self._point(pos)
+                mods = pygame.key.get_mods()
+                multi = bool(mods & (pygame.KMOD_CTRL | pygame.KMOD_SHIFT))
+                world = self._clamped_point(pos)
                 if self.tool == "Select":
-                    self._drag_target = self._shape_at(world); self.selected = self._drag_target
-                    if self._drag_target: self._drag_start = self._drag_current = pos
+                    hit = self._shape_at(world)
+                    self._pending_narrow = None
+                    self._drag_moved = False
+                    if hit is not None:
+                        if multi:
+                            if hit in self.selected_items:
+                                self.selected_items.remove(hit)
+                                if self._primary_selected == hit:
+                                    self._primary_selected = next(iter(self.selected_items), None)
+                            else:
+                                self.selected_items.add(hit)
+                                self._primary_selected = hit
+                            self._say(f"{len(self.selected_items)} selected." if self.selected_items else "Selection cleared.")
+                            self._drag_target = None
+                        else:
+                            if hit in self.selected_items and len(self.selected_items) > 1:
+                                self._pending_narrow = hit
+                                self._primary_selected = hit
+                            else:
+                                self.selected = hit
+                            self._edit_before = self.draft
+                            self._drag_target = hit
+                            self._drag_start = self._drag_origin = self._drag_current = pos
+                    else:
+                        self._marquee_start = self._marquee_current = pos
+                        self._marquee_additive = multi
+                        if not multi:
+                            self.selected = None
                 elif self.tool in ("Rectangle", "Circle", "Triangle", "Diamond"):
+                    self._edit_before = self.draft
                     self._drag_start = self._drag_current = pos
-                elif self.tool == "Free draw": self._drag_start=self._drag_current=pos; self._free_points=[world]
-                elif self.tool == "Fill": self._paint_at(world); self._remember_edit()
-                elif self.tool == "Start": self.draft = replace(self.draft, start=world); self._say("Start point placed.")
-                elif self.tool == "Goal": self._place_goal(world)
-                elif self.tool == "Waypoint": self._place_waypoint(world)
+                elif self.tool == "Free draw":
+                    self._edit_before = self.draft
+                    self._drag_start = self._drag_current = pos
+                    self._free_points = [world]
+                elif self.tool == "Fill":
+                    before = self.draft
+                    self._paint_at(world)
+                    self._push_undo(before)
+                elif self.tool == "Start":
+                    before = self.draft
+                    self.draft = replace(self.draft, start=world)
+                    self._push_undo(before)
+                    self._say("Start point placed.")
+                elif self.tool == "Goal":
+                    before = self.draft
+                    self._place_goal(world)
+                    self._push_undo(before)
+                elif self.tool == "Waypoint":
+                    before = self.draft
+                    self._place_waypoint(world)
+                    self._push_undo(before)
             return None
+
         if event.type == pygame.MOUSEMOTION:
-            if self._drag_start: self._drag_current = event.pos
-            if self.tool=="Free draw" and self._drag_start and self._canvas.collidepoint(event.pos):
-                p=self._point(event.pos)
-                if not self._free_points or hypot(p[0]-self._free_points[-1][0],p[1]-self._free_points[-1][1])>=5: self._free_points.append(p)
+            if self._marquee_start is not None:
+                self._marquee_current = event.pos
+                return None
+            if self._drag_start:
+                self._drag_current = event.pos
+            if self.tool == "Free draw" and self._drag_start:
+                p = self._clamped_point(event.pos)
+                if not self._free_points or hypot(p[0] - self._free_points[-1][0], p[1] - self._free_points[-1][1]) >= 5:
+                    self._free_points.append(p)
             if self._drag_target and self._drag_start and self.tool == "Select":
-                a = self._point(self._drag_start); b = self._point(event.pos); self._move_selected(b[0]-a[0], b[1]-a[1]); self._drag_start = event.pos
+                if self._drag_origin and hypot(event.pos[0] - self._drag_origin[0], event.pos[1] - self._drag_origin[1]) >= 3:
+                    self._drag_moved = True
+                    self._pending_narrow = None
+                a = self._point(self._drag_start)
+                b = self._point(event.pos)
+                self._move_selected(b[0] - a[0], b[1] - a[1])
+                self._drag_start = event.pos
+
         if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-            if self._drag_start and self.tool == "Free draw" and self._canvas.collidepoint(event.pos):
-                p=self._point(event.pos)
-                if not self._free_points or hypot(p[0]-self._free_points[-1][0],p[1]-self._free_points[-1][1])>=2: self._free_points.append(p)
-                if len(self._free_points)>=3:
-                    obstacles=self.draft.course.obstacles; index=len(obstacles); colors=self._colors()
-                    self.draft=replace(self.draft,course=replace(self.draft.course,obstacles=(*obstacles,(f"Obstacle {index+1}",Polygon(tuple(self._free_points))))),obstacle_colors=(*colors,self.PALETTE[self._fill_index]))
-                    self.selected=("shape",index); self._say("Freehand obstacle added.")
-            elif self._drag_start and self.tool in ("Rectangle", "Circle", "Triangle", "Diamond") and self._canvas.collidepoint(event.pos):
-                shape = self._new_shape(self._point(self._drag_start), self._point(event.pos))
+            if self._marquee_start is not None:
+                end_pos = self._marquee_current or event.pos
+                if hypot(end_pos[0] - self._marquee_start[0], end_pos[1] - self._marquee_start[1]) >= 4:
+                    picked = self._items_in_marquee(self._marquee_start, end_pos)
+                    if self._marquee_additive:
+                        self.selected_items |= picked
+                    else:
+                        self.selected_items = picked
+                    self._primary_selected = next(iter(self.selected_items), None)
+                    self._say(f"Selected {len(self.selected_items)} item{'s' if len(self.selected_items) != 1 else ''}." if self.selected_items else "No items in selection box.")
+                self._marquee_start = self._marquee_current = None
+                self._marquee_additive = False
+                return None
+            if self._pending_narrow is not None and not self._drag_moved:
+                self.selected = self._pending_narrow
+            self._pending_narrow = None
+            self._drag_moved = False
+
+            if self._drag_start and self.tool == "Free draw":
+                p = self._clamped_point(event.pos)
+                if not self._free_points or hypot(p[0] - self._free_points[-1][0], p[1] - self._free_points[-1][1]) >= 2:
+                    self._free_points.append(p)
+                w, h = self._course_size()
+                simplified = _simplify_freeform_polygon(self._free_points, w, h, MAX_POLYGON_VERTICES)
+                if simplified is not None:
+                    obstacles = self.draft.course.obstacles
+                    index = len(obstacles)
+                    colors = self._colors()
+                    self.draft = replace(
+                        self.draft,
+                        course=replace(self.draft.course, obstacles=(*obstacles, (f"Obstacle {index + 1}", Polygon(simplified)))),
+                        obstacle_colors=(*colors, self.PALETTE[self._fill_index]),
+                    )
+                    self.selected = ("shape", index)
+                    self._say(f"Freehand obstacle added ({len(simplified)} vertices).")
+                elif len(self._free_points) >= 2:
+                    self._say("Freehand shape was too small or thin; draw a wider loop.", True)
+            elif self._drag_start and self.tool in ("Rectangle", "Circle", "Triangle", "Diamond"):
+                shape = self._new_shape(self._clamped_point(self._drag_start), self._clamped_point(event.pos))
                 if shape:
                     obstacles = self.draft.course.obstacles
                     label = f"Obstacle {len(obstacles) + 1}"
-                    colors=self._colors()
-                    self.draft = replace(self.draft, course=replace(self.draft.course, obstacles=(*obstacles, (label, shape))))
+                    colors = self._colors()
+                    self.draft = replace(
+                        self.draft,
+                        course=replace(self.draft.course, obstacles=(*obstacles, (label, shape))),
+                        obstacle_colors=(*colors, self.PALETTE[self._fill_index]),
+                    )
                     self.selected = ("shape", len(obstacles))
                     self._say(f"{self.tool} added.")
-                    self.draft=replace(self.draft,obstacle_colors=(*colors,self.PALETTE[self._fill_index]))
-            self._drag_start = self._drag_current = None; self._drag_target = None; self._free_points=[]; self._remember_edit()
+            self._drag_start = self._drag_origin = self._drag_current = None
+            self._drag_target = None
+            self._free_points = []
+            self._remember_edit()
         return None
 
     def _place_goal(self, point):
         points = list(self.draft.waypoints)
-        if points: points[-1] = point
-        else: points.append(point)
-        self.draft = replace(self.draft, waypoints=tuple(points)); self._say("Goal placed.")
+        if points:
+            points[-1] = point
+        else:
+            points.append(point)
+        self.draft = replace(self.draft, waypoints=tuple(points))
+        self._say("Goal placed.")
 
     def _colors(self):
         return self.draft.obstacle_colors or tuple(None for _ in self.draft.course.obstacles)
 
     def _paint_at(self, point):
-        target=self._shape_at(point)
-        if not target or target[0]!="shape": self._say("Choose an obstacle to fill."); return
-        colors=list(self._colors()); colors[target[1]]=self.PALETTE[self._fill_index]
-        self.draft=replace(self.draft,obstacle_colors=tuple(colors)); self.selected=target
-        self._say(f"Fill color {self._fill_index+1} applied. Press F to change color.")
+        target = self._shape_at(point)
+        if not target or target[0] != "shape":
+            self._say("Choose an obstacle to fill.")
+            return
+        colors = list(self._colors())
+        if target in self.selected_items and len(self.selected_items) > 1:
+            indices = [idx for kind, idx in self.selected_items if kind == "shape" and idx is not None and idx < len(colors)]
+            for idx in indices:
+                colors[idx] = self.PALETTE[self._fill_index]
+            self.draft = replace(self.draft, obstacle_colors=tuple(colors))
+            self._say(f"Fill color {self._fill_index + 1} applied to {len(indices)} obstacles.")
+        else:
+            colors[target[1]] = self.PALETTE[self._fill_index]
+            self.draft = replace(self.draft, obstacle_colors=tuple(colors))
+            self.selected = target
+            self._say(f"Fill color {self._fill_index + 1} applied. Press F to change color.")
 
     def _place_waypoint(self, point):
         points = list(self.draft.waypoints)
-        if points: points.insert(len(points) - 1, point)
-        else: points.append(point)
-        self.draft = replace(self.draft, waypoints=tuple(points)); self._say("Waypoint added before the goal.")
+        if points:
+            points.insert(len(points) - 1, point)
+        else:
+            points.append(point)
+        self.draft = replace(self.draft, waypoints=tuple(points))
+        self._say("Waypoint added before the goal.")
 
     def _delete_selected(self):
-        kind, index = self.selected if isinstance(self.selected, tuple) else (None, None)
-        if kind == "shape" and index is not None:
-            obstacles = list(self.draft.course.obstacles)
-            colors=list(self._colors())
-            if index < len(obstacles):
+        if not self.selected_items:
+            self._say("Select an obstacle or route point first.")
+            return
+        shape_indices = sorted({idx for kind, idx in self.selected_items if kind == "shape" and idx is not None}, reverse=True)
+        wp_indices = sorted({idx for kind, idx in self.selected_items if kind == "waypoint" and idx is not None}, reverse=True)
+        has_start = ("start", None) in self.selected_items
+        if not shape_indices and not wp_indices:
+            if has_start:
+                self._say("The start point cannot be deleted; move it instead.", True)
+            self.selected = None
+            return
+        obstacles = list(self.draft.course.obstacles)
+        colors = list(self._colors())
+        removed_shapes = 0
+        for index in shape_indices:
+            if 0 <= index < len(obstacles):
                 obstacles.pop(index)
-                if index<len(colors): colors.pop(index)
-            self.draft = replace(self.draft, course=replace(self.draft.course, obstacles=tuple(obstacles)),obstacle_colors=tuple(colors) if any(c is not None for c in colors) else ())
-            self._say("Obstacle deleted.")
-        elif kind == "waypoint" and index is not None:
-            points = list(self.draft.waypoints)
-            if index < len(points): points.pop(index)
-            self.draft = replace(self.draft, waypoints=tuple(points)); self._say("Route point deleted.")
-        elif kind == "start": self._say("The start point cannot be deleted; move it instead.", True)
-        else: self._say("Select an obstacle or route point first.")
+                if index < len(colors):
+                    colors.pop(index)
+                removed_shapes += 1
+        points = list(self.draft.waypoints)
+        removed_wps = 0
+        for index in wp_indices:
+            if 0 <= index < len(points):
+                points.pop(index)
+                removed_wps += 1
+        self.draft = replace(
+            self.draft,
+            course=replace(self.draft.course, obstacles=tuple(obstacles)),
+            obstacle_colors=tuple(colors) if any(c is not None for c in colors) else (),
+            waypoints=tuple(points),
+        )
         self.selected = None
+        parts = []
+        if removed_shapes:
+            parts.append(f"{removed_shapes} obstacle{'s' if removed_shapes != 1 else ''}")
+        if removed_wps:
+            parts.append(f"{removed_wps} route point{'s' if removed_wps != 1 else ''}")
+        self._say("Deleted " + " and ".join(parts) + ".")
 
     def _action(self, action: str):
-        before=self.draft
-        if action=="Undo": self._undo_edit(); return None
-        if action=="Redo": self._undo_edit(True); return None
-        if action=="Auto route":
-            try:
-                route=auto_route(self.draft)
-                self.draft=replace(self.draft,waypoints=route); self._say(f"Route placed with {len(route)} points.")
-            except (ValueError,IndexError) as exc: self._say(str(exc),True)
-            if before!=self.draft: self._undo.append(before); self._redo.clear()
+        before = self.draft
+        if action == "Undo":
+            self._undo_edit()
             return None
-        if action == "Delete": self._delete_selected()
+        if action == "Redo":
+            self._undo_edit(True)
+            return None
+        if action == "Auto route":
+            try:
+                route = auto_route(self.draft)
+                self.draft = replace(self.draft, waypoints=route)
+                self._say(f"Route placed with {len(route)} points.")
+            except (ValueError, IndexError) as exc:
+                self._say(str(exc), True)
+            self._push_undo(before)
+            return None
+        if action == "Delete":
+            self._delete_selected()
         elif action == "Clear route":
-            self.draft = replace(self.draft, waypoints=()); self.selected = None; self._say("Route cleared. Add a goal before using this map.")
+            self.draft = replace(self.draft, waypoints=())
+            self._prune_selection()
+            self._say("Route cleared. Add a goal before using this map.")
         elif action == "New blank":
             if self._confirm_replace():
-                base = default_map(); empty = replace(base, name="Untitled map", course=replace(base.course, obstacles=()), waypoints=())
-                self._replace(empty); self.saved_definition = empty
+                base = default_map()
+                empty = replace(base, name="Untitled map", course=replace(base.course, obstacles=()), waypoints=(), obstacle_colors=())
+                self._replace(empty)
+                self.saved_definition = empty
+            return None
         elif action == "Built-in":
-            if self._confirm_replace(): self._replace(default_map())
-        elif action == "Load JSON": self._load_dialog()
-        elif action == "Save JSON": self._save_dialog()
+            self._builtin_menu_open = not self._builtin_menu_open
+            return None
+        elif action == "Load JSON":
+            self._load_dialog()
+            return None
+        elif action == "Save JSON":
+            self._save_dialog()
+            return None
         elif action == "Use map":
             try:
                 self.draft = self._validate_draft()
                 return "apply"
-            except Exception as exc: self._say(str(exc), True)
-        if before!=self.draft: self._undo.append(before); self._redo.clear()
+            except Exception as exc:
+                self._say(str(exc), True)
+            return None
+        self._push_undo(before)
         return None
 
     def _load_dialog(self):
-        if not self._confirm_replace(): return
+        if not self._confirm_replace():
+            return
         try:
             path = filedialog.askopenfilename(parent=self._root(), title="Open map", filetypes=(("JSON maps", "*.json"), ("All files", "*.*")))
-            if not path: self._say("Open cancelled."); return
+            if not path:
+                self._say("Open cancelled.")
+                return
             definition = load_map(path)
             self._replace(definition)
-        except Exception as exc: self._say(f"Could not load map: {exc}", True)
+        except Exception as exc:
+            self._say(f"Could not load map: {exc}", True)
 
     def _save_dialog(self):
         try:
             valid = self._validate_draft()
             path = filedialog.asksaveasfilename(parent=self._root(), title="Save map as", defaultextension=".json", filetypes=(("JSON maps", "*.json"), ("All files", "*.*")))
-            if not path: self._say("Save cancelled."); return
+            if not path:
+                self._say("Save cancelled.")
+                return
             save_map(valid, path)
-            self.draft = valid; self.saved_definition = valid
+            self.draft = valid
+            self.saved_definition = valid
             self._say(f"Saved {Path(path).name}.")
-        except Exception as exc: self._say(f"Could not save map: {exc}", True)
+        except Exception as exc:
+            self._say(f"Could not save map: {exc}", True)
 
     def _validate_draft(self) -> MapDefinition:
         if not self.draft.waypoints:
@@ -481,56 +954,142 @@ class MapEditor:
         return validate_map(self.draft)
 
 
+def _shape_bounds(shape) -> tuple[float, float, float, float]:
+    if isinstance(shape, Rect):
+        return (shape.left, shape.top, shape.right, shape.bottom)
+    if isinstance(shape, Circle):
+        return (shape.cx - shape.radius, shape.cy - shape.radius, shape.cx + shape.radius, shape.cy + shape.radius)
+    xs = [p[0] for p in shape.vertices]
+    ys = [p[1] for p in shape.vertices]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
 def _translate(shape, dx, dy):
-    if isinstance(shape, Rect): return Rect(shape.x + dx, shape.y + dy, shape.width, shape.height)
-    if isinstance(shape, Circle): return Circle(shape.cx + dx, shape.cy + dy, shape.radius)
+    if isinstance(shape, Rect):
+        return Rect(shape.x + dx, shape.y + dy, shape.width, shape.height)
+    if isinstance(shape, Circle):
+        return Circle(shape.cx + dx, shape.cy + dy, shape.radius)
     return Polygon(tuple((x + dx, y + dy) for x, y in shape.vertices))
+
+
+def _perp_dist(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = hypot(dx, dy)
+    if length < 1e-9:
+        return hypot(p[0] - a[0], p[1] - a[1])
+    return abs(dy * p[0] - dx * p[1] + b[0] * a[1] - b[1] * a[0]) / length
+
+
+def _rdp(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(pts) <= 2:
+        return pts
+    max_d = -1.0
+    max_i = 0
+    a, b = pts[0], pts[-1]
+    for i in range(1, len(pts) - 1):
+        d = _perp_dist(pts[i], a, b)
+        if d > max_d:
+            max_d = d
+            max_i = i
+    if max_d > eps:
+        left = _rdp(pts[:max_i + 1], eps)
+        right = _rdp(pts[max_i:], eps)
+        return left[:-1] + right
+    return [a, b]
+
+
+def _simplify_freeform_polygon(
+    points: list[tuple[float, float]],
+    width: float,
+    height: float,
+    max_vertices: int = MAX_POLYGON_VERTICES,
+) -> tuple[tuple[float, float], ...] | None:
+    """Clamp and simplify a freehand stroke to a valid saveable polygon (3..max_vertices)."""
+    cleaned: list[tuple[float, float]] = []
+    for x, y in points:
+        pt = (max(0.0, min(width, float(x))), max(0.0, min(height, float(y))))
+        if not cleaned or hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) >= 0.5:
+            cleaned.append(pt)
+    if len(cleaned) >= 2 and hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) < 0.5:
+        cleaned.pop()
+    if len(cleaned) < 3:
+        return None
+    if len(cleaned) > max_vertices:
+        # Close loop for RDP simplification, then drop closing duplicate.
+        closed = cleaned + [cleaned[0]]
+        lo, hi = 0.5, max(width, height)
+        best = cleaned
+        for _ in range(18):
+            mid = (lo + hi) * 0.5
+            cand = _rdp(closed, mid)[:-1]
+            if len(cand) <= max_vertices:
+                best = cand
+                hi = mid
+            else:
+                lo = mid
+        cleaned = best
+        if len(cleaned) > max_vertices:
+            step = len(cleaned) / max_vertices
+            cleaned = [cleaned[int(i * step)] for i in range(max_vertices)]
+    if len(cleaned) < 3:
+        return None
+    area2 = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(cleaned, cleaned[1:] + cleaned[:1])))
+    if area2 < 2.0:
+        return None
+    return tuple(cleaned)
 
 
 def _inside_polygon(point, vertices):
     x, y = point; inside = False
     for i, (xi, yi) in enumerate(vertices):
         xj, yj = vertices[i - 1]
-        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi: inside = not inside
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            inside = not inside
     return inside
 
 
 def _draw_editor_icon(surface, name, center, color):
     """Small one-weight vector glyphs keep compact editor controls legible."""
-    x,y=center; w=2
+    x, y = center; w = 2
     if name in ("Select",):
-        pygame.draw.lines(surface,color,True,((x-5,y-7),(x+5,y),(x,y+1),(x-1,y+6),(x-5,y-7)),w)
-    elif name in ("Rectangle",): pygame.draw.rect(surface,color,pygame.Rect(x-6,y-5,12,10),w,border_radius=1)
-    elif name in ("Circle",): pygame.draw.circle(surface,color,(x,y),5,w)
-    elif name in ("Triangle",): pygame.draw.polygon(surface,color,((x,y-6),(x+6,y+5),(x-6,y+5)),w)
-    elif name in ("Diamond",): pygame.draw.polygon(surface,color,((x,y-6),(x+6,y),(x,y+6),(x-6,y)),w)
-    elif name in ("Free draw",): pygame.draw.lines(surface,color,False,((x-6,y+4),(x-3,y-2),(x,y+2),(x+4,y-5),(x+6,y-3)),w)
+        pygame.draw.lines(surface, color, True, ((x - 5, y - 7), (x + 5, y), (x, y + 1), (x - 1, y + 6), (x - 5, y - 7)), w)
+    elif name in ("Rectangle",): pygame.draw.rect(surface, color, pygame.Rect(x - 6, y - 5, 12, 10), w, border_radius=1)
+    elif name in ("Circle",): pygame.draw.circle(surface, color, (x, y), 5, w)
+    elif name in ("Triangle",): pygame.draw.polygon(surface, color, ((x, y - 6), (x + 6, y + 5), (x - 6, y + 5)), w)
+    elif name in ("Diamond",): pygame.draw.polygon(surface, color, ((x, y - 6), (x + 6, y), (x, y + 6), (x - 6, y)), w)
+    elif name in ("Free draw",): pygame.draw.lines(surface, color, False, ((x - 6, y + 4), (x - 3, y - 2), (x, y + 2), (x + 4, y - 5), (x + 6, y - 3)), w)
     elif name in ("Fill",):
-        pygame.draw.polygon(surface,color,((x-5,y-3),(x+2,y-6),(x+6,y+1),(x-1,y+6),(x-5,y+2)),w)
-        pygame.draw.line(surface,color,(x-3,y+2),(x+3,y-2),1)
+        pygame.draw.polygon(surface, color, ((x - 5, y - 3), (x + 2, y - 6), (x + 6, y + 1), (x - 1, y + 6), (x - 5, y + 2)), w)
+        pygame.draw.line(surface, color, (x - 3, y + 2), (x + 3, y - 2), 1)
     elif name in ("Start",):
-        pygame.draw.line(surface,color,(x-4,y-6),(x-4,y+6),w); pygame.draw.lines(surface,color,False,((x-3,y-5),(x+5,y-3),(x-3,y),(x-3,y-5)),w)
-    elif name in ("Goal",): pygame.draw.circle(surface,color,(x,y),6,w); pygame.draw.circle(surface,color,(x,y),2,1)
+        pygame.draw.line(surface, color, (x - 4, y - 6), (x - 4, y + 6), w)
+        pygame.draw.lines(surface, color, False, ((x - 3, y - 5), (x + 5, y - 3), (x - 3, y), (x - 3, y - 5)), w)
+    elif name in ("Goal",):
+        pygame.draw.circle(surface, color, (x, y), 6, w)
+        pygame.draw.circle(surface, color, (x, y), 2, 1)
     elif name in ("Waypoint",):
-        pygame.draw.lines(surface,color,False,((x-6,y+4),(x,y-3),(x+6,y+3)),1)
-        for px,py in ((x-6,y+4),(x,y-3),(x+6,y+3)): pygame.draw.circle(surface,color,(px,py),2)
-    elif name=="Save":
-        pygame.draw.rect(surface,color,pygame.Rect(x-6,y-6,12,12),w,border_radius=2)
-        pygame.draw.rect(surface,color,pygame.Rect(x-3,y+2,6,3),1)
-    elif name=="Load":
-        pygame.draw.lines(surface,color,False,((x-6,y-2),(x-6,y+5),(x+6,y+5),(x+6,y-2),(x+1,y-2),(x-1,y-5),(x-5,y-5)),w)
-        pygame.draw.line(surface,color,(x,y-4),(x,y+2),w); pygame.draw.lines(surface,color,False,((x-3,y-1),(x,y+2),(x+3,y-1)),w)
+        pygame.draw.lines(surface, color, False, ((x - 6, y + 4), (x, y - 3), (x + 6, y + 3)), 1)
+        for px, py in ((x - 6, y + 4), (x, y - 3), (x + 6, y + 3)):
+            pygame.draw.circle(surface, color, (px, py), 2)
+    elif name == "Save":
+        pygame.draw.rect(surface, color, pygame.Rect(x - 6, y - 6, 12, 12), w, border_radius=2)
+        pygame.draw.rect(surface, color, pygame.Rect(x - 3, y + 2, 6, 3), 1)
+    elif name == "Load":
+        pygame.draw.lines(surface, color, False, ((x - 6, y - 2), (x - 6, y + 5), (x + 6, y + 5), (x + 6, y - 2), (x + 1, y - 2), (x - 1, y - 5), (x - 5, y - 5)), w)
+        pygame.draw.line(surface, color, (x, y - 4), (x, y + 2), w)
+        pygame.draw.lines(surface, color, False, ((x - 3, y - 1), (x, y + 2), (x + 3, y - 1)), w)
 
 
 def _text(surface, value, pos, font, color):
     surface.blit(font.render(value, True, color), pos)
 
 
-def _button(surface, rect, label, font, active=False, hover=False):
-    fill = (68, 54, 32) if active else HOVER if hover else RAISED
+def _button(surface, rect, label, font, active=False, hover=False, *, enabled=True):
+    fill = (68, 54, 32) if active else (HOVER if hover else RAISED)
     pygame.draw.rect(surface, fill, rect, border_radius=6)
     pygame.draw.rect(surface, AMBER if active else EDGE, rect, 1, border_radius=6)
-    image = font.render(label, True, AMBER if active else TEXT)
+    text_color = MUTED if not enabled else (AMBER if active else TEXT)
+    image = font.render(label, True, text_color)
     surface.blit(image, image.get_rect(center=rect.center))
 
 
@@ -538,7 +1097,12 @@ def _wrap_text(surface, text, rect, font, color):
     words = text.split(); lines = []; current = ""
     for word in words:
         candidate = f"{current} {word}".strip()
-        if font.size(candidate)[0] > rect.width and current: lines.append(current); current = word
-        else: current = candidate
-    if current: lines.append(current)
-    for i, line in enumerate(lines[:3]): _text(surface, line, (rect.x, rect.y + i * (font.get_height() + 2)), font, color)
+        if font.size(candidate)[0] > rect.width and current:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    for i, line in enumerate(lines[:3]):
+        _text(surface, line, (rect.x, rect.y + i * (font.get_height() + 2)), font, color)

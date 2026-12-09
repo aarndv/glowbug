@@ -35,6 +35,7 @@ V6_SUCCESS_BASE = LEGACY_SUCCESS_BASE
 V6_SUCCESS_SPEED_WEIGHT = LEGACY_SUCCESS_SPEED_WEIGHT
 V7_OVERLAP_WEIGHT = 500.0
 V7_EXPLORATION_WEIGHT = 0.1
+GEODESIC_PROGRESS_WEIGHT = 400.0
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,7 @@ def _v4(episode: Episode) -> float:
     return max(0.0, episode.progress * 1000.0 - penalty)
 
 
-def fitness_breakdown(episode: Episode, version: str = FITNESS_VERSION) -> FitnessBreakdown:
+def fitness_breakdown(episode: Episode, version: str = FITNESS_VERSION, *, geodesic_shaping: bool = False) -> FitnessBreakdown:
     if version not in SUPPORTED_FITNESS_VERSIONS:
         raise ValueError(f"Unsupported fitness version: {version}")
     if version == LEGACY_FITNESS_VERSION:
@@ -134,12 +135,13 @@ def fitness_breakdown(episode: Episode, version: str = FITNESS_VERSION) -> Fitne
     if version == FITNESS_VERSION:
         overlap = max(0.0, min(1.0, getattr(episode, "peak_goal_overlap", 0.0)))
         reward = V7_OVERLAP_WEIGHT * overlap
-        return FitnessBreakdown(total * V7_EXPLORATION_WEIGHT + reward, unique_cells, coverage,
+        geo_bonus = GEODESIC_PROGRESS_WEIGHT * max(0.0, min(1.0, getattr(episode, "peak_goal_progress", 0.0))) if geodesic_shaping else 0.0
+        return FitnessBreakdown(total * V7_EXPLORATION_WEIGHT + reward + geo_bonus, unique_cells, coverage,
                                 exploration * V7_EXPLORATION_WEIGHT,
                                 displacement * V7_EXPLORATION_WEIGHT, useful_movement, 0.0,
-                                penalty * V7_EXPLORATION_WEIGHT, 0.0, overlap, reward)
+                                penalty * V7_EXPLORATION_WEIGHT, 0.0, overlap, reward + geo_bonus)
     return FitnessBreakdown(total, unique_cells, coverage, exploration, displacement, useful_movement, 0.0, penalty, 0.0)
 
 
-def score_episode(episode: Episode, version: str = FITNESS_VERSION) -> float:
-    return fitness_breakdown(episode, version).total
+def score_episode(episode: Episode, version: str = FITNESS_VERSION, *, geodesic_shaping: bool = False) -> float:
+    return fitness_breakdown(episode, version, geodesic_shaping=geodesic_shaping).total

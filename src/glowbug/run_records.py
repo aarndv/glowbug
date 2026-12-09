@@ -425,7 +425,7 @@ def verify_episode(result: EpisodeResult) -> None:
     if not isinstance(result, EpisodeResult): raise ValueError("result must be EpisodeResult")
     ep = _replay(result)
     from .fitness import score_episode
-    expected_fitness = score_episode(ep, version=result.fitness_version)
+    expected_fitness = score_episode(ep, version=result.fitness_version, geodesic_shaping=getattr(result, "geodesic_shaping", False))
     if ep.outcome is not result.outcome or ep.steps != result.steps or ep.score != result.progress_score or not math.isclose(expected_fitness, result.fitness, abs_tol=1e-8):
         raise ValueError("episode replay does not match saved outcome, steps, score, or fitness")
     if not math.isclose(ep.peak_goal_overlap, result.peak_goal_overlap, abs_tol=1e-7):

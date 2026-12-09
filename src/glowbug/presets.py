@@ -29,6 +29,9 @@ class RunPreset:
     evaluation_backend: str = "cpu"
     protect_top: int = 0
     saved_at: str = ""
+    brain_type: str = "linear"
+    geodesic_shaping: bool = False
+    adaptive_mutation: bool = False
 
 
 def default_preset_path() -> Path:
@@ -36,10 +39,66 @@ def default_preset_path() -> Path:
     return default_seed_path().parent / "run-presets.json"
 
 
+def builtin_presets() -> tuple[RunPreset, ...]:
+    """Curated ready-to-run built-in presets for common training workflows."""
+    return (
+        RunPreset(
+            name="Quick Explore",
+            population_size=200, generation_limit=40, step_limit=900,
+            kill_percentage=90.0, protect_top=4, mutation_percentage=20.0,
+            fuel_config=FuelConfig(), sensor_config=SensorConfig(),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+        ),
+        RunPreset(
+            name="Maze Solver (MLP)",
+            population_size=500, generation_limit=120, step_limit=1800,
+            kill_percentage=92.0, protect_top=8, mutation_percentage=22.0,
+            fuel_config=FuelConfig(), sensor_config=SensorConfig(ray_length=180.0, min_rays=6, max_rays=20),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+        ),
+        RunPreset(
+            name="Deep Memory (Recurrent)",
+            population_size=400, generation_limit=100, step_limit=2000,
+            kill_percentage=90.0, protect_top=6, mutation_percentage=25.0,
+            fuel_config=FuelConfig(), sensor_config=SensorConfig(ray_length=175.0, min_rays=6, max_rays=18),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="recurrent", geodesic_shaping=True, adaptive_mutation=True,
+        ),
+        RunPreset(
+            name="Mega Swarm (GPU)",
+            population_size=2000, generation_limit=60, step_limit=1500,
+            kill_percentage=95.0, protect_top=15, mutation_percentage=20.0,
+            fuel_config=FuelConfig(), sensor_config=SensorConfig(),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+        ),
+        RunPreset(
+            name="Fuel Survival",
+            population_size=350, generation_limit=80, step_limit=2200,
+            kill_percentage=90.0, protect_top=5, mutation_percentage=20.0,
+            fuel_config=FuelConfig(start_amount=65.0, capacity=100.0, movement_cost=0.045, recharge_multiplier=1.4, charge_range=95.0),
+            sensor_config=SensorConfig(ray_length=165.0, min_rays=4, max_rays=16, fuel_per_ray_second=0.02),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+        ),
+        RunPreset(
+            name="Classic Linear",
+            population_size=250, generation_limit=80, step_limit=900,
+            kill_percentage=95.0, protect_top=2, mutation_percentage=20.0,
+            fuel_config=FuelConfig(), sensor_config=SensorConfig(),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="linear", geodesic_shaping=False, adaptive_mutation=False,
+        ),
+    )
+
+
 _TOP_FIELDS = {"version", "presets"}
 _PRESET_FIELDS = {
     "name", "population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage",
     "fuel_config", "sensor_config", "seed_mode", "seed", "evaluation_backend", "protect_top", "saved_at",
+    "brain_type", "geodesic_shaping", "adaptive_mutation",
 }
 
 
@@ -74,6 +133,9 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
             mutation_percentage=preset.mutation_percentage,
             evaluation_backend=preset.evaluation_backend,
             protect_top=preset.protect_top,
+            brain_type=preset.brain_type,
+            geodesic_shaping=preset.geodesic_shaping,
+            adaptive_mutation=preset.adaptive_mutation,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid run settings: {exc}") from exc
@@ -86,6 +148,9 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
         evaluation_backend=preset.evaluation_backend,
         protect_top=preset.protect_top,
         saved_at=preset.saved_at.strip(),
+        brain_type=preset.brain_type,
+        geodesic_shaping=preset.geodesic_shaping,
+        adaptive_mutation=preset.adaptive_mutation,
     )
 
 
@@ -93,7 +158,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
     label = f"preset {index}"
     if not isinstance(record, dict):
         raise ValueError(f"{label} must be an object")
-    missing = (_PRESET_FIELDS - {"mutation_percentage", "evaluation_backend", "protect_top", "saved_at"}) - record.keys()
+    missing = (_PRESET_FIELDS - {"mutation_percentage", "evaluation_backend", "protect_top", "saved_at", "brain_type", "geodesic_shaping", "adaptive_mutation"}) - record.keys()
     extra = record.keys() - _PRESET_FIELDS
     if missing or extra:
         details = []
@@ -130,6 +195,9 @@ def _from_record(record: Any, index: int) -> RunPreset:
             seed_mode=record["seed_mode"], seed=record["seed"],
             protect_top=record.get("protect_top", 0),
             saved_at=record.get("saved_at", ""),
+            brain_type=record.get("brain_type", "linear"),
+            geodesic_shaping=record.get("geodesic_shaping", False),
+            adaptive_mutation=record.get("adaptive_mutation", False),
         )
         return _valid_preset(preset)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -184,6 +252,9 @@ def save_preset(preset: RunPreset, path: str | Path | None = None) -> RunPreset:
                 "protect_top": entry.protect_top,
                 "mutation_percentage": entry.mutation_percentage,
                 "evaluation_backend": entry.evaluation_backend,
+                "brain_type": entry.brain_type,
+                "geodesic_shaping": entry.geodesic_shaping,
+                "adaptive_mutation": entry.adaptive_mutation,
                 "fuel_config": asdict(entry.fuel_config),
                 "sensor_config": asdict(entry.sensor_config),
                 "seed_mode": entry.seed_mode,

@@ -35,14 +35,14 @@ class OutcomeChart:
             app._center_text(surface, "Outcome counts appear after a complete generation", plot, fonts["small"], app.MUTED)
             return
 
-        input_key = (id(summaries), len(summaries), id(summaries[0]), id(summaries[-1]), max_generations, revision)
+        input_key = (len(summaries), id(summaries[0]), id(summaries[-1]), max_generations, revision)
         if input_key != self._input_key:
             visible = summaries[-max_generations:] if max_generations > 0 else summaries
             self._values = tuple((s.generation, s.success_count, s.collision_count,
                                   s.out_of_fuel_count, s.timeout_count) for s in visible)
             self._input_key = input_key
         values = self._values
-        key = (plot.size, values)
+        key = (plot.size, self._input_key)
         if key != self._cache_key or self._image is None:
             if self._image is None or self._image.get_size() != plot.size:
                 self._image = pygame.Surface(plot.size)

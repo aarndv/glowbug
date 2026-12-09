@@ -1,6 +1,7 @@
 """Stable, readable identity helpers and continuous gradient themes for specimen families."""
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import random
 import re
@@ -56,6 +57,48 @@ FAMILY_PALETTES: dict[str, tuple[str, tuple[tuple[int, int, int], ...]]] = {
         tuple(_hex(c) for c in (
             "#81A1C1", "#88C0D0", "#8FBCBB", "#A3BE8C",
             "#EBCB8B", "#D08770", "#BF616A", "#B48EAD",
+        )),
+    ),
+    "Catppuccin Mocha": (
+        "Pastel-vivid dark theme from sapphire and teal to peach and mauve",
+        tuple(_hex(c) for c in (
+            "#74C7EC", "#89DCEB", "#94E2D5", "#A6E3A1",
+            "#F9E2AF", "#FAB387", "#F38BA8", "#CBA6F7", "#89B4FA",
+        )),
+    ),
+    "Tokyo Night": (
+        "Electric midnight palette of cyan, mint, amber, rose, and violet",
+        tuple(_hex(c) for c in (
+            "#7AA2F7", "#7DCFFF", "#73DACA", "#9ECE6A",
+            "#E0AF68", "#FF9E64", "#F7768E", "#BB9AF7",
+        )),
+    ),
+    "Dracula Vivid": (
+        "High-contrast neon cyan, green, yellow, orange, pink, and purple",
+        tuple(_hex(c) for c in (
+            "#8BE9FD", "#50FA7B", "#F1FA8C", "#FFB86C",
+            "#FF5555", "#FF79C6", "#BD93F9",
+        )),
+    ),
+    "Solarized Accent": (
+        "Balanced classic accents from cyan and green to amber and magenta",
+        tuple(_hex(c) for c in (
+            "#268BD2", "#2AA198", "#859900", "#B58900",
+            "#CB4B16", "#DC322F", "#D33682", "#6C71C4",
+        )),
+    ),
+    "Viridis Plasma": (
+        "Perceptually uniform scientific gradient from violet through coral to gold",
+        tuple(_hex(c) for c in (
+            "#414487", "#2A788E", "#22A884", "#7AD151",
+            "#FDE725", "#FCA636", "#E16462", "#B12A90",
+        )),
+    ),
+    "Bioluminescent Reef": (
+        "Deep-sea glow from aqua and seafoam through lime and coral to rose",
+        tuple(_hex(c) for c in (
+            "#00D2FF", "#3AEDB8", "#8BF57A", "#FFE066",
+            "#FF8C61", "#FF5C8A", "#C77DFF",
         )),
     ),
     "Golden Wheel": (
@@ -130,24 +173,61 @@ def founder_family(index: int, name_rng: random.Random) -> str:
     return f"{base} {index:02d}"
 
 
+_PARENT_RE = re.compile(r"\bG(\d+)-(\d+)")
+_TWO_PI = 2.0 * pi
+_MAX_ANGLE_DIFF = pi / 12.0
+_RMS_ANGLE_LIMIT_SQ = (pi / 22.5) ** 2
+
+
+@lru_cache(maxsize=8192)
+def _parent_branch(first_parent: str) -> str:
+    parent = _PARENT_RE.search(first_parent)
+    return f" / P{parent[1]}-{parent[2]}" if parent else ""
+
+
 def specimen_name(family_name: str, generation: int, candidate: int,
                   parent_codes: tuple[str, ...] = ()) -> str:
     """Name a specimen with a compact primary-parent branch and unique run coordinates."""
     family = str(family_name).strip() or "Unassigned"
-    parent = re.search(r"\bG(\d+)-(\d+)", parent_codes[0]) if parent_codes else None
-    branch = f" / P{parent[1]}-{parent[2]}" if parent else ""
+    branch = _parent_branch(parent_codes[0]) if parent_codes else ""
     return f"{family} G{max(0, int(generation)):02d}-{max(0, int(candidate)):02d}{branch}"
+
+
+def _as_sorted(seq):
+    n = len(seq)
+    for i in range(1, n):
+        if seq[i] < seq[i - 1]:
+            return sorted(seq)
+    return seq
 
 
 def similar_detectors(angles, reference):
     """Keep a family close to its reference morphology, without angle drift."""
-    if len(angles) != len(reference):
+    n = len(angles)
+    if n != len(reference):
         return False
-    a, b = sorted(angles), sorted(reference)
-    n = len(a)
+    if n == 0:
+        return True
+    a = _as_sorted(angles)
+    b = _as_sorted(reference)
+    rms_limit_sq = n * _RMS_ANGLE_LIMIT_SQ
+    two_pi = _TWO_PI
+    max_diff = _MAX_ANGLE_DIFF
     for offset in range(n):
-        differences = [abs((a[i] - b[(i + offset) % n] + pi) % (2 * pi) - pi) for i in range(n)]
-        if max(differences, default=0) <= pi / 12 and sqrt(sum(d * d for d in differences) / n) <= pi / 22.5:
+        sum_sq = 0.0
+        ok = True
+        for i in range(n):
+            d = (a[i] - b[(i + offset) % n] + pi) % two_pi - pi
+            if d < 0.0:
+                d = -d
+            if d > max_diff:
+                ok = False
+                break
+            sum_sq += d * d
+            if sum_sq > rms_limit_sq:
+                ok = False
+                break
+        if ok:
             return True
     return False
 
@@ -164,9 +244,8 @@ def short_family_name(family):
     return f"{words[0][0]}. {words[-2]} {words[-1]}" if len(words) > 2 and words[-1].isdigit() else family
 
 
-def family_color(family_name: str) -> tuple[int, int, int]:
-    """Return a unique, deterministic RGB color sampled from the active theme gradient."""
-    text = str(family_name)
+@lru_cache(maxsize=4096)
+def _family_color_cached(palette_name: str, text: str) -> tuple[int, int, int]:
     founder = re.search(r" (\d+)$", text)
     if founder:
         # Low-discrepancy golden-ratio sampling spreads every family across the
@@ -175,4 +254,9 @@ def family_color(family_name: str) -> tuple[int, int, int]:
     else:
         digest = hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest()
         t = int.from_bytes(digest[:4], "big") / (2**32 - 1)
-    return sample_palette_gradient(_ACTIVE_PALETTE, t)
+    return sample_palette_gradient(palette_name, t)
+
+
+def family_color(family_name: str) -> tuple[int, int, int]:
+    """Return a unique, deterministic RGB color sampled from the active theme gradient."""
+    return _family_color_cached(_ACTIVE_PALETTE, str(family_name))

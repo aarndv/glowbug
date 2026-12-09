@@ -3,52 +3,41 @@
 OPENCL_SIMULATION = r"""
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
 
-// Implemented in OPENCL_GEOMETRY and concatenated with this source by the host.
-double shape_clearance_gpu(double2 p, int o, __global const int *types,
-                           __global const double *geom,
-                           __global const int *vcounts,
-                           __global const double2 *verts);
-double ray_distance_gpu(double2 o, double2 d, int obs,
-                        __global const int *types, __global const double *geom,
-                        __global const int *vcounts,
-                        __global const double2 *verts);
-int segment_clear_gpu(double2 a, double2 b, double radius, double4 bounds,
-                      int nobs, __global const int *types,
-                      __global const double *geom,
-                      __global const int *vcounts,
-                      __global const double2 *verts);
-double bounds_exit_gpu(double2 o, double2 d, double4 bounds);
-
-inline double gb_goal_overlap(double2 pos, double2 goal) {
-    double d = hypot(pos.x - goal.x, pos.y - goal.y);
+inline double gb_goal_overlap_dist(double d) {
     if (d >= 48.0) return 0.0;
     if (d <= 24.0) return 1.0;
-    double a = acos(clamp((d * d + 144.0 - 1296.0) / (24.0 * d), -1.0, 1.0));
-    double b = acos(clamp((d * d + 1296.0 - 144.0) / (72.0 * d), -1.0, 1.0));
+    double d2 = d * d;
+    double a = acos(clamp((d2 - 1152.0) / (24.0 * d), -1.0, 1.0));
+    double b = acos(clamp((d2 + 1152.0) / (72.0 * d), -1.0, 1.0));
     double lens = sqrt(fmax(0.0, (-d + 48.0) * (d - 24.0) * (d + 24.0) * (d + 48.0)));
     return clamp((144.0 * a + 1296.0 * b - 0.5 * lens) / (3.14159265358979323846 * 144.0), 0.0, 1.0);
 }
 
-inline double gb_point_clearance(double2 p, double4 bounds, int nobs,
-                                 int recharge_at_walls,
+inline double gb_point_clearance(double2 p, double4 bounds, double charge_range,
+                                 int nobs, int recharge_at_walls,
                                  __global const int *types,
-                                 __global const double *geom,
+                                 __global const double4 *geom_d,
+                                 __global const double4 *aabb_d,
                                  __global const int *vcounts,
-                                 __global const double2 *verts) {
+                                 __global const double2 *verts_d) {
     double nearest = INFINITY;
+    double max_range = charge_range + 12.0;
     for (int o = 0; o < nobs; ++o) {
-        nearest = fmin(nearest, shape_clearance_gpu(p, o, types, geom, vcounts, verts) - 12.0);
+        double c = shape_clearance_gpu(p, max_range, o, types, geom_d, aabb_d, vcounts, verts_d) - 12.0;
+        if (c < nearest) nearest = c;
     }
     if (recharge_at_walls) {
         double wx = fmin(p.x - bounds.x, bounds.z - p.x);
         double wy = fmin(p.y - bounds.y, bounds.w - p.y);
-        nearest = fmin(nearest, fmin(wx, wy) - 12.0);
+        double w = fmin(wx, wy) - 12.0;
+        if (w < nearest) nearest = w;
     }
     return nearest;
 }
 
-inline void gb_mark_cell(double2 p, double4 bounds, int grid_cols, int step,
-                         ulong *visited, int *unique_cells, int *last_discovery) {
+inline void gb_mark_cell_global(double2 p, double4 bounds, int grid_cols, int step,
+                                __global ulong *visited, int *unique_cells,
+                                int *last_discovery) {
     int col = (int)floor((p.x - bounds.x) / 30.0);
     int row = (int)floor((p.y - bounds.y) / 30.0);
     if (col < 0 || row < 0 || col >= grid_cols) return;
@@ -56,8 +45,9 @@ inline void gb_mark_cell(double2 p, double4 bounds, int grid_cols, int step,
     if (bit_idx < 0 || bit_idx >= 1024) return;
     int word = bit_idx >> 6;
     ulong mask = ((ulong)1) << (bit_idx & 63);
-    if ((visited[word] & mask) == 0) {
-        visited[word] |= mask;
+    ulong cur = visited[word];
+    if ((cur & mask) == 0) {
+        visited[word] = cur | mask;
         ++(*unique_cells);
         if (*unique_cells > 1) {
             *last_discovery = step;
@@ -66,44 +56,55 @@ inline void gb_mark_cell(double2 p, double4 bounds, int grid_cols, int step,
 }
 
 __kernel void simulate_chunk(
+    __global const int *active_indices, int active_count, int n_stride,
     __global double *state, __global int *istate,
     __global ulong *cov_bits, int grid_cols, int use_gpu_cov, int spawn_clear,
-    __global const double *angles, __global const int *counts,
-    __global const double *weights, __global const int *types,
-    __global const double *geom, __global const int *vcounts,
-    __global const double2 *verts, int nobs, double4 bounds,
+    __global const float *ray_cos, __global const float *ray_sin,
+    __global const int *counts,
+    __global const float *turn_biases, __global const float *speed_biases,
+    __global const float *w_turn, __global const float *w_speed,
+    int brain_mode, __global const float *mlp_weights, __global float *hidden_state,
+    __global const double *geo_dist, int geo_cols, int geo_rows, double geo_cell, double geo_start,
+    __global const int *types,
+    __global const float4 *geom_f, __global const float4 *aabb_f,
+    __global const float2 *verts_f,
+    __global const double4 *geom_d, __global const double4 *aabb_d,
+    __global const int *vcounts, __global const double2 *verts_d,
+    int nobs, double4 bounds, float4 bounds_f,
     __global const double2 *waypoints, int nwaypoints, int step_limit, int goal_enabled,
     double capacity, double movement_cost, double recharge_multiplier,
     double charge_range, int recharge_at_walls, double sensing_cost,
     double ray_length, int chunk_steps,
-    __global double *actions_out, __global double *paths_out,
+    __global float2 *actions_out, __global double4 *paths_out,
+    __global int *path_steps_out,
     __global int *action_written, __global int *path_written)
 {
-    const int i = get_global_id(0);
-    const int s = i * 11;
+    const int tid = get_global_id(0);
+    if (tid >= active_count) return;
+    const int i = active_indices[tid];
+    const int s = i * 12;
     const int q = i * 5;
-    action_written[i] = 0;
-    path_written[i] = 0;
+    action_written[tid] = 0;
+    path_written[tid] = 0;
     int outcome = istate[q + 2];
     if (outcome != 0) return;
 
     const int n = counts[i];
     const double2 goal = waypoints[nwaypoints - 1];
-    const double inv_ray_length = 1.0 / ray_length;
+    const float2 goal_f = (float2)((float)goal.x, (float)goal.y);
+    const float ray_length_f = (float)ray_length;
+    const float inv_ray_length_f = 1.0f / ray_length_f;
+    const float inv_capacity_f = capacity > 0.0 ? (float)(1.0 / capacity) : 0.0f;
     const double detector_cost = n * sensing_cost / 60.0;
+    const int can_recharge = recharge_multiplier > 0.0 && charge_range > 0.0;
 
-    // Precompute cos/sin of relative ray angles once per candidate so the inner
-    // ray loop uses 4 FP64 FMAs instead of transcendental cos/sin on every step.
-    double r_cos[32];
-    double r_sin[32];
-    const double turn_bias = weights[i * 66];
-    const double speed_bias = weights[i * 66 + 33];
-    const __global double *w_turn = weights + i * 66 + 1;
-    const __global double *w_speed = weights + i * 66 + 34;
-    for (int r = 0; r < n; ++r) {
-        double a = angles[i * 32 + r];
-        r_cos[r] = cos(a);
-        r_sin[r] = sin(a);
+    const float turn_bias = turn_biases[i];
+    const float speed_bias = speed_biases[i];
+    const __global float *mw = (brain_mode > 0) ? (mlp_weights + i * 300) : mlp_weights;
+    float h_prev[6];
+    if (brain_mode == 2) {
+        const int hb = i * 6;
+        for (int k = 0; k < 6; ++k) h_prev[k] = hidden_state[hb + k];
     }
 
     // Load episode state into registers once.
@@ -116,24 +117,19 @@ __kernel void simulate_chunk(
     double2 last_rec = (double2)(state[s + 7], state[s + 8]);
     double peak_overlap = state[s + 9];
     double cached_clearance = state[s + 10];
+    double peak_geo = state[s + 11];
     int steps = istate[q];
     int wp = istate[q + 1];
     int unique_cells = istate[q + 3];
     int last_discovery = istate[q + 4];
 
-    ulong visited[16];
-    if (use_gpu_cov) {
-        const int cb = i * 16;
-        for (int k = 0; k < 16; ++k) visited[k] = cov_bits[cb + k];
-        if (steps == 0 && spawn_clear) {
-            gb_mark_cell(pos, bounds, grid_cols, 0, visited, &unique_cells, &last_discovery);
-        }
+    __global ulong *visited = cov_bits + i * 16;
+    if (use_gpu_cov && steps == 0 && spawn_clear) {
+        gb_mark_cell_global(pos, bounds, grid_cols, 0, visited, &unique_cells, &last_discovery);
     }
 
     int a_rows = 0;
     int p_rows = 0;
-    const int a_base = i * chunk_steps * 2;
-    const int p_base = i * chunk_steps * 5;
 
     for (int slot = 0; slot < chunk_steps; ++slot) {
         if (steps >= step_limit) { outcome = 4; break; }
@@ -141,49 +137,114 @@ __kernel void simulate_chunk(
         ++steps;
         if (wp >= nwaypoints) { outcome = 1; break; }
 
-        double turn_signal = turn_bias;
-        double speed_signal = speed_bias;
-        double ch = cos(heading);
-        double sh = sin(heading);
+        // FP32 sensor raycasting & reactive policy evaluation
+        float turn_signal = turn_bias;
+        float speed_signal = speed_bias;
+        float h_acc[8];
+        if (brain_mode == 1) {
+            for (int k = 0; k < 8; ++k) h_acc[k] = mw[k];
+        } else if (brain_mode == 2) {
+            for (int k = 0; k < 6; ++k) h_acc[k] = mw[k];
+        }
+        float2 pos_f = (float2)((float)pos.x, (float)pos.y);
+        float ch = cos((float)heading);
+        float sh = sin((float)heading);
+        int r_idx = i;
         for (int r = 0; r < n; ++r) {
-            double ca = r_cos[r], sa = r_sin[r];
-            double2 d = (double2)(ch * ca - sh * sa, sh * ca + ch * sa);
-            double best = bounds_exit_gpu(pos, d, bounds);
+            float ca = ray_cos[r_idx];
+            float sa = ray_sin[r_idx];
+            float2 d = (float2)(ch * ca - sh * sa, sh * ca + ch * sa);
+            int parallel_x = fabs(d.x) < 1e-7f;
+            int parallel_y = fabs(d.y) < 1e-7f;
+            float2 inv_d = (float2)(parallel_x ? 0.0f : 1.0f / d.x,
+                                    parallel_y ? 0.0f : 1.0f / d.y);
+            float best = bounds_exit_f32(pos_f, d, bounds_f, ray_length_f);
             for (int o = 0; o < nobs; ++o) {
-                double hit = ray_distance_gpu(pos, d, o, types, geom, vcounts, verts);
-                best = fmin(best, hit);
+                best = ray_distance_f32(pos_f, d, inv_d, parallel_x, parallel_y,
+                                        best, o, types, geom_f, aabb_f, vcounts, verts_f);
             }
             int goal_seen = 0;
             if (goal_enabled) {
-                double2 v = pos - goal;
-                double dist = INFINITY;
-                double vv = dot(v, v);
-                if (vv <= 1296.0) dist = 0.0;
-                else {
-                    double b = 2.0 * dot(v, d), c = vv - 1296.0;
-                    double disc = b * b - 4.0 * c;
-                    if (disc >= 0.0) {
-                        double root = sqrt(disc);
-                        double r1 = (-b - root) * 0.5, r2 = (-b + root) * 0.5;
-                        dist = r1 >= 0.0 ? r1 : (r2 >= 0.0 ? r2 : INFINITY);
+                float2 v = pos_f - goal_f;
+                float vv = dot(v, v);
+                float dist = best;
+                if (vv <= 1296.0f) {
+                    dist = 0.0f;
+                } else {
+                    float b = dot(v, d);
+                    if (b <= 0.0f) {
+                        float disc = b * b - (vv - 1296.0f);
+                        if (disc >= 0.0f) {
+                            float t = -b - sqrt(disc);
+                            if (t >= 0.0f && t < best) dist = t;
+                        }
                     }
                 }
-                if (dist < best && dist <= ray_length) { best = dist; goal_seen = 1; }
+                if (dist < best) {
+                    best = dist;
+                    goal_seen = 1;
+                }
             }
-            best = fmin(best, ray_length);
-            double reading = clamp((ray_length - best) * inv_ray_length, 0.0, 1.0);
+            float reading = clamp((ray_length_f - best) * inv_ray_length_f, 0.0f, 1.0f);
             if (goal_seen) reading = -reading;
-            turn_signal += w_turn[r] * reading;
-            speed_signal += w_speed[r] * reading;
+            if (brain_mode == 0) {
+                turn_signal += w_turn[r_idx] * reading;
+                speed_signal += w_speed[r_idx] * reading;
+            } else if (brain_mode == 1) {
+                const int base_w = 8 + r * 8;
+                for (int k = 0; k < 8; ++k) h_acc[k] += mw[base_w + k] * reading;
+            } else {
+                const int base_w = 6 + r * 6;
+                for (int k = 0; k < 6; ++k) h_acc[k] += mw[base_w + k] * reading;
+            }
+            r_idx += n_stride;
         }
-        double steering = tanh(turn_signal);
-        speed_signal = clamp(speed_signal, -8.0, 8.0);
-        double speed = 60.0 + 150.0 / (1.0 + exp(-speed_signal));
-        double2 target = waypoints[wp];
-        double2 delta = target - pos;
-        double distance = hypot(delta.x, delta.y);
-        int arriving = !goal_enabled && distance <= 18.0;
-        double next_heading = arriving ? heading : heading + steering * 2.8 / 60.0;
+        if (brain_mode == 1) {
+            float fuel_frac = (float)fuel * inv_capacity_f;
+            const int wf_off = 8 + n * 8;
+            const int out_off = wf_off + 8;
+            turn_signal = mw[out_off];
+            speed_signal = mw[out_off + 9];
+            for (int k = 0; k < 8; ++k) {
+                float hv = tanh(h_acc[k] + mw[wf_off + k] * fuel_frac);
+                turn_signal += mw[out_off + 1 + k] * hv;
+                speed_signal += mw[out_off + 10 + k] * hv;
+            }
+        } else if (brain_mode == 2) {
+            float fuel_frac = (float)fuel * inv_capacity_f;
+            const int wf_off = 6 + n * 6;
+            const int wrec_off = wf_off + 6;
+            const int out_off = wrec_off + 36;
+            turn_signal = mw[out_off];
+            speed_signal = mw[out_off + 7];
+            float h_new[6];
+            for (int k = 0; k < 6; ++k) {
+                float acc = h_acc[k] + mw[wf_off + k] * fuel_frac;
+                const int row_off = wrec_off + k * 6;
+                for (int j = 0; j < 6; ++j) acc += mw[row_off + j] * h_prev[j];
+                h_new[k] = tanh(acc);
+                turn_signal += mw[out_off + 1 + k] * h_new[k];
+                speed_signal += mw[out_off + 8 + k] * h_new[k];
+            }
+            for (int k = 0; k < 6; ++k) h_prev[k] = h_new[k];
+        }
+        float steering_f = tanh(turn_signal);
+        speed_signal = clamp(speed_signal, -8.0f, 8.0f);
+        float speed_f = 60.0f + 150.0f / (1.0f + exp(-speed_signal));
+        double steering = (double)steering_f;
+        double speed = (double)speed_f;
+
+        // FP64 physics step (matches CPU RecordedPolicy replay within <1e-11)
+        int arriving = 0;
+        double2 target = (double2)(0.0, 0.0);
+        double distance = 0.0;
+        if (!goal_enabled) {
+            target = waypoints[wp];
+            double2 delta = target - pos;
+            distance = sqrt(dot(delta, delta));
+            arriving = distance <= 18.0;
+        }
+        double next_heading = arriving ? heading : heading + steering * (2.8 / 60.0);
         double2 dest;
         double travel;
         if (arriving) {
@@ -194,25 +255,29 @@ __kernel void simulate_chunk(
             dest = pos + (double2)(cos(next_heading), sin(next_heading)) * travel;
         }
 
-        if (!segment_clear_gpu(pos, dest, 12.0, bounds, nobs, types, geom, vcounts, verts)) {
+        if (!segment_clear_gpu(pos, dest, 12.0, bounds, nobs, types, geom_d, aabb_d, vcounts, verts_d)) {
             heading = next_heading;
             outcome = 2;
-            __global double *a_dst = actions_out + a_base + a_rows * 2;
-            a_dst[0] = steering; a_dst[1] = speed;
+            actions_out[a_rows * active_count + tid] = (float2)(steering_f, speed_f);
             ++a_rows;
             break;
         }
 
-        double nearest_start = cached_clearance >= -1e100
-            ? cached_clearance
-            : gb_point_clearance(pos, bounds, nobs, recharge_at_walls, types, geom, vcounts, verts);
-        double nearest_end = gb_point_clearance(dest, bounds, nobs, recharge_at_walls, types, geom, vcounts, verts);
-
-        double rate0 = (nearest_start > 0.0 && nearest_start < charge_range)
-            ? 30.0 * recharge_multiplier * (1.0 - nearest_start / charge_range) : 0.0;
-        double rate1 = (nearest_end > 0.0 && nearest_end < charge_range)
-            ? 30.0 * recharge_multiplier * (1.0 - nearest_end / charge_range) : 0.0;
-        double requested = ((rate0 + rate1) * 0.5) / 60.0;
+        double requested = 0.0;
+        double nearest_end = -2e100;
+        if (can_recharge) {
+            double nearest_start = cached_clearance >= -1e100
+                ? cached_clearance
+                : gb_point_clearance(pos, bounds, charge_range, nobs, recharge_at_walls,
+                                     types, geom_d, aabb_d, vcounts, verts_d);
+            nearest_end = gb_point_clearance(dest, bounds, charge_range, nobs, recharge_at_walls,
+                                             types, geom_d, aabb_d, vcounts, verts_d);
+            double rate0 = (nearest_start > 0.0 && nearest_start < charge_range)
+                ? 30.0 * recharge_multiplier * (1.0 - nearest_start / charge_range) : 0.0;
+            double rate1 = (nearest_end > 0.0 && nearest_end < charge_range)
+                ? 30.0 * recharge_multiplier * (1.0 - nearest_end / charge_range) : 0.0;
+            requested = ((rate0 + rate1) * 0.5) / 60.0;
+        }
         double move_cost = travel * movement_cost;
         double total_cost = move_cost + detector_cost;
         double net = total_cost - requested;
@@ -243,25 +308,36 @@ __kernel void simulate_chunk(
                 if (wp >= nwaypoints) outcome = 1;
             } else {
                 heading = next_heading;
-                if (hypot(dest.x - last_rec.x, dest.y - last_rec.y) >= 3.0)
+                double2 lr = dest - last_rec;
+                if (dot(lr, lr) >= 9.0)
                     path_record = 1;
             }
         }
         pos = dest;
-        if (goal_enabled) {
-            peak_overlap = fmax(peak_overlap, gb_goal_overlap(pos, goal));
-            if (outcome == 0 && hypot(pos.x - goal.x, pos.y - goal.y) <= 24.0) outcome = 1;
+        if (geo_start > 1e-6) {
+            int gc = clamp((int)floor((pos.x - bounds.x) / geo_cell), 0, geo_cols - 1);
+            int gr = clamp((int)floor((pos.y - bounds.y) / geo_cell), 0, geo_rows - 1);
+            double gd_val = geo_dist[gr * geo_cols + gc];
+            if (gd_val < 1e8) {
+                double gp_val = clamp(1.0 - gd_val / geo_start, 0.0, 1.0);
+                if (gp_val > peak_geo) peak_geo = gp_val;
+            }
         }
-        __global double *a_dst = actions_out + a_base + a_rows * 2;
-        a_dst[0] = steering; a_dst[1] = speed;
+        if (goal_enabled) {
+            double2 gp = pos - goal;
+            double gd = sqrt(dot(gp, gp));
+            peak_overlap = fmax(peak_overlap, gb_goal_overlap_dist(gd));
+            if (outcome == 0 && gd <= 24.0) { outcome = 1; peak_geo = 1.0; }
+        }
+        actions_out[a_rows * active_count + tid] = (float2)(steering_f, speed_f);
         ++a_rows;
         if (path_record) {
             last_rec = pos;
-            __global double *p_dst = paths_out + p_base + p_rows * 5;
-            p_dst[0] = pos.x; p_dst[1] = pos.y; p_dst[2] = heading; p_dst[3] = fuel; p_dst[4] = (double)steps;
+            paths_out[p_rows * active_count + tid] = (double4)(pos.x, pos.y, heading, fuel);
+            path_steps_out[p_rows * active_count + tid] = steps;
             ++p_rows;
             if (use_gpu_cov) {
-                gb_mark_cell(pos, bounds, grid_cols, steps, visited, &unique_cells, &last_discovery);
+                gb_mark_cell_global(pos, bounds, grid_cols, steps, visited, &unique_cells, &last_discovery);
             }
         }
         if (outcome == 0 && steps >= step_limit) outcome = 4;
@@ -269,22 +345,23 @@ __kernel void simulate_chunk(
     }
 
     if (use_gpu_cov) {
-        // Match _path_points_with_steps: include terminal pos at episode end if not already last_rec.
         if (outcome != 0 && (pos.x != last_rec.x || pos.y != last_rec.y)) {
-            gb_mark_cell(pos, bounds, grid_cols, steps, visited, &unique_cells, &last_discovery);
+            gb_mark_cell_global(pos, bounds, grid_cols, steps, visited, &unique_cells, &last_discovery);
         }
-        const int cb = i * 16;
-        for (int k = 0; k < 16; ++k) cov_bits[cb + k] = visited[k];
     }
 
     // Write episode state back to global memory once per chunk.
+    if (brain_mode == 2) {
+        const int hb = i * 6;
+        for (int k = 0; k < 6; ++k) hidden_state[hb + k] = h_prev[k];
+    }
     state[s] = pos.x; state[s + 1] = pos.y; state[s + 2] = heading; state[s + 3] = fuel;
     state[s + 4] = fuel_consumed; state[s + 5] = fuel_recharged; state[s + 6] = detector_fuel_consumed;
     state[s + 7] = last_rec.x; state[s + 8] = last_rec.y; state[s + 9] = peak_overlap;
-    state[s + 10] = cached_clearance;
+    state[s + 10] = cached_clearance; state[s + 11] = peak_geo;
     istate[q] = steps; istate[q + 1] = wp; istate[q + 2] = outcome;
     istate[q + 3] = unique_cells; istate[q + 4] = last_discovery;
-    action_written[i] = a_rows;
-    path_written[i] = p_rows;
+    action_written[tid] = a_rows;
+    path_written[tid] = p_rows;
 }
 """
