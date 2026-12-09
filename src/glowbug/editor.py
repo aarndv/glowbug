@@ -14,19 +14,33 @@ from .geometry import Circle, Polygon, Rect, shape_clearance, shape_vertices
 from .maps import MapDefinition, auto_route, builtin_maps, default_map, load_map, save_map, validate_map
 from .goal_drawing import draw_goal_platform
 from .goal import PLATFORM_RADIUS
+from .icons import draw_icon
 from .simulation import AGENT_SPEED, FIXED_STEP
+from .theme import (
+    AMBER,
+    AMBER_DARK,
+    BG,
+    CORAL,
+    COURSE,
+    EDGE,
+    EDGE_LIGHT,
+    GREEN,
+    HOVER,
+    MUTED,
+    OBSTACLE,
+    RADIUS_CARD,
+    RADIUS_CONTROL,
+    RADIUS_PANEL,
+    RAISED,
+    SECONDARY,
+    SURFACE,
+    TEXT,
+    aa_circle,
+    draw_button,
+    draw_icon_button,
+    draw_panel,
+)
 
-BG = (14, 16, 19)
-PANEL = (21, 24, 29)
-RAISED = (29, 33, 40)
-HOVER = (38, 43, 52)
-EDGE = (45, 51, 61)
-TEXT = (240, 242, 245)
-SECONDARY = (172, 180, 192)
-MUTED = (122, 131, 145)
-AMBER = (245, 185, 66)
-OBSTACLE = (78, 85, 98)
-ROUTE = (245, 185, 66)
 AGENT_RADIUS = 12
 MAX_POLYGON_VERTICES = 64
 
@@ -36,7 +50,7 @@ class MapEditor:
 
     TOOLS = ("Select", "Rectangle", "Circle", "Triangle", "Diamond", "Free draw", "Fill", "Start", "Goal", "Waypoint")
     ACTIONS = ("Auto route", "Undo", "Redo", "Delete", "Clear route", "New blank", "Built-in", "Load JSON", "Save JSON", "Use map")
-    PALETTE = ((78, 85, 98), (178, 99, 80), (104, 145, 112), (77, 132, 158), (172, 139, 73), (132, 116, 157))
+    PALETTE = (OBSTACLE, (178, 99, 80), (104, 145, 112), (77, 132, 158), (172, 139, 73), (132, 116, 157))
 
     def __init__(self, definition: MapDefinition):
         self.draft = definition
@@ -323,103 +337,239 @@ class MapEditor:
 
     def draw(self, surface: pygame.Surface, content_rect: pygame.Rect, fonts: dict, mouse) -> None:
         surface.fill(BG, content_rect)
-        sidebar = pygame.Rect(content_rect.x, content_rect.y, min(260, max(230, content_rect.width // 4)), content_rect.height)
-        canvas_area = pygame.Rect(sidebar.right + 14, content_rect.y, content_rect.right - sidebar.right - 14, content_rect.height)
-        pygame.draw.rect(surface, PANEL, sidebar, border_radius=10)
-        pygame.draw.rect(surface, EDGE, sidebar, 1, border_radius=10)
-        font = fonts.get("body", pygame.font.SysFont("segoeui", 14))
+        sidebar = pygame.Rect(
+            content_rect.x,
+            content_rect.y,
+            min(272, max(248, content_rect.width // 4)),
+            content_rect.height,
+        )
+        canvas_area = pygame.Rect(
+            sidebar.right + 12,
+            content_rect.y,
+            content_rect.right - sidebar.right - 12,
+            content_rect.height,
+        )
+        draw_panel(surface, sidebar, fill=SURFACE, radius=RADIUS_PANEL)
+        draw_panel(surface, canvas_area, fill=SURFACE, radius=RADIUS_PANEL)
+
         small = fonts.get("small", pygame.font.SysFont("segoeui", 12))
         title = fonts.get("title", pygame.font.SysFont("segoeui", 22))
-        _text(surface, "Map editor", (sidebar.x + 16, sidebar.y + 14), title, TEXT)
-        _text(surface, self.draft.name[:26] + (" *" if self.dirty else ""), (sidebar.x + 16, sidebar.y + 48), small, SECONDARY)
+        tight = content_rect.height < 560
+        sx = sidebar.x + 16
+        sw = sidebar.width - 32
+        sec_pad = 8 if tight else 12
+
         self._tool_buttons = {}
-        tight = content_rect.height < 540
-        tool_h, tool_gap = (24, 3) if tight else (29, 5)
-        y = sidebar.y + 78
-        _text(surface, "Tools", (sidebar.x + 16, y), small, MUTED); y += 22
-        gap = 4; tool_cols = 5; bw = (sidebar.width - 32 - gap * (tool_cols - 1)) // tool_cols
-        for i, tool in enumerate(self.TOOLS):
-            rect = pygame.Rect(sidebar.x + 16 + (i % tool_cols) * (bw + gap), y + (i // tool_cols) * (tool_h + tool_gap), bw, tool_h)
-            self._tool_buttons[tool] = rect
-            if tool == self.tool or rect.collidepoint(mouse):
-                pygame.draw.rect(surface, (68, 54, 32) if tool == self.tool else HOVER, rect, border_radius=6)
-            ink = AMBER if tool == self.tool else TEXT
-            _draw_editor_icon(surface, tool, rect.center, ink)
-            if rect.collidepoint(mouse):
-                self._tool_tip = (tool, mouse)
-            if tool == "Fill":
-                swatch = pygame.Rect(rect.right - 9, rect.y + 3, 6, 6)
-                pygame.draw.rect(surface, self.PALETTE[self._fill_index], swatch, border_radius=2)
-                pygame.draw.rect(surface, EDGE, swatch, 1, border_radius=2)
-            if self._focus == ("tool", tool):
-                pygame.draw.rect(surface, TEXT, rect.inflate(4, 4), 1, border_radius=7)
-        y += ((len(self.TOOLS) + 4) // 5) * (tool_h + tool_gap) + (8 if tight else 14)
         self._palette_buttons = {}
-        _text(surface, "Fill", (sidebar.x + 16, y + 4), small, MUTED)
-        for index, color in enumerate(self.PALETTE):
-            swatch = pygame.Rect(sidebar.x + 52 + index * 28, y, 24, 24)
-            self._palette_buttons[index] = swatch
-            pygame.draw.rect(surface, color, swatch, border_radius=4)
-            pygame.draw.rect(surface, TEXT if index == self._fill_index else EDGE, swatch, 2 if index == self._fill_index else 1, border_radius=4)
-        y += 36
-        _text(surface, "Map", (sidebar.x + 16, y), small, MUTED); y += 22
         self._buttons = {}
-        action_h = 24 if tight else 29
-        action_gap = 4 if tight else 6
-        action_w = (sidebar.width - 32 - gap) // 2
-        shortcuts = {
+        tooltips = {
             "Undo": "Undo (Ctrl+Z)",
             "Redo": "Redo (Ctrl+Y / Ctrl+Shift+Z)",
             "Delete": "Delete selected (Del)",
-            "Save JSON": "Save JSON (Ctrl+S)",
-            "Load JSON": "Load JSON (Ctrl+O)",
+            "New blank": "New blank map",
+            "Load JSON": "Load map JSON (Ctrl+O)",
+            "Save JSON": "Save map JSON (Ctrl+S)",
             "Built-in": "Choose a built-in map",
+            "Auto route": "Generate route from Start to Goal",
+            "Clear route": "Remove all waypoints and goal",
         }
-        for i, action in enumerate(self.ACTIONS):
-            row, col = divmod(i, 2)
-            rect = pygame.Rect(sidebar.x + 16 + col * (action_w + gap), y + row * (action_h + action_gap), action_w, action_h)
+
+        # --- Section 1: Map header ---
+        y = sidebar.y + 14
+        _text(surface, "Map editor", (sx, y), title, TEXT)
+        y += title.get_height() + 4
+        name_text = _fit_text(self.draft.name + (" *" if self.dirty else ""), small, sw)
+        _text(surface, name_text, (sx, y), small, SECONDARY)
+        y += small.get_height() + 8
+        builtin_rect = pygame.Rect(sx, y, sw, 28)
+        self._buttons["Built-in"] = builtin_rect
+        builtin_hover = builtin_rect.collidepoint(mouse)
+        draw_button(
+            surface,
+            builtin_rect,
+            "Built-in",
+            small,
+            icon="chevron_down",
+            active=self._builtin_menu_open,
+            hover=builtin_hover,
+            focus=(self._focus == ("action", "Built-in")),
+            radius=RADIUS_CONTROL,
+            draw_icon_fn=draw_icon,
+        )
+        if builtin_hover:
+            self._tool_tip = (tooltips["Built-in"], mouse)
+        y += 28 + sec_pad
+        pygame.draw.line(surface, EDGE, (sx, y), (sidebar.right - 16, y), 1)
+        y += sec_pad
+
+        # --- Section 2: Drawing tools & fill palette ---
+        _text(surface, "Tools", (sx, y), small, MUTED)
+        y += small.get_height() + (4 if tight else 6)
+        tool_h = 28 if tight else 32
+        tool_gap = 4
+        tool_cols = 5
+        bw = (sw - tool_gap * (tool_cols - 1)) // tool_cols
+        for i, tool in enumerate(self.TOOLS):
+            rect = pygame.Rect(
+                sx + (i % tool_cols) * (bw + tool_gap),
+                y + (i // tool_cols) * (tool_h + tool_gap),
+                bw,
+                tool_h,
+            )
+            self._tool_buttons[tool] = rect
+            is_active = tool == self.tool
+            is_hover = rect.collidepoint(mouse)
+            draw_icon_button(
+                surface,
+                rect,
+                tool,
+                hover=is_hover,
+                active=is_active,
+                focus=(self._focus == ("tool", tool)),
+                radius=RADIUS_CONTROL,
+                draw_icon_fn=draw_icon,
+            )
+            if tool == "Fill":
+                bar = pygame.Rect(rect.x + 6, rect.bottom - 4, rect.width - 12, 3)
+                pygame.draw.rect(surface, self.PALETTE[self._fill_index], bar, border_radius=1)
+            if is_hover:
+                self._tool_tip = (tool, mouse)
+        y += ((len(self.TOOLS) + tool_cols - 1) // tool_cols) * (tool_h + tool_gap) + (6 if tight else 10)
+
+        swatch_size = 22 if tight else 24
+        swatch_gap = 6
+        _text(surface, "Fill", (sx, y + (swatch_size - small.get_height()) // 2), small, MUTED)
+        swatch_start_x = sx + 34
+        for index, color in enumerate(self.PALETTE):
+            swatch = pygame.Rect(swatch_start_x + index * (swatch_size + swatch_gap), y, swatch_size, swatch_size)
+            self._palette_buttons[index] = swatch
+            pygame.draw.rect(surface, color, swatch, border_radius=4)
+            if index == self._fill_index:
+                pygame.draw.rect(surface, AMBER, swatch.inflate(4, 4), 2, border_radius=5)
+            else:
+                border_col = EDGE_LIGHT if swatch.collidepoint(mouse) else EDGE
+                pygame.draw.rect(surface, border_col, swatch, 1, border_radius=4)
+        y += swatch_size + sec_pad
+        pygame.draw.line(surface, EDGE, (sx, y), (sidebar.right - 16, y), 1)
+        y += sec_pad
+
+        # --- Section 3: Utility icon row ---
+        _text(surface, "Edit & File", (sx, y), small, MUTED)
+        y += small.get_height() + (4 if tight else 6)
+        utility_items = (
+            ("Undo", "undo", bool(self._undo), False),
+            ("Redo", "redo", bool(self._redo), False),
+            ("Delete", "trash", bool(self.selected_items), True),
+            ("New blank", "file_new", True, False),
+            ("Load JSON", "load", True, False),
+            ("Save JSON", "save", True, False),
+        )
+        util_h = 28 if tight else 32
+        util_gap = 4
+        util_w = (sw - util_gap * (len(utility_items) - 1)) // len(utility_items)
+        for i, (action, icon_name, enabled, is_danger) in enumerate(utility_items):
+            rect = pygame.Rect(sx + i * (util_w + util_gap), y, util_w, util_h)
             self._buttons[action] = rect
-            icon_name = {"Save JSON": "Save", "Load JSON": "Load"}.get(action)
-            enabled = True
-            if action == "Undo":
-                enabled = bool(self._undo)
-            elif action == "Redo":
-                enabled = bool(self._redo)
-            elif action == "Delete":
-                enabled = bool(self.selected_items)
-            active = action == "Use map" or (action == "Built-in" and self._builtin_menu_open)
-            _button(surface, rect, "" if icon_name else action, font, active, rect.collidepoint(mouse) and enabled, enabled=enabled)
-            if icon_name:
-                _draw_editor_icon(surface, icon_name, rect.center, AMBER if action == self.tool else SECONDARY)
-            if rect.collidepoint(mouse) and action in shortcuts:
-                self._tool_tip = (shortcuts[action], mouse)
-            if self._focus == ("action", action):
-                pygame.draw.rect(surface, TEXT, rect.inflate(4, 4), 1, border_radius=7)
-        y += ((len(self.ACTIONS) + 1) // 2) * (action_h + action_gap)
+            is_hover = rect.collidepoint(mouse)
+            draw_icon_button(
+                surface,
+                rect,
+                icon_name,
+                hover=is_hover and enabled,
+                enabled=enabled,
+                danger=is_danger,
+                focus=(self._focus == ("action", action)),
+                radius=RADIUS_CONTROL,
+                draw_icon_fn=draw_icon,
+            )
+            if is_hover:
+                self._tool_tip = (tooltips[action], mouse)
+        y += util_h + sec_pad
+        pygame.draw.line(surface, EDGE, (sx, y), (sidebar.right - 16, y), 1)
+        y += sec_pad
+
+        # --- Section 4: Route & Apply actions ---
+        _text(surface, "Route", (sx, y), small, MUTED)
+        y += small.get_height() + (4 if tight else 6)
+        route_h = 28 if tight else 30
+        route_gap = 6
+        half_w = (sw - route_gap) // 2
+        auto_rect = pygame.Rect(sx, y, half_w, route_h)
+        clear_rect = pygame.Rect(sx + half_w + route_gap, y, sw - half_w - route_gap, route_h)
+        self._buttons["Auto route"] = auto_rect
+        self._buttons["Clear route"] = clear_rect
+        draw_button(
+            surface,
+            auto_rect,
+            "Auto route",
+            small,
+            icon="route",
+            hover=auto_rect.collidepoint(mouse),
+            focus=(self._focus == ("action", "Auto route")),
+            radius=RADIUS_CONTROL,
+            draw_icon_fn=draw_icon,
+        )
+        draw_button(
+            surface,
+            clear_rect,
+            "Clear route",
+            small,
+            hover=clear_rect.collidepoint(mouse),
+            focus=(self._focus == ("action", "Clear route")),
+            radius=RADIUS_CONTROL,
+            draw_icon_fn=draw_icon,
+        )
+        if auto_rect.collidepoint(mouse):
+            self._tool_tip = (tooltips["Auto route"], mouse)
+        elif clear_rect.collidepoint(mouse):
+            self._tool_tip = (tooltips["Clear route"], mouse)
+        y += route_h + (8 if tight else 10)
+
+        use_rect = pygame.Rect(sx, y, sw, 34)
+        self._buttons["Use map"] = use_rect
+        draw_button(
+            surface,
+            use_rect,
+            "Use map",
+            small,
+            icon="check",
+            primary=True,
+            hover=use_rect.collidepoint(mouse),
+            focus=(self._focus == ("action", "Use map")),
+            radius=RADIUS_CONTROL,
+            draw_icon_fn=draw_icon,
+        )
+        y += 34 + (8 if tight else 12)
+
         self._focus_order = [("tool", k) for k in self.TOOLS] + [("action", k) for k in self.ACTIONS]
         if self._tool_tip is None and self._focus:
             kind, key = self._focus
             anchor = (self._tool_buttons if kind == "tool" else self._buttons).get(key)
             if anchor:
-                self._tool_tip = (shortcuts.get(key, key.replace(" JSON", "")), (anchor.centerx, anchor.centery))
-        status = self.message
-        color = (224, 126, 116) if self.message_error else SECONDARY
-        _wrap_text(surface, status, pygame.Rect(sidebar.x + 16, min(y + 2, sidebar.bottom - 62), sidebar.width - 32, 42), small, color)
-        hint = (f"{len(self.selected_items)} selected · Drag/Arrows move · Del"
-                if len(self.selected_items) > 1
-                else "Ctrl/Shift+Click or drag box · Ctrl+Z/Y")
-        _text(surface, hint, (sidebar.x + 16, sidebar.bottom - 24), small, MUTED)
+                self._tool_tip = (tooltips.get(key, key.replace(" JSON", "")), (anchor.centerx, anchor.centery))
 
-        # Fit the map's native dimensions into its available area without distortion.
-        bounds = self.draft.course.bounds
-        aspect = self.draft.course.width / self.draft.course.height
-        usable = canvas_area.inflate(-24, -52)
-        cw = min(usable.width, round(usable.height * aspect)); ch = round(cw / aspect)
-        if ch > usable.height:
-            ch = usable.height; cw = round(ch * aspect)
-        self._canvas = pygame.Rect(0, 0, cw, ch); self._canvas.center = (canvas_area.centerx, canvas_area.centery + 8)
-        pygame.draw.rect(surface, (31, 31, 33), self._canvas, border_radius=4)
-        _text(surface, "Course", (canvas_area.x + 8, canvas_area.y + 8), small, MUTED)
+        status_color = CORAL if self.message_error else SECONDARY
+        status_top = min(y, sidebar.bottom - 64)
+        status_h = max(18, sidebar.bottom - 26 - status_top)
+        _wrap_text(surface, self.message, pygame.Rect(sx, status_top, sw, status_h), small, status_color)
+        hint = (
+            f"{len(self.selected_items)} selected · Drag/Arrows move · Del"
+            if len(self.selected_items) > 1
+            else "Ctrl/Shift+Click or drag box · Ctrl+Z/Y"
+        )
+        _text(surface, _fit_text(hint, small, sw), (sx, sidebar.bottom - 22), small, MUTED)
+
+        # --- Canvas header (dynamic widths so labels never collide) ---
+        header_y = canvas_area.y + 10
+        course_label = "Course"
+        _text(surface, course_label, (canvas_area.x + 16, header_y), small, MUTED)
+        course_w = small.size(course_label)[0]
+
+        dims_text = f"{int(self.draft.course.width)} × {int(self.draft.course.height)}"
+        dims_w = small.size(dims_text)[0]
+        dims_x = canvas_area.right - 16 - dims_w
+        _text(surface, dims_text, (dims_x, header_y), small, MUTED)
+
         if self.draft.waypoints:
             route_pts = (self.draft.start, *self.draft.waypoints)
             route_dist = sum(hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route_pts, route_pts[1:]))
@@ -431,12 +581,29 @@ class MapEditor:
         else:
             route_info = "Min steps: —"
             info_color = MUTED
-        _text(surface, route_info, (canvas_area.x + 76, canvas_area.y + 8), small, info_color)
-        _text(surface, f"{int(self.draft.course.width)} × {int(self.draft.course.height)}", (canvas_area.right - 120, canvas_area.y + 8), small, MUTED)
+        route_x = canvas_area.x + 16 + course_w + 14
+        route_avail = max(0, dims_x - route_x - 14)
+        if route_avail > 20:
+            _text(surface, _fit_text(route_info, small, route_avail), (route_x, header_y), small, info_color)
+
+        # Fit the map's native dimensions into its available area without distortion.
+        bounds = self.draft.course.bounds
+        aspect = self.draft.course.width / self.draft.course.height
+        usable = pygame.Rect(canvas_area.x + 16, canvas_area.y + 36, canvas_area.width - 32, canvas_area.height - 52)
+        cw = min(usable.width, round(usable.height * aspect))
+        ch = round(cw / aspect)
+        if ch > usable.height:
+            ch = usable.height
+            cw = round(ch * aspect)
+        self._canvas = pygame.Rect(0, 0, max(1, cw), max(1, ch))
+        self._canvas.center = usable.center
+        pygame.draw.rect(surface, COURSE, self._canvas, border_radius=RADIUS_CONTROL)
+        pygame.draw.rect(surface, EDGE, self._canvas, 1, border_radius=RADIUS_CONTROL)
+
         bx, by, bworld, hworld = bounds.x, bounds.y, bounds.width, bounds.height
         brect = self._world_rect((bx, by, bworld, hworld))
-        pygame.draw.rect(surface, (24, 24, 26), brect)
-        pygame.draw.rect(surface, EDGE, brect, 2)
+        pygame.draw.rect(surface, COURSE, brect)
+        pygame.draw.rect(surface, EDGE_LIGHT, brect, 1)
         if self.draft.waypoints:
             draw_goal_platform(surface, self._screen(self.draft.waypoints[-1]), self._canvas.width / self.draft.course.width)
         for index, (label, shape) in enumerate(self.draft.course.obstacles):
@@ -450,14 +617,14 @@ class MapEditor:
                 _text(surface, label, (self._screen(pts[0])[0] + 4, self._screen(pts[0])[1] + 3), small, TEXT if is_sel else SECONDARY)
         route = (self.draft.start, *self.draft.waypoints)
         if len(route) > 1:
-            pygame.draw.lines(surface, ROUTE, False, [self._screen(p) for p in route], 2)
+            pygame.draw.lines(surface, AMBER, False, [self._screen(p) for p in route], 2)
         label_stride = max(1, (len(self.draft.waypoints) + 11) // 12)
         for i, point in enumerate(self.draft.waypoints):
             p = self._screen(point)
             if ("waypoint", i) in self.selected_items:
-                pygame.draw.circle(surface, TEXT, p, 10, 2)
-            pygame.draw.circle(surface, AMBER, p, 6)
-            pygame.draw.circle(surface, BG, p, 2)
+                aa_circle(surface, TEXT, p, 10, width=2)
+            aa_circle(surface, AMBER, p, 6)
+            aa_circle(surface, BG, p, 2)
             if i == len(self.draft.waypoints) - 1:
                 label = "G"
             elif len(self.draft.waypoints) <= 15 or (i + 1) % label_stride == 0:
@@ -468,9 +635,9 @@ class MapEditor:
                 _text(surface, label, (p[0] + 8, p[1] - 9), small, TEXT)
         p = self._screen(self.draft.start)
         if ("start", None) in self.selected_items:
-            pygame.draw.circle(surface, AMBER, p, AGENT_RADIUS + 6, 2)
-        pygame.draw.circle(surface, (113, 194, 145), p, AGENT_RADIUS + 2)
-        pygame.draw.circle(surface, BG, p, 4)
+            aa_circle(surface, AMBER, p, AGENT_RADIUS + 6, width=2)
+        aa_circle(surface, GREEN, p, AGENT_RADIUS + 2)
+        aa_circle(surface, BG, p, 4)
         _text(surface, "S", (p[0] + 10, p[1] - 20), small, TEXT)
         if self._drag_start and self._drag_current and self.tool in ("Rectangle", "Circle", "Triangle", "Diamond"):
             shape = self._new_shape(self._point(self._drag_start), self._point(self._drag_current))
@@ -484,37 +651,45 @@ class MapEditor:
             mrect = pygame.Rect(min(mx1, mx2), min(my1, my2), abs(mx2 - mx1), abs(my2 - my1))
             if mrect.width > 1 and mrect.height > 1:
                 overlay = pygame.Surface(mrect.size, pygame.SRCALPHA)
-                overlay.fill((245, 185, 66, 36))
+                overlay.fill((*AMBER, 36))
                 surface.blit(overlay, mrect.topleft)
                 pygame.draw.rect(surface, AMBER, mrect, 1)
+
+        # --- Built-in dropdown ---
         self._builtin_menu_rects = []
         if self._builtin_menu_open and "Built-in" in self._buttons:
             anchor = self._buttons["Built-in"]
             maps = builtin_maps()
-            menu_w = 204
-            row_h = 26
+            menu_w = 212
+            row_h = 28
             menu_h = len(maps) * row_h + 8
             menu_rect = pygame.Rect(anchor.right + 8, anchor.y, menu_w, menu_h)
             menu_rect.clamp_ip(surface.get_rect().inflate(-8, -8))
-            pygame.draw.rect(surface, RAISED, menu_rect, border_radius=8)
-            pygame.draw.rect(surface, EDGE, menu_rect, 1, border_radius=8)
+            draw_panel(surface, menu_rect, fill=RAISED, radius=RADIUS_CARD, border=EDGE_LIGHT)
             for idx, mdef in enumerate(maps):
                 item_rect = pygame.Rect(menu_rect.x + 4, menu_rect.y + 4 + idx * row_h, menu_w - 8, row_h - 2)
                 self._builtin_menu_rects.append((item_rect, mdef))
                 is_current = mdef.name == self.draft.name
                 hovered = item_rect.collidepoint(mouse)
                 if hovered or is_current:
-                    pygame.draw.rect(surface, (68, 54, 32) if is_current else HOVER, item_rect, border_radius=5)
-                _text(surface, mdef.name, (item_rect.x + 10, item_rect.y + 4), small, AMBER if is_current else TEXT)
+                    pygame.draw.rect(surface, AMBER_DARK if is_current else HOVER, item_rect, border_radius=RADIUS_CONTROL)
+                _text(
+                    surface,
+                    _fit_text(mdef.name, small, item_rect.width - 16),
+                    (item_rect.x + 10, item_rect.centery - small.get_height() // 2),
+                    small,
+                    AMBER if is_current else TEXT,
+                )
+
+        # --- Flat tooltip ---
         if self._tool_tip:
             label, anchor = self._tool_tip
             img = small.render(label, True, TEXT)
-            tip = pygame.Rect(0, 0, img.get_width() + 12, img.get_height() + 8)
+            tip = pygame.Rect(0, 0, img.get_width() + 14, img.get_height() + 8)
             tip.topleft = (anchor[0] + 12, anchor[1] + 10)
             tip.clamp_ip(surface.get_rect().inflate(-8, -8))
-            pygame.draw.rect(surface, RAISED, tip, border_radius=4)
-            pygame.draw.rect(surface, EDGE, tip, 1, border_radius=4)
-            surface.blit(img, (tip.x + 6, tip.y + 4))
+            draw_panel(surface, tip, fill=RAISED, radius=RADIUS_CONTROL, border=EDGE_LIGHT)
+            surface.blit(img, (tip.x + 7, tip.y + 4))
         self._tool_tip = None
 
     def _world_rect(self, values) -> pygame.Rect:
@@ -1048,53 +1223,30 @@ def _inside_polygon(point, vertices):
     return inside
 
 
-def _draw_editor_icon(surface, name, center, color):
-    """Small one-weight vector glyphs keep compact editor controls legible."""
-    x, y = center; w = 2
-    if name in ("Select",):
-        pygame.draw.lines(surface, color, True, ((x - 5, y - 7), (x + 5, y), (x, y + 1), (x - 1, y + 6), (x - 5, y - 7)), w)
-    elif name in ("Rectangle",): pygame.draw.rect(surface, color, pygame.Rect(x - 6, y - 5, 12, 10), w, border_radius=1)
-    elif name in ("Circle",): pygame.draw.circle(surface, color, (x, y), 5, w)
-    elif name in ("Triangle",): pygame.draw.polygon(surface, color, ((x, y - 6), (x + 6, y + 5), (x - 6, y + 5)), w)
-    elif name in ("Diamond",): pygame.draw.polygon(surface, color, ((x, y - 6), (x + 6, y), (x, y + 6), (x - 6, y)), w)
-    elif name in ("Free draw",): pygame.draw.lines(surface, color, False, ((x - 6, y + 4), (x - 3, y - 2), (x, y + 2), (x + 4, y - 5), (x + 6, y - 3)), w)
-    elif name in ("Fill",):
-        pygame.draw.polygon(surface, color, ((x - 5, y - 3), (x + 2, y - 6), (x + 6, y + 1), (x - 1, y + 6), (x - 5, y + 2)), w)
-        pygame.draw.line(surface, color, (x - 3, y + 2), (x + 3, y - 2), 1)
-    elif name in ("Start",):
-        pygame.draw.line(surface, color, (x - 4, y - 6), (x - 4, y + 6), w)
-        pygame.draw.lines(surface, color, False, ((x - 3, y - 5), (x + 5, y - 3), (x - 3, y), (x - 3, y - 5)), w)
-    elif name in ("Goal",):
-        pygame.draw.circle(surface, color, (x, y), 6, w)
-        pygame.draw.circle(surface, color, (x, y), 2, 1)
-    elif name in ("Waypoint",):
-        pygame.draw.lines(surface, color, False, ((x - 6, y + 4), (x, y - 3), (x + 6, y + 3)), 1)
-        for px, py in ((x - 6, y + 4), (x, y - 3), (x + 6, y + 3)):
-            pygame.draw.circle(surface, color, (px, py), 2)
-    elif name == "Save":
-        pygame.draw.rect(surface, color, pygame.Rect(x - 6, y - 6, 12, 12), w, border_radius=2)
-        pygame.draw.rect(surface, color, pygame.Rect(x - 3, y + 2, 6, 3), 1)
-    elif name == "Load":
-        pygame.draw.lines(surface, color, False, ((x - 6, y - 2), (x - 6, y + 5), (x + 6, y + 5), (x + 6, y - 2), (x + 1, y - 2), (x - 1, y - 5), (x - 5, y - 5)), w)
-        pygame.draw.line(surface, color, (x, y - 4), (x, y + 2), w)
-        pygame.draw.lines(surface, color, False, ((x - 3, y - 1), (x, y + 2), (x + 3, y - 1)), w)
-
-
 def _text(surface, value, pos, font, color):
     surface.blit(font.render(value, True, color), pos)
 
 
-def _button(surface, rect, label, font, active=False, hover=False, *, enabled=True):
-    fill = (68, 54, 32) if active else (HOVER if hover else RAISED)
-    pygame.draw.rect(surface, fill, rect, border_radius=6)
-    pygame.draw.rect(surface, AMBER if active else EDGE, rect, 1, border_radius=6)
-    text_color = MUTED if not enabled else (AMBER if active else TEXT)
-    image = font.render(label, True, text_color)
-    surface.blit(image, image.get_rect(center=rect.center))
+def _fit_text(value: str, font, max_width: int) -> str:
+    if max_width <= 0 or not value:
+        return ""
+    if font.size(value)[0] <= max_width:
+        return value
+    ellipsis = "…"
+    lo, hi = 0, len(value)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.size(value[:mid] + ellipsis)[0] <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (value[:lo] + ellipsis) if lo > 0 else ellipsis
 
 
 def _wrap_text(surface, text, rect, font, color):
-    words = text.split(); lines = []; current = ""
+    words = text.split()
+    lines = []
+    current = ""
     for word in words:
         candidate = f"{current} {word}".strip()
         if font.size(candidate)[0] > rect.width and current:
@@ -1104,5 +1256,7 @@ def _wrap_text(surface, text, rect, font, color):
             current = candidate
     if current:
         lines.append(current)
-    for i, line in enumerate(lines[:3]):
-        _text(surface, line, (rect.x, rect.y + i * (font.get_height() + 2)), font, color)
+    line_h = font.get_height() + 2
+    max_lines = max(1, min(3, rect.height // max(1, line_h)))
+    for i, line in enumerate(lines[:max_lines]):
+        _text(surface, line, (rect.x, rect.y + i * line_h), font, color)

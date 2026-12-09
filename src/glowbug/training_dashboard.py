@@ -1,9 +1,11 @@
 """A bounded-refresh chart dashboard, independent of evaluation throughput."""
+from collections import Counter
 from math import ceil, floor
 from time import perf_counter
 
 import pygame
 
+from . import theme
 from .families import family_color, short_family_name
 
 REFRESH_SECONDS = 0.1
@@ -35,7 +37,7 @@ def _cells(rect: pygame.Rect):
 
 
 def control_rects(rect):
-    return {name: pygame.Rect(cell.right - 38, cell.y + 7, 30, 28)
+    return {name: pygame.Rect(cell.right - 34, cell.y + 6, 28, 28)
             for name, cell in zip(GRAPH_NAMES, _cells(rect))}
 
 
@@ -48,14 +50,24 @@ def graph_at(rect: pygame.Rect, pos: tuple[int, int]) -> str | None:
     return None
 
 
-def _draw_telemetry_strip(surface, rect, fonts, summaries, population_size):
+def _draw_telemetry_strip(surface, rect, fonts, summaries, population_size, *, can_explore: bool = False):
     """Render live numeric diagnostics and per-generation fuel averages (O(1))."""
     from . import app
-    app._panel(surface, rect, fill=app.RAISED, radius=8)
+
+    theme.draw_panel(surface, rect, fill=theme.RAISED, radius=theme.RADIUS_CARD)
     small = fonts["small"]
     num = fonts["number_sm"]
+    hint = "Click any graph to inspect"
+    hint_w = small.size(hint)[0]
+    right_limit = rect.right - 14
+
     if not summaries:
-        app._text(surface, "Diagnostics & Fuel · Waiting for generation 1", (rect.x + 16, rect.y + 18), small, app.MUTED)
+        msg = "Diagnostics & Fuel · Waiting for generation 1"
+        msg_max = max(40, right_limit - (rect.x + 16) - (hint_w + 16 if can_explore else 0))
+        y_mid = rect.y + (rect.height - small.get_height()) // 2
+        msg_rect = app._text(surface, app._fitted_text(msg, small, msg_max), (rect.x + 16, y_mid), small, theme.MUTED)
+        if can_explore and msg_rect.right + 16 + hint_w <= right_limit:
+            app._text(surface, hint, (right_limit - hint_w, y_mid), small, theme.AMBER)
         return
 
     latest = summaries[-1]
@@ -68,24 +80,23 @@ def _draw_telemetry_strip(surface, rect, fonts, summaries, population_size):
     gen_s = (1.0 / gen_sec) if gen_sec > 0 else 0.0
     ep_s = (population_size / gen_sec) if gen_sec > 0 else 0.0
 
-    stag_color = app.CORAL if stag >= 8 else (app.AMBER if stag >= 4 else app.GREEN)
+    stag_color = theme.CORAL if stag >= 8 else (theme.AMBER if stag >= 4 else theme.GREEN)
     row1 = (
         ("Stagnation", f"{stag} gen{'s' if stag != 1 else ''}", "999 gens", stag_color),
-        ("Eff. Mutation", f"{eff_mut:.0f}%", "100%", app.AMBER if eff_mut > 0 else app.TEXT),
-        ("Peak Progress", f"{peak_prog:.0%}", "100%", app.GREEN if peak_prog >= 0.75 else app.TEXT),
-        ("Families", f"{active_fam}", "999", app.TEXT),
-        ("Avg Rays", f"{mean_rays:.1f}", "32.0", app.TEXT),
-        ("Speed", f"{gen_s:.1f} gen/s · {ep_s:.0f} ep/s" if gen_sec > 0 else "—", "99.9 gen/s · 99999 ep/s", app.SECONDARY),
+        ("Eff. Mutation", f"{eff_mut:.0f}%", "100%", theme.AMBER if eff_mut > 0 else theme.TEXT),
+        ("Peak Progress", f"{peak_prog:.0%}", "100%", theme.GREEN if peak_prog >= 0.75 else theme.TEXT),
+        ("Families", f"{active_fam}", "999", theme.TEXT),
+        ("Avg Rays", f"{mean_rays:.1f}", "32.0", theme.TEXT),
+        ("Speed", f"{gen_s:.1f} gen/s · {ep_s:.0f} ep/s" if gen_sec > 0 else "—", "99.9 gen/s · 99999 ep/s", theme.TEXT),
     )
     row2 = (
-        ("Fuel Spent", f"{latest.mean_fuel_consumed:.1f}", "999.9", app.AMBER),
-        ("Fuel Regained", f"{latest.mean_fuel_recharged:.1f}", "999.9", app.GREEN),
-        ("Fuel Remaining", f"{latest.mean_fuel_remaining:.1f}", "999.9", app.SECONDARY),
-        ("Detector Use", f"{latest.mean_detector_fuel_consumed:.2f}", "999.99", app.CORAL),
+        ("Fuel Spent", f"{latest.mean_fuel_consumed:.1f}", "999.9", theme.AMBER, theme.AMBER),
+        ("Fuel Regained", f"{latest.mean_fuel_recharged:.1f}", "999.9", theme.GREEN, theme.TEXT),
+        ("Fuel Remaining", f"{latest.mean_fuel_remaining:.1f}", "999.9", theme.BLUE, theme.TEXT),
+        ("Detector Use", f"{latest.mean_detector_fuel_consumed:.2f}", "999.99", theme.CORAL, theme.TEXT),
     )
 
     ascent_delta = small.get_ascent() - num.get_ascent()
-    right_limit = rect.right - 14
 
     # Row 1: Diagnostics numbers (fixed slots so changing digits never shift neighbors)
     x = rect.x + 16
@@ -98,60 +109,74 @@ def _draw_telemetry_strip(surface, rect, fonts, summaries, population_size):
         slot_w = max(0, right_limit - x) if is_last else (lbl_w + num.size(sample)[0] + 18)
         if x + lbl_w + 16 > right_limit:
             break
-        app._text(surface, lbl, (x, y1_small), small, app.MUTED)
+        app._text(surface, lbl, (x, y1_small), small, theme.MUTED)
         val_max_w = max(12, min(right_limit - (x + lbl_w), slot_w - lbl_w - (0 if is_last else 10)))
         app._text(surface, app._fitted_text(value, num, val_max_w), (x + lbl_w, y1_num), num, color)
         x += slot_w
 
     # Divider
-    pygame.draw.line(surface, app.EDGE, (rect.x + 14, rect.y + 28), (rect.right - 14, rect.y + 28), 1)
+    pygame.draw.line(surface, theme.EDGE, (rect.x + 14, rect.y + 28), (rect.right - 14, rect.y + 28), 1)
 
     # Row 2: Fuel numbers (fixed slots + baseline-aligned with labels)
     x = rect.x + 16
     y2_small = rect.y + 29 + (27 - small.get_height()) // 2
     y2_num = y2_small + ascent_delta
     dot_y = y2_small + round(small.get_ascent() * 0.65)
-    prefix_slot_w = small.size("Gen 9999 Fuel avg:")[0] + 14
-    prefix_text = app._fitted_text(f"Gen {latest.generation} Fuel avg:", small, prefix_slot_w - 8)
-    app._text(surface, prefix_text, (x, y2_small), small, app.MUTED)
+    prefix_slot_w = small.size("Gen 9999 Fuel avg:")[0] + 12
+    prefix_text = app._fitted_text(f"Gen {latest.generation} Fuel avg:", small, prefix_slot_w - 6)
+    app._text(surface, prefix_text, (x, y2_small), small, theme.MUTED)
     x += prefix_slot_w
-    for index, (label, value, sample, color) in enumerate(row2):
+    row2_end_x = x
+    for label, value, sample, dot_color, val_color in row2:
         lbl = f"{label} "
         lbl_w = small.size(lbl)[0]
-        is_last = index == len(row2) - 1
-        slot_w = max(0, right_limit - x) if is_last else (12 + lbl_w + num.size(sample)[0] + 20)
+        slot_w = 12 + lbl_w + num.size(sample)[0] + 18
         if x + 12 + lbl_w + 16 > right_limit:
             break
-        app._aa_circle(surface, color, (x + 4, dot_y), 3)
-        app._text(surface, lbl, (x + 12, y2_small), small, app.SECONDARY)
-        val_max_w = max(12, min(right_limit - (x + 12 + lbl_w), slot_w - 12 - lbl_w - (0 if is_last else 10)))
-        app._text(surface, app._fitted_text(value, num, val_max_w), (x + 12 + lbl_w, y2_num), num, app.TEXT)
+        theme.aa_circle(surface, dot_color, (x + 4, dot_y), 3)
+        app._text(surface, lbl, (x + 12, y2_small), small, theme.MUTED)
+        val_max_w = max(12, min(right_limit - (x + 12 + lbl_w), slot_w - 12 - lbl_w - 10))
+        fitted_val = app._fitted_text(value, num, val_max_w)
+        app._text(surface, fitted_val, (x + 12 + lbl_w, y2_num), num, val_color)
+        row2_end_x = x + 12 + lbl_w + num.size(fitted_val)[0]
         x += slot_w
+
+    if can_explore and row2_end_x + 16 + hint_w <= right_limit:
+        app._text(surface, hint, (right_limit - hint_w, y2_small), small, theme.AMBER)
 
 
 def _fitness(surface, rect, fonts, summaries):
     from . import app
+
     app._text(surface, "Fitness by generation", (rect.x + 20, rect.y + 12), fonts["section"])
-    for x, label, color in ((20, "Best", app.AMBER), (100, "Median", app.GREEN)):
-        pygame.draw.line(surface, color, (rect.x + x, rect.y + 39), (rect.x + x + 12, rect.y + 39), 2)
-        app._text(surface, label, (rect.x + x + 18, rect.y + 32), fonts["small"], app.SECONDARY)
-    plot = pygame.Rect(rect.x + 52, rect.y + 54, rect.width - 72, max(24, rect.height - 78))
+    small = fonts["small"]
+    line_h = small.get_height()
+    swatch_y = rect.y + 34 + line_h // 2
+    for x, label, color in ((20, "Best", theme.AMBER), (100, "Median", theme.GREEN)):
+        pygame.draw.line(surface, color, (rect.x + x, swatch_y), (rect.x + x + 12, swatch_y), 2)
+        app._text(surface, label, (rect.x + x + 18, rect.y + 34), small, theme.SECONDARY)
+    plot = pygame.Rect(rect.x + 52, rect.y + 56, rect.width - 72, max(24, rect.height - 80))
     if not summaries:
-        app._center_text(surface, "Waiting for a complete generation", plot, fonts["small"], app.MUTED)
+        app._center_text(surface, "Waiting for a complete generation", plot, small, theme.MUTED)
         return
     maximum = app._chart_maximum(v for s in summaries for v in (s.best_fitness, s.median_fitness))
-    for fraction in (0, .5, 1):
+    num_font = fonts["number_sm"]
+    label_h = num_font.get_height()
+    for fraction in (0, 0.5, 1):
         y = round(plot.bottom - 1 - (plot.height - 1) * fraction)
-        pygame.draw.line(surface, app.EDGE, (plot.x, y), (plot.right, y))
-        app._text(surface, f"{maximum * fraction:.3g}", (rect.x + 8, y - 7), fonts["number_sm"], app.MUTED)
+        pygame.draw.line(surface, theme.EDGE, (plot.x, y), (plot.right, y))
+        lbl = f"{maximum * fraction:.3g}"
+        lw = num_font.size(lbl)[0]
+        ly = max(plot.y, min(plot.bottom - label_h, y - label_h // 2))
+        app._text(surface, lbl, (plot.x - 8 - lw, ly), num_font, theme.MUTED)
     stride = max(1, len(summaries) // max(1, min(240, plot.width // 2)))
-    for field, color in (("best_fitness", app.AMBER), ("median_fitness", app.GREEN)):
+    for field, color in (("best_fitness", theme.AMBER), ("median_fitness", theme.GREEN)):
         indices = {0, len(summaries) - 1}
         for start in range(0, len(summaries), stride):
             bucket = range(start, min(len(summaries), start + stride))
             indices.add(min(bucket, key=lambda i: getattr(summaries[i], field)))
             indices.add(max(bucket, key=lambda i: getattr(summaries[i], field)))
-        points = [(plot.x + round((i / max(1, len(summaries) - 1) if len(summaries) > 1 else .5) * (plot.width - 1)),
+        points = [(plot.x + round((i / max(1, len(summaries) - 1) if len(summaries) > 1 else 0.5) * (plot.width - 1)),
                    plot.bottom - 1 - round(getattr(summaries[i], field) / maximum * (plot.height - 1)))
                   for i in sorted(indices)]
         if len(points) > 1:
@@ -159,34 +184,43 @@ def _fitness(surface, rect, fonts, summaries):
         if len(summaries) <= 60:
             for point in points:
                 pygame.draw.circle(surface, color, point, 3)
-    app._text(surface, str(summaries[0].generation), (plot.x, plot.bottom + 3), fonts["number_sm"], app.MUTED)
+    app._text(surface, str(summaries[0].generation), (plot.x, plot.bottom + 3), num_font, theme.MUTED)
     end = str(summaries[-1].generation)
     if len(summaries) > 1:
-        app._text(surface, end, (plot.right - fonts["number_sm"].size(end)[0], plot.bottom + 3), fonts["number_sm"], app.MUTED)
+        app._text(surface, end, (plot.right - num_font.size(end)[0], plot.bottom + 3), num_font, theme.MUTED)
 
 
 def _progress_chart(surface, rect, fonts, summaries):
     from . import app
+
     app._text(surface, GRAPH_TITLES["progress"], (rect.x + 20, rect.y + 12), fonts["section"])
-    for x, label, color in ((20, "Peak", app.AMBER), (96, "Median", app.GREEN)):
-        pygame.draw.line(surface, color, (rect.x + x, rect.y + 39), (rect.x + x + 12, rect.y + 39), 2)
-        app._text(surface, label, (rect.x + x + 18, rect.y + 32), fonts["small"], app.SECONDARY)
-    plot = pygame.Rect(rect.x + 52, rect.y + 54, rect.width - 72, max(24, rect.height - 78))
+    small = fonts["small"]
+    line_h = small.get_height()
+    swatch_y = rect.y + 34 + line_h // 2
+    for x, label, color in ((20, "Peak", theme.AMBER), (96, "Median", theme.GREEN)):
+        pygame.draw.line(surface, color, (rect.x + x, swatch_y), (rect.x + x + 12, swatch_y), 2)
+        app._text(surface, label, (rect.x + x + 18, rect.y + 34), small, theme.SECONDARY)
+    plot = pygame.Rect(rect.x + 52, rect.y + 56, rect.width - 72, max(24, rect.height - 80))
     if not summaries:
-        app._center_text(surface, "Corridor progress appears after a complete generation", plot, fonts["small"], app.MUTED)
+        app._center_text(surface, "Corridor progress appears after a complete generation", plot, small, theme.MUTED)
         return
+    num_font = fonts["number_sm"]
+    label_h = num_font.get_height()
     for fraction in (0.0, 0.5, 1.0):
         y = round(plot.bottom - 1 - (plot.height - 1) * fraction)
-        pygame.draw.line(surface, app.EDGE, (plot.x, y), (plot.right, y))
-        app._text(surface, f"{fraction:.0%}", (rect.x + 8, y - 7), fonts["number_sm"], app.MUTED)
+        pygame.draw.line(surface, theme.EDGE, (plot.x, y), (plot.right, y))
+        lbl = f"{fraction:.0%}"
+        lw = num_font.size(lbl)[0]
+        ly = max(plot.y, min(plot.bottom - label_h, y - label_h // 2))
+        app._text(surface, lbl, (plot.x - 8 - lw, ly), num_font, theme.MUTED)
     stride = max(1, len(summaries) // max(1, min(240, plot.width // 2)))
-    for field, color in (("best_goal_progress", app.AMBER), ("median_goal_progress", app.GREEN)):
+    for field, color in (("best_goal_progress", theme.AMBER), ("median_goal_progress", theme.GREEN)):
         indices = {0, len(summaries) - 1}
         for start in range(0, len(summaries), stride):
             bucket = range(start, min(len(summaries), start + stride))
             indices.add(min(bucket, key=lambda i: getattr(summaries[i], field, 0.0)))
             indices.add(max(bucket, key=lambda i: getattr(summaries[i], field, 0.0)))
-        points = [(plot.x + round((i / max(1, len(summaries) - 1) if len(summaries) > 1 else .5) * (plot.width - 1)),
+        points = [(plot.x + round((i / max(1, len(summaries) - 1) if len(summaries) > 1 else 0.5) * (plot.width - 1)),
                    plot.bottom - 1 - round(max(0.0, min(1.0, getattr(summaries[i], field, 0.0))) * (plot.height - 1)))
                   for i in sorted(indices)]
         if len(points) > 1:
@@ -194,10 +228,10 @@ def _progress_chart(surface, rect, fonts, summaries):
         if len(summaries) <= 60:
             for point in points:
                 pygame.draw.circle(surface, color, point, 3)
-    app._text(surface, str(summaries[0].generation), (plot.x, plot.bottom + 3), fonts["number_sm"], app.MUTED)
+    app._text(surface, str(summaries[0].generation), (plot.x, plot.bottom + 3), num_font, theme.MUTED)
     end = str(summaries[-1].generation)
     if len(summaries) > 1:
-        app._text(surface, end, (plot.right - fonts["number_sm"].size(end)[0], plot.bottom + 3), fonts["number_sm"], app.MUTED)
+        app._text(surface, end, (plot.right - num_font.size(end)[0], plot.bottom + 3), num_font, theme.MUTED)
 
 
 def _bar_widths(values: list[float], width: int) -> list[int]:
@@ -229,33 +263,48 @@ def _bar_widths(values: list[float], width: int) -> list[int]:
 def _draw_stacked_bar_card(surface, rect, fonts, title, gen_text, segments, legend_items):
     """Draw a compact per-generation 100% stacked bar with numeric breakdowns."""
     from . import app
+
     app._text(surface, title, (rect.x + 20, rect.y + 12), fonts["section"])
     if gen_text:
         gen_w = fonts["number_sm"].size(gen_text)[0]
-        app._text(surface, gen_text, (rect.right - 48 - gen_w, rect.y + 14), fonts["number_sm"], app.MUTED)
+        app._text(surface, gen_text, (rect.right - 44 - gen_w, rect.y + 14), fonts["number_sm"], theme.MUTED)
     body = pygame.Rect(rect.x + 20, rect.y + 44, rect.width - 40, max(24, rect.height - 56))
     total = sum(val for _, val, _ in segments)
     if not segments or total <= 0:
-        app._center_text(surface, "Waiting for a complete generation", body, fonts["small"], app.MUTED)
+        app._center_text(surface, "Waiting for a complete generation", body, fonts["small"], theme.MUTED)
         return
 
     bar_h = min(34, max(22, body.height // 4))
     bar_rect = pygame.Rect(body.x, body.y + 4, body.width, bar_h)
-    pygame.draw.rect(surface, app.BG, bar_rect, border_radius=6)
+    radius = theme.RADIUS_CONTROL
+    pygame.draw.rect(surface, theme.BG, bar_rect, border_radius=radius)
     widths = _bar_widths([val for _, val, _ in segments], bar_rect.width)
+    nonzero_indices = [i for i, w in enumerate(widths) if w > 0]
+    first_idx = nonzero_indices[0] if nonzero_indices else -1
+    last_idx = nonzero_indices[-1] if nonzero_indices else -1
     left = bar_rect.x
     num_font = fonts["number_sm"]
-    for (_, value, color), seg_w in zip(segments, widths):
+    for idx, ((_, value, color), seg_w) in enumerate(zip(segments, widths)):
         if seg_w <= 0:
             continue
         seg_rect = pygame.Rect(left, bar_rect.y, seg_w, bar_rect.height)
-        pygame.draw.rect(surface, color, seg_rect)
+        r_left = radius if idx == first_idx else 0
+        r_right = radius if idx == last_idx else 0
+        pygame.draw.rect(
+            surface,
+            color,
+            seg_rect,
+            border_top_left_radius=r_left,
+            border_bottom_left_radius=r_left,
+            border_top_right_radius=r_right,
+            border_bottom_right_radius=r_right,
+        )
         pct_text = f"{value / total:.0%}"
         if seg_w >= num_font.size(pct_text)[0] + 8:
-            img = num_font.render(pct_text, True, app.BG)
+            img = num_font.render(pct_text, True, theme.BG)
             surface.blit(img, (left + (seg_w - img.get_width()) // 2, bar_rect.y + (bar_rect.height - img.get_height()) // 2))
         left += seg_w
-    pygame.draw.rect(surface, app.EDGE, bar_rect, 1, border_radius=6)
+    pygame.draw.rect(surface, theme.EDGE, bar_rect, 1, border_radius=radius)
 
     grid_y = bar_rect.bottom + 12
     avail_h = max(0, body.bottom - grid_y)
@@ -268,12 +317,12 @@ def _draw_stacked_bar_card(surface, rect, fonts, title, gen_text, segments, lege
         row, col = divmod(idx, cols)
         x = body.x + col * (col_w + 12)
         y = grid_y + row * row_h
-        app._aa_circle(surface, color, (x + 5, y + 8), 4)
+        theme.aa_circle(surface, color, (x + 5, y + 8), 4)
         num_w = num_font.size(num_str)[0]
         label_max = max(24, col_w - num_w - 20)
         fitted = app._fitted_text(label, fonts["small"], label_max)
-        app._text(surface, fitted, (x + 15, y + 1), fonts["small"], app.SECONDARY)
-        app._text(surface, num_str, (x + col_w - num_w, y + 1), num_font, app.TEXT)
+        app._text(surface, fitted, (x + 15, y + 1), fonts["small"], theme.SECONDARY)
+        app._text(surface, num_str, (x + col_w - num_w, y + 1), num_font, theme.TEXT)
 
 
 def _draw_hidden_outcomes(surface, rect, fonts, summaries):
@@ -282,10 +331,10 @@ def _draw_hidden_outcomes(surface, rect, fonts, summaries):
         return
     latest = summaries[-1]
     rows = (
-        ("Goal reached", latest.success_count, (76, 195, 138)),
-        ("Collisions", latest.collision_count, (229, 91, 91)),
-        ("Out of fuel", latest.out_of_fuel_count, (245, 185, 66)),
-        ("Timeouts", latest.timeout_count, (116, 169, 226)),
+        ("Goal reached", latest.success_count, theme.GREEN),
+        ("Collisions", latest.collision_count, theme.CORAL),
+        ("Out of fuel", latest.out_of_fuel_count, theme.AMBER),
+        ("Timeouts", latest.timeout_count, theme.BLUE),
     )
     total = max(1, sum(v for _, v, _ in rows))
     legend = [(label, f"{count} ({count / total:.0%})", color) for label, count, color in rows]
@@ -305,7 +354,7 @@ def _draw_hidden_families(surface, rect, fonts, family_history):
         top = ordered[:max_legend - 1]
         other_count = sum(c for _, c in ordered[max_legend - 1:])
         legend = [(short_family_name(name), f"{count} ({count / total:.0%})", family_color(name)) for name, count in top]
-        legend.append((f"Other ({len(ordered) - len(top)})", f"{other_count} ({other_count / total:.0%})", (122, 131, 145)))
+        legend.append((f"Other ({len(ordered) - len(top)})", f"{other_count} ({other_count / total:.0%})", theme.MUTED))
     else:
         legend = [(short_family_name(name), f"{count} ({count / total:.0%})", family_color(name)) for name, count in ordered]
     _draw_stacked_bar_card(surface, rect, fonts, GRAPH_TITLES["families"], f"Gen {generation} · {len(ordered)}", segments, legend)
@@ -318,10 +367,10 @@ def _draw_hidden_progress(surface, rect, fonts, summaries):
     latest = summaries[-1]
     b0, b1, b2, b3 = getattr(latest, "progress_buckets", (0, 0, 0, 0))
     rows = (
-        ("75–100% / Goal", b3, (76, 195, 138)),
-        ("50–75%", b2, (245, 185, 66)),
-        ("25–50%", b1, (116, 169, 226)),
-        ("< 25%", b0, (122, 131, 145)),
+        ("75–100% / Goal", b3, theme.GREEN),
+        ("50–75%", b2, theme.AMBER),
+        ("25–50%", b1, theme.BLUE),
+        ("< 25%", b0, theme.MUTED),
     )
     total = max(1, sum(v for _, v, _ in rows))
     legend = [(label, f"{count} ({count / total:.0%})", color) for label, count, color in rows]
@@ -330,26 +379,28 @@ def _draw_hidden_progress(surface, rect, fonts, summaries):
 
 def draw_dashboard(surface, rect, fonts, mouse, state, focus=None):
     from . import app
+
     summaries = state.summaries
     visibility = tuple(getattr(state, "dashboard_visibility", {}).get(name, True) for name in GRAPH_NAMES)
+    can_explore = app._can_explore_graphs(state)
     data_token = (id(summaries), len(summaries), id(summaries[0]) if summaries else 0,
                   id(summaries[-1]) if summaries else 0, state.summary_revision)
     run_token = id(state.run)
     token = (rect.size, run_token, data_token,
-             state.graph_max_generations, app.active_family_palette(), visibility)
+             state.graph_max_generations, app.active_family_palette(), can_explore, visibility)
     cached = getattr(state, "_dashboard_cache", None)
     now = perf_counter()
     must_resize = cached is None or cached[0][0] != rect.size or cached[0][1] != run_token
-    visibility_changed = cached is not None and cached[0][-1] != visibility
-    if must_resize or visibility_changed or (token != cached[0] and now - cached[1] >= REFRESH_SECONDS):
+    state_changed = cached is not None and (cached[0][-1] != visibility or cached[0][-2] != can_explore)
+    if must_resize or state_changed or (token != cached[0] and now - cached[1] >= REFRESH_SECONDS):
         layer = cached[2] if (cached is not None and cached[2].get_size() == rect.size) else pygame.Surface(rect.size)
-        layer.fill(app.SURFACE)
+        layer.fill(theme.SURFACE)
         local_rect = layer.get_rect()
         strip_rect = pygame.Rect(local_rect.x, local_rect.y, local_rect.width, STRIP_HEIGHT)
-        _draw_telemetry_strip(layer, strip_rect, fonts, summaries, state.population_size)
+        _draw_telemetry_strip(layer, strip_rect, fonts, summaries, state.population_size, can_explore=can_explore)
         fitness, outcomes, families, progress = _cells(local_rect)
         for cell in (fitness, outcomes, families, progress):
-            app._panel(layer, cell, fill=app.RAISED, radius=10)
+            theme.draw_panel(layer, cell, fill=theme.RAISED, radius=theme.RADIUS_CARD)
         visible = (tuple(summaries[-state.graph_max_generations:] if state.graph_max_generations > 0 else summaries)
                    if any(visibility) else ())
         if visibility[0]:
@@ -379,20 +430,30 @@ def draw_dashboard(surface, rect, fonts, mouse, state, focus=None):
         state.family_history.draw_hover(surface, families, fonts, mouse)
     for name, button in control_rects(rect).items():
         shown = visibility[GRAPH_NAMES.index(name)]
-        app._draw_control_button(surface, button, "", fonts, mouse, focus, f"graph_{name}",
-                                 active=shown, icon="eye" if shown else "eye_off")
-        if button.collidepoint(mouse) or focus == ("training", f"graph_{name}"):
-            app._draw_tooltip(surface, f"Hide {GRAPH_TITLES[name].lower()}" if shown else f"Show {GRAPH_TITLES[name].lower()}", button, fonts)
-    # When training is idle/paused/completed, highlight hovered graph cards to signal zoom/explore.
-    can_explore = app._can_explore_graphs(state)
+        is_hover = button.collidepoint(mouse)
+        is_focus = focus == ("training", f"graph_{name}")
+        theme.draw_icon_button(
+            surface,
+            button,
+            "eye" if shown else "eye_off",
+            hover=is_hover,
+            active=False,
+            focus=is_focus,
+            radius=theme.RADIUS_CONTROL,
+        )
+        if is_hover or is_focus:
+            app._draw_tooltip(
+                surface,
+                f"Hide {GRAPH_TITLES[name].lower()}" if shown else f"Show {GRAPH_TITLES[name].lower()}",
+                button,
+                fonts,
+            )
+    # When training is idle/paused/completed, highlight hovered graph cards to signal inspection.
     if can_explore:
         hovered_graph = graph_at(rect, mouse)
         if hovered_graph is not None:
             cell = _cells(rect)[GRAPH_NAMES.index(hovered_graph)]
-            pygame.draw.rect(surface, app.AMBER, cell, 1, border_radius=10)
-        hint = "Click any graph to zoom & explore"
-        hw = fonts["small"].size(hint)[0]
-        app._text(surface, hint, (rect.right - 16 - hw, rect.y + 33), fonts["small"], app.AMBER)
+            pygame.draw.rect(surface, theme.AMBER, cell, 1, border_radius=theme.RADIUS_CARD)
 
 
 class GraphExplorer:
@@ -509,76 +570,113 @@ class GraphExplorer:
 
     def draw(self, surface: pygame.Surface, bounds_rect: pygame.Rect, fonts: dict, mouse: tuple[int, int], state) -> None:
         from . import app
+
         surface.blit(app._get_scrim(surface.get_size(), 185), (0, 0))
         panel = bounds_rect.inflate(-36, -24)
         self._panel_rect = panel
-        app._panel(surface, panel, fill=app.SURFACE, radius=12)
-        pygame.draw.rect(surface, app.EDGE_LIGHT, panel, 1, border_radius=12)
+        theme.draw_panel(surface, panel, fill=theme.SURFACE, radius=theme.RADIUS_PANEL, border=theme.EDGE_LIGHT)
 
         summaries = state.summaries or []
         total = len(summaries)
         lo, hi = self._window_indices(total)
         visible = summaries[lo:hi + 1] if summaries else []
 
-        # Header & graph tabs
+        # Header title
         app._text(surface, GRAPH_TITLES[self.graph], (panel.x + 22, panel.y + 16), fonts["title"])
-        tab_x = panel.x + 22
-        tab_y = panel.y + 52
-        self._tabs = {}
-        for key, label in self.TAB_LABELS:
-            tw = max(84, fonts["small"].size(label)[0] + 24)
-            trect = pygame.Rect(tab_x, tab_y, tw, 30)
-            self._tabs[key] = trect
-            active = key == self.graph
-            app._draw_control_button(surface, trect, label, fonts, mouse, None, f"exp_tab_{key}", active=active)
-            tab_x += tw + 8
 
-        # Zoom & Close buttons on top-right
-        btn_y = panel.y + 18
-        close_r = pygame.Rect(panel.right - 92, btn_y, 70, 32)
-        reset_r = pygame.Rect(close_r.x - 74, btn_y, 66, 32)
-        zin_r = pygame.Rect(reset_r.x - 40, btn_y, 34, 32)
-        zout_r = pygame.Rect(zin_r.x - 40, btn_y, 34, 32)
+        # Top-right flat ghost icon controls: zoom_out, zoom_in, reset | close
+        btn_y = panel.y + 14
+        btn_sz = theme.ICON_BTN_SIZE
+        close_r = pygame.Rect(panel.right - 18 - btn_sz, btn_y, btn_sz, btn_sz)
+        div_x = close_r.x - 8
+        reset_r = pygame.Rect(div_x - 8 - btn_sz, btn_y, btn_sz, btn_sz)
+        zin_r = pygame.Rect(reset_r.x - 4 - btn_sz, btn_y, btn_sz, btn_sz)
+        zout_r = pygame.Rect(zin_r.x - 4 - btn_sz, btn_y, btn_sz, btn_sz)
         self._buttons = {"close": close_r, "reset": reset_r, "zoom_in": zin_r, "zoom_out": zout_r}
-        app._draw_control_button(surface, zout_r, "−", fonts, mouse, None, "exp_zout")
-        app._draw_control_button(surface, zin_r, "+", fonts, mouse, None, "exp_zin")
-        app._draw_control_button(surface, reset_r, "Reset", fonts, mouse, None, "exp_reset")
-        app._draw_control_button(surface, close_r, "Done", fonts, mouse, None, "exp_close", primary=True)
+
+        pygame.draw.line(surface, theme.EDGE, (div_x, btn_y + 6), (div_x, btn_y + btn_sz - 6), 1)
+        for key, icon_name, tip_text in (
+            ("zoom_out", "zoom_out", "Zoom out (−)"),
+            ("zoom_in", "zoom_in", "Zoom in (+)"),
+            ("reset", "restart", "Reset zoom"),
+            ("close", "close", "Close (Esc)"),
+        ):
+            brect = self._buttons[key]
+            hovered = brect.collidepoint(mouse)
+            theme.draw_icon_button(surface, brect, icon_name, hover=hovered, radius=theme.RADIUS_CONTROL)
+            if hovered:
+                app._draw_tooltip(surface, tip_text, brect, fonts)
+
+        # Graph selector segmented control
+        tab_y = panel.y + 52
+        seg_pad = 3
+        seg_gap = 2
+        item_h = 26
+        track_h = item_h + seg_pad * 2
+        tab_widths = [max(80, fonts["small"].size(label)[0] + 24) for _, label in self.TAB_LABELS]
+        track_w = seg_pad * 2 + sum(tab_widths) + seg_gap * (len(tab_widths) - 1)
+        track_rect = pygame.Rect(panel.x + 22, tab_y, track_w, track_h)
+        theme.draw_segmented_track(surface, track_rect, radius=theme.RADIUS_CARD)
+
+        self._tabs = {}
+        tx = track_rect.x + seg_pad
+        for (key, label), tw in zip(self.TAB_LABELS, tab_widths):
+            trect = pygame.Rect(tx, track_rect.y + seg_pad, tw, item_h)
+            self._tabs[key] = trect
+            theme.draw_segmented_item(
+                surface,
+                trect,
+                label,
+                fonts["small"],
+                active=(key == self.graph),
+                hover=trect.collidepoint(mouse),
+                radius=theme.RADIUS_CONTROL,
+            )
+            tx += tw + seg_gap
 
         zoom_factor = 1.0 / max(1e-6, self.view_end - self.view_start)
         range_label = (f"{zoom_factor:.1f}× · Gen {visible[0].generation}–{visible[-1].generation} of {total}"
                        if visible else "No completed generations")
-        rw = fonts["number_sm"].size(range_label)[0]
-        app._text(surface, range_label, (panel.right - 22 - rw, tab_y + 7), fonts["number_sm"], app.SECONDARY)
+        max_range_w = panel.right - 22 - (track_rect.right + 14)
+        if max_range_w >= 48:
+            fitted_range = app._fitted_text(range_label, fonts["number_sm"], max_range_w)
+            rw = fonts["number_sm"].size(fitted_range)[0]
+            ry = tab_y + (track_h - fonts["number_sm"].get_height()) // 2
+            app._text(surface, fitted_range, (panel.right - 22 - rw, ry), fonts["number_sm"], theme.SECONDARY)
+
+        # Bottom detail strip sized first so plot never overlaps it on shorter windows
+        detail_h = 72 if panel.height >= 440 else 54
+        detail_rect = pygame.Rect(panel.x + 22, panel.bottom - 14 - detail_h, panel.width - 44, detail_h)
 
         # Main plot area
-        plot = pygame.Rect(panel.x + 68, tab_y + 44, panel.width - 96, max(120, panel.height - 216))
+        plot_top = tab_y + track_h + 12
+        plot_h = max(80, detail_rect.y - 30 - plot_top)
+        plot = pygame.Rect(panel.x + 68, plot_top, panel.width - 90, plot_h)
         self._plot_rect = plot
-        pygame.draw.rect(surface, app.SURFACE, plot, border_radius=8)
-        pygame.draw.rect(surface, app.EDGE, plot, 1, border_radius=8)
+        theme.draw_panel(surface, plot, fill=theme.BG, radius=theme.RADIUS_CARD, border=theme.EDGE)
 
         hovered_idx = None
         if visible:
             if self.graph == "fitness":
                 self._draw_line_series(
                     surface, plot, fonts, visible,
-                    (("Best", "best_fitness", app.AMBER), ("Median", "median_fitness", app.GREEN)),
+                    (("Best", "best_fitness", theme.AMBER), ("Median", "median_fitness", theme.GREEN)),
                     is_percent=False,
                 )
             elif self.graph == "outcomes":
                 self._draw_line_series(
                     surface, plot, fonts, visible,
-                    (("Goal reached", "success_count", (76, 195, 138)),
-                     ("Collisions", "collision_count", (229, 91, 91)),
-                     ("Out of fuel", "out_of_fuel_count", (245, 185, 66)),
-                     ("Timeouts", "timeout_count", (116, 169, 226))),
+                    (("Goal reached", "success_count", theme.GREEN),
+                     ("Collisions", "collision_count", theme.CORAL),
+                     ("Out of fuel", "out_of_fuel_count", theme.AMBER),
+                     ("Timeouts", "timeout_count", theme.BLUE)),
                     is_percent=False,
                 )
             elif self.graph == "progress":
                 self._draw_line_series(
                     surface, plot, fonts, visible,
-                    (("Peak progress", "best_goal_progress", app.AMBER),
-                     ("Median progress", "median_goal_progress", app.GREEN)),
+                    (("Peak progress", "best_goal_progress", theme.AMBER),
+                     ("Median progress", "median_goal_progress", theme.GREEN)),
                     is_percent=True,
                 )
             elif self.graph == "families":
@@ -590,22 +688,28 @@ class GraphExplorer:
             for t in range(tick_count):
                 frac = t / max(1, tick_count - 1) if tick_count > 1 else 0.0
                 idx = round(frac * (n_vis - 1))
-                tx = plot.x + round(frac * (plot.width - 1))
-                pygame.draw.line(surface, app.EDGE_LIGHT, (tx, plot.bottom), (tx, plot.bottom + 5), 1)
+                tx_tick = plot.x + round(frac * (plot.width - 1))
+                pygame.draw.line(surface, theme.EDGE_LIGHT, (tx_tick, plot.bottom), (tx_tick, plot.bottom + 5), 1)
                 lbl = f"G{visible[idx].generation}"
                 lw = fonts["number_sm"].size(lbl)[0]
-                app._text(surface, lbl, (max(plot.x, min(plot.right - lw, tx - lw // 2)), plot.bottom + 8), fonts["number_sm"], app.MUTED)
+                app._text(surface, lbl, (max(plot.x, min(plot.right - lw, tx_tick - lw // 2)), plot.bottom + 8),
+                          fonts["number_sm"], theme.MUTED)
 
             # Vertical crosshair on hover
             if plot.collidepoint(mouse):
                 frac = (mouse[0] - plot.x) / max(1, plot.width - 1)
                 hovered_idx = max(0, min(n_vis - 1, round(frac * (n_vis - 1))))
                 cx = plot.x + round((hovered_idx / max(1, n_vis - 1) if n_vis > 1 else 0.5) * (plot.width - 1))
-                pygame.draw.line(surface, app.TEXT, (cx, plot.y + 1), (cx, plot.bottom - 1), 1)
+                pygame.draw.line(surface, theme.TEXT, (cx, plot.y + 1), (cx, plot.bottom - 1), 1)
 
-        # Detailed bottom readout strip
-        detail_rect = pygame.Rect(panel.x + 22, plot.bottom + 32, panel.width - 44, panel.bottom - plot.bottom - 46)
-        app._panel(surface, detail_rect, fill=app.RAISED, radius=8)
+        # Detailed bottom readout strip (clipped and spacing-safe)
+        theme.draw_panel(surface, detail_rect, fill=theme.RAISED, radius=theme.RADIUS_CARD)
+        old_clip = surface.get_clip()
+        inner_detail = detail_rect.inflate(-16, -6)
+        surface.set_clip(inner_detail.clip(old_clip) if old_clip else inner_detail)
+        small = fonts["small"]
+        line_h = small.get_height()
+        max_text_w = max(24, detail_rect.width - 24)
         inspected = visible[hovered_idx] if (visible and hovered_idx is not None) else (visible[-1] if visible else None)
         if inspected is not None:
             tag = "Hovered" if hovered_idx is not None else "Latest"
@@ -617,29 +721,41 @@ class GraphExplorer:
                      f"Fuel {inspected.out_of_fuel_count} · Time {inspected.timeout_count}   |   "
                      f"Fuel avg: Spent {inspected.mean_fuel_consumed:.1f} · Regained {inspected.mean_fuel_recharged:.1f} · "
                      f"Remaining {inspected.mean_fuel_remaining:.1f} · Det {inspected.mean_detector_fuel_consumed:.2f}")
-            app._text(surface, app._fitted_text(line1, fonts["small"], detail_rect.width - 24), (detail_rect.x + 12, detail_rect.y + 8), fonts["small"], app.TEXT)
-            app._text(surface, app._fitted_text(line2, fonts["small"], detail_rect.width - 24), (detail_rect.x + 12, detail_rect.y + 29), fonts["small"], app.SECONDARY)
+            y_line1 = detail_rect.y + 8
+            app._text(surface, app._fitted_text(line1, small, max_text_w), (detail_rect.x + 12, y_line1), small, theme.TEXT)
+            y_line2 = y_line1 + line_h + 4
+            if y_line2 + line_h <= detail_rect.bottom - 6:
+                app._text(surface, app._fitted_text(line2, small, max_text_w), (detail_rect.x + 12, y_line2), small, theme.SECONDARY)
         hint_bottom = "Wheel to zoom · Drag or Left/Right to pan · 1–4 switch graph · 0 reset · Esc close"
-        app._text(surface, hint_bottom, (detail_rect.x + 12, detail_rect.bottom - 18), fonts["small"], app.MUTED)
+        y_hint = detail_rect.bottom - line_h - 6
+        if inspected is None or y_hint >= detail_rect.y + 8 + (line_h + 4) * 2:
+            app._text(surface, app._fitted_text(hint_bottom, small, max_text_w), (detail_rect.x + 12, y_hint), small, theme.MUTED)
+        surface.set_clip(old_clip)
 
     def _draw_line_series(self, surface, plot, fonts, visible, series, *, is_percent: bool):
         from . import app
+
         if is_percent:
             maximum = 1.0
         else:
             maximum = app._chart_maximum(getattr(s, f, 0.0) for s in visible for _, f, _ in series)
+        num_font = fonts["number_sm"]
+        label_h = num_font.get_height()
         for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
             y = round(plot.bottom - 1 - (plot.height - 1) * frac)
-            pygame.draw.line(surface, app.EDGE, (plot.x + 1, y), (plot.right - 1, y), 1)
+            pygame.draw.line(surface, theme.EDGE, (plot.x + 1, y), (plot.right - 1, y), 1)
             lbl = f"{frac:.0%}" if is_percent else f"{maximum * frac:.3g}"
-            lw = fonts["number_sm"].size(lbl)[0]
-            app._text(surface, lbl, (plot.x - 10 - lw, y - 7), fonts["number_sm"], app.MUTED)
+            lw = num_font.size(lbl)[0]
+            ly = max(plot.y, min(plot.bottom - label_h, y - label_h // 2))
+            app._text(surface, lbl, (plot.x - 8 - lw, ly), num_font, theme.MUTED)
         # Legend inside top-left of plot
+        small = fonts["small"]
+        swatch_y = plot.y + 8 + small.get_height() // 2
         lx = plot.x + 14
         for label, _, color in series:
-            pygame.draw.line(surface, color, (lx, plot.y + 14), (lx + 14, plot.y + 14), 3)
-            app._text(surface, label, (lx + 20, plot.y + 7), fonts["small"], app.SECONDARY)
-            lx += fonts["small"].size(label)[0] + 38
+            pygame.draw.line(surface, color, (lx, swatch_y), (lx + 14, swatch_y), 3)
+            app._text(surface, label, (lx + 20, plot.y + 8), small, theme.SECONDARY)
+            lx += small.size(label)[0] + 38
         n = len(visible)
         stride = max(1, n // max(2, plot.width))
         show_dots = n <= 80
@@ -665,11 +781,11 @@ class GraphExplorer:
 
     def _draw_families_zoomed(self, surface, plot, fonts, family_history, lo: int, hi: int, mouse):
         from . import app
+
         pts = family_history.points[lo:hi + 1] if family_history.points else []
         if not pts:
-            app._center_text(surface, "No family history recorded", plot, fonts["small"], app.MUTED)
+            app._center_text(surface, "No family history recorded", plot, fonts["small"], theme.MUTED)
             return
-        from collections import Counter
         max_cols = max(2, min(plot.width, 320))
         stride = max(1, ceil(len(pts) / max_cols))
         columns = []
@@ -688,7 +804,7 @@ class GraphExplorer:
         h = plot.height
         w_minus_1 = plot.width - 1
         clip = surface.get_clip()
-        surface.set_clip(plot)
+        surface.set_clip(plot.inflate(-2, -2))
         for index, (a, b) in enumerate(zip(columns, columns[1:])):
             x0 = plot.x + round(index * w_minus_1 / denom)
             x1 = plot.x + round((index + 1) * w_minus_1 / denom)
@@ -702,11 +818,14 @@ class GraphExplorer:
                 if y0 != y1 or y2 != y3:
                     pygame.draw.polygon(surface, family_history._color_for(name), ((x0, y0), (x0, y1), (x1, y2), (x1, y3)))
         surface.set_clip(clip)
+        num_font = fonts["number_sm"]
+        label_h = num_font.get_height()
         for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-            y = round(plot.bottom - frac * plot.height)
+            y = round(plot.bottom - 1 - frac * (plot.height - 1))
             lbl = f"{frac:.0%}"
-            lw = fonts["number_sm"].size(lbl)[0]
-            app._text(surface, lbl, (plot.x - 10 - lw, y - 7), fonts["number_sm"], app.MUTED)
+            lw = num_font.size(lbl)[0]
+            ly = max(plot.y, min(plot.bottom - label_h, y - label_h // 2))
+            app._text(surface, lbl, (plot.x - 8 - lw, ly), num_font, theme.MUTED)
         if plot.collidepoint(mouse):
             fraction = (mouse[0] - plot.x) / max(1, plot.width - 1)
             generation, counts = pts[min(len(pts) - 1, round(fraction * (len(pts) - 1)))]
@@ -717,10 +836,5 @@ class GraphExplorer:
                 cumulative += counts[name] / total
                 if height_fraction <= cumulative:
                     label = f"Gen {generation} · {name} · {counts[name] / total:.1%} ({counts[name]}/{total})"
-                    image = fonts["small"].render(label, True, app.TEXT)
-                    tip = pygame.Rect(mouse[0] + 12, mouse[1] - 32, image.get_width() + 16, image.get_height() + 12)
-                    tip.clamp_ip(plot)
-                    pygame.draw.rect(surface, app.RAISED, tip, border_radius=6)
-                    pygame.draw.rect(surface, app.EDGE_LIGHT, tip, 1, border_radius=6)
-                    surface.blit(image, (tip.x + 8, tip.y + 6))
+                    app._draw_tooltip(surface, label, pygame.Rect(mouse[0], mouse[1] - 4, 1, 1), fonts)
                     break

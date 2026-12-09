@@ -8,6 +8,8 @@ from tkinter import filedialog
 
 import pygame
 
+from . import theme
+
 _dialog_root = None
 
 
@@ -35,79 +37,158 @@ def _inspector(state):
     return state.inspector or (review.inspector if review else None)
 
 
-def _rects(layout):
-    panel = pygame.Rect(0, 0, 620, 380)
-    panel.center = layout.content_rect.center
+def _surface_size(layout):
+    display = pygame.display.get_surface()
+    if display is not None:
+        return display.get_size()
+    return (layout.content_rect.right + 24, layout.content_rect.bottom + 24)
+
+
+def _rects(layout, surface_size=None):
+    sw, sh = surface_size if surface_size is not None else _surface_size(layout)
+    pw = min(620, max(380, sw - 32))
+    ph = min(396, max(360, sh - 32))
+    panel = pygame.Rect((sw - pw) // 2, (sh - ph) // 2, pw, ph)
+    pad = 24
+    inner_w = panel.width - pad * 2
+    btn_gap = 12
+    half_w = (inner_w - btn_gap) // 2
+    btn_h = theme.CONTROL_HEIGHT
+    icon_s = theme.ICON_BTN_SIZE
     return {
-        "open": pygame.Rect(layout.content_rect.right - 196, layout.content_rect.y + 16, 172, 34),
-        "import_direct": pygame.Rect(layout.content_rect.right - 388, layout.content_rect.y + 16, 180, 34),
+        "open": pygame.Rect(layout.content_rect.right - 24 - 96, layout.content_rect.y + 16, 96, btn_h),
+        "import_direct": pygame.Rect(layout.content_rect.right - 24 - 96 - 8 - 100, layout.content_rect.y + 16, 100, btn_h),
         "panel": panel,
-        "export_generation": pygame.Rect(panel.x + 24, panel.y + 88, 278, 36),
-        "import_generation": pygame.Rect(panel.x + 318, panel.y + 88, 278, 36),
-        "previous": pygame.Rect(panel.x + 24, panel.y + 178, 36, 32),
-        "next": pygame.Rect(panel.right - 60, panel.y + 178, 36, 32),
-        "export_specimen": pygame.Rect(panel.x + 24, panel.y + 228, 278, 36),
-        "import_specimen": pygame.Rect(panel.x + 318, panel.y + 228, 278, 36),
-        "close": pygame.Rect(panel.right - 120, panel.bottom - 48, 96, 32),
+        "close_x": pygame.Rect(panel.right - pad - icon_s, panel.y + 16, icon_s, icon_s),
+        "export_generation": pygame.Rect(panel.x + pad, panel.y + 84, half_w, btn_h),
+        "import_generation": pygame.Rect(panel.x + pad + half_w + btn_gap, panel.y + 84, inner_w - half_w - btn_gap, btn_h),
+        "previous": pygame.Rect(panel.x + pad, panel.y + 174, icon_s, icon_s),
+        "next": pygame.Rect(panel.right - pad - icon_s, panel.y + 174, icon_s, icon_s),
+        "export_specimen": pygame.Rect(panel.x + pad, panel.y + 218, half_w, btn_h),
+        "import_specimen": pygame.Rect(panel.x + pad + half_w + btn_gap, panel.y + 218, inner_w - half_w - btn_gap, btn_h),
+        "close": pygame.Rect(panel.right - pad - 92, panel.bottom - 48, 92, btn_h),
     }
 
 
-def _open_rect(layout, state):
-    rect = _rects(layout)["open"]
+def _open_rect(layout, state, surface_size=None):
+    rect = _rects(layout, surface_size)["open"]
     if state.generation_review is not None:
-        rect.x = layout.content_rect.right - 548
-        rect.y = layout.content_rect.y + 20
+        # Sits cleanly to the left of GenerationReviewView's Purged + Back buttons.
+        rect.x = layout.content_rect.right - 332
+        rect.y = layout.content_rect.y + 18
     return rect
 
 
 def draw_library_controls(surface, layout, fonts, mouse, state, *, focus=None):
-    from .app import (_draw_control_button, _text, _panel, _get_scrim,
-                      _fitted_text, TEXT, SECONDARY, MUTED)
+    from .app import _text, _get_scrim, _fitted_text, _draw_tooltip, _discard_tooltips
 
-    rects = _rects(layout)
+    surface_size = surface.get_size()
+    rects = _rects(layout, surface_size)
     # Inspectors already have a full-window header; keep their controls unobscured.
     blocking_overlay = state.fuel_settings_open or state.seed_save_open or state.seed_dropdown_open
     if _inspector(state) is None and not blocking_overlay:
-        _draw_control_button(surface, _open_rect(layout, state), "Generation files", fonts, mouse, None, "generation_files")
+        open_rect = _open_rect(layout, state, surface_size)
+        open_hover = open_rect.collidepoint(mouse)
+        theme.draw_button(
+            surface,
+            open_rect,
+            "Files",
+            fonts["small"],
+            icon="files",
+            hover=open_hover,
+            focus=focus == ("training", "generation_files"),
+        )
+        if open_hover and not getattr(state, "library_open", False):
+            _draw_tooltip(surface, "Generation and specimen files (Ctrl+S)", open_rect, fonts)
         if state.generation_review is None:
-            _draw_control_button(surface, rects["import_direct"], "Import generation", fonts, mouse, focus,
-                                 "import_generation", enabled=_enabled("import_generation", state))
-            if rects["import_direct"].collidepoint(mouse) or focus == ("training", "import_generation"):
-                from .app import _draw_tooltip
-                _draw_tooltip(surface, "Import a saved population onto the current map", rects["import_direct"], fonts)
+            import_rect = rects["import_direct"]
+            import_enabled = _enabled("import_generation", state)
+            import_hover = import_rect.collidepoint(mouse)
+            theme.draw_button(
+                surface,
+                import_rect,
+                "Import",
+                fonts["small"],
+                icon="import",
+                hover=import_hover,
+                enabled=import_enabled,
+                focus=focus == ("training", "import_generation"),
+            )
+            if (import_hover or focus == ("training", "import_generation")) and not getattr(state, "library_open", False):
+                _draw_tooltip(surface, "Import a saved population onto the current map", import_rect, fonts)
     if not getattr(state, "library_open", False):
         return
-    from .app import _discard_tooltips
     _discard_tooltips()
-    surface.blit(_get_scrim(surface.get_size()), (0, 0))
+    surface.blit(_get_scrim(surface_size), (0, 0))
     panel = rects["panel"]
-    _panel(surface, panel)
-    _text(surface, "Generation files", (panel.x + 24, panel.y + 20), fonts["title"], TEXT)
-    _text(surface, "Portable genomes, map, settings and lineage", (panel.x + 24, panel.y + 54), fonts["small"], SECONDARY)
-    for key, label in (("export_generation", f"Save generation {state.view_generation}"), ("import_generation", "Import with saved map"),
-                       ("export_specimen", "Save specimen"), ("import_specimen", "Replace from file"),
-                       ("previous", "<"), ("next", ">"), ("close", "Close")):
-        enabled = _enabled(key, state)
-        focus = (("training", getattr(state, "library_focus", "close"))
-                 if getattr(state, "library_keyboard_focus", False) else None)
-        _draw_control_button(surface, rects[key], label, fonts, mouse, focus, key, enabled=enabled)
-    _text(surface, "Specimen in current unfinished generation", (panel.x + 24, panel.y + 146), fonts["small"], MUTED)
+    pad = 24
+    theme.draw_panel(surface, panel, fill=theme.SURFACE, radius=theme.RADIUS_PANEL, border=theme.EDGE_LIGHT)
+    _text(surface, "Generation files", (panel.x + pad, panel.y + 18), fonts["title"], theme.TEXT)
+    _text(surface, "Portable genomes, map, settings and lineage", (panel.x + pad, panel.y + 50), fonts["small"], theme.SECONDARY)
+
+    kb_focus = getattr(state, "library_focus", "close") if getattr(state, "library_keyboard_focus", False) else None
+
+    close_x_rect = rects["close_x"]
+    close_x_hover = close_x_rect.collidepoint(mouse)
+    theme.draw_icon_button(surface, close_x_rect, "close", hover=close_x_hover)
+
+    for key, label, icon, primary in (
+        ("export_generation", f"Save generation {state.view_generation}", "export", True),
+        ("import_generation", "Import with saved map", "import", False),
+        ("export_specimen", "Save specimen", "save", True),
+        ("import_specimen", "Replace from file", "load", False),
+        ("close", "Done", None, False),
+    ):
+        btn_rect = rects[key]
+        theme.draw_button(
+            surface,
+            btn_rect,
+            label,
+            fonts["small"],
+            icon=icon,
+            primary=primary,
+            hover=btn_rect.collidepoint(mouse),
+            enabled=_enabled(key, state),
+            focus=(kb_focus == key),
+        )
+
+    # Crisp 1px hairline divider between Generation section and Specimen section
+    pygame.draw.line(surface, theme.EDGE, (panel.x + pad, panel.y + 132), (panel.right - pad, panel.y + 132), 1)
+    _text(surface, "Specimen in current unfinished generation", (panel.x + pad, panel.y + 146), fonts["small"], theme.MUTED)
+
+    for key, icon_name in (("previous", "chevron_left"), ("next", "chevron_right")):
+        btn_rect = rects[key]
+        theme.draw_icon_button(
+            surface,
+            btn_rect,
+            icon_name,
+            hover=btn_rect.collidepoint(mouse),
+            enabled=_enabled(key, state),
+            focus=(kb_focus == key),
+        )
+
     identity = _candidate_label(state)
-    _text(surface, _fitted_text(identity, fonts["body"], panel.width - 160),
-          (panel.x + 80, panel.y + 184), fonts["body"], TEXT)
+    id_max_w = max(60, rects["next"].x - rects["previous"].right - 20)
+    id_y = rects["previous"].centery - fonts["body"].get_height() // 2
+    _text(surface, _fitted_text(identity, fonts["body"], id_max_w), (rects["previous"].right + 10, id_y), fonts["body"], theme.TEXT)
+
     message = getattr(state, "library_message", "") or "Import a generation while stopped; it starts from its saved genomes."
-    # Two lines leave room for useful filesystem or validation errors.
+    # Allow up to 3 wrapped lines so default help text and errors never truncate.
+    msg_max_w = panel.width - pad * 2
     words, lines, line = message.split(), [], ""
     for word in words:
         trial = f"{line} {word}".strip()
-        if fonts["small"].size(trial)[0] > panel.width - 48 and line:
+        if fonts["small"].size(trial)[0] > msg_max_w and line:
             lines.append(line)
             line = word
         else:
             line = trial
-    lines.append(line)
-    for index, line in enumerate(lines[:2]):
-        _text(surface, line, (panel.x + 24, panel.y + 280 + 18 * index), fonts["small"], SECONDARY)
+    if line:
+        lines.append(line)
+    for index, text_line in enumerate(lines[:3]):
+        line_y = panel.y + 266 + 18 * index
+        line_w = rects["close"].x - (panel.x + pad) - 12 if line_y + 16 > rects["close"].y else msg_max_w
+        _text(surface, _fitted_text(text_line, fonts["small"], max(40, line_w)), (panel.x + pad, line_y), fonts["small"], theme.SECONDARY)
 
 
 def handle_library_event(event, layout, state, *, comparison_active=False):
@@ -140,7 +221,7 @@ def handle_library_event(event, layout, state, *, comparison_active=False):
         state.library_open = False
     elif event.type == pygame.KEYDOWN and event.key == pygame.K_TAB:
         state.library_keyboard_focus = True
-        keys = [key for key in rects if key not in ("panel", "open", "import_direct") and _enabled(key, state)]
+        keys = [key for key in rects if key not in ("panel", "open", "import_direct", "close_x") and _enabled(key, state)]
         current = getattr(state, "library_focus", "close")
         index = keys.index(current) if current in keys else -1
         state.library_focus = keys[(index + (-1 if event.mod & pygame.KMOD_SHIFT else 1)) % len(keys)]
@@ -149,8 +230,11 @@ def handle_library_event(event, layout, state, *, comparison_active=False):
         if _enabled(target, state):
             activate_library_action(target, state)
     elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+        if rects["close_x"].collidepoint(event.pos):
+            activate_library_action("close", state)
+            return True
         for key, rect in rects.items():
-            if key not in ("panel", "open", "import_direct") and rect.collidepoint(event.pos) and _enabled(key, state):
+            if key not in ("panel", "open", "import_direct", "close_x") and rect.collidepoint(event.pos) and _enabled(key, state):
                 state.library_focus = key
                 activate_library_action(key, state)
                 break

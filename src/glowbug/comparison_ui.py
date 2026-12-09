@@ -6,6 +6,27 @@ from dataclasses import dataclass, field
 
 import pygame
 
+from .icons import draw_icon
+from .theme import (
+    AMBER,
+    CONTROL_HEIGHT,
+    EDGE,
+    HOVER,
+    MUTED,
+    RADIUS_CARD,
+    RADIUS_CONTROL,
+    RADIUS_PANEL,
+    RAISED,
+    SECONDARY,
+    SURFACE,
+    TEXT,
+    blend,
+    draw_button,
+    draw_panel,
+    draw_scrollbar,
+    draw_segmented_item,
+    draw_segmented_track,
+)
 from .training import EpisodeResult, TrainingConfig
 
 
@@ -104,133 +125,267 @@ class CompareViewState:
         return None
 
     @staticmethod
-    def _rects(layout):
+    def _compute_layout(layout):
         r = layout.content_rect
-        roster_width = round((r.width - 64) * .59)
-        return {
-            "start": pygame.Rect(r.x + 24, r.y + 116, 152, 36),
-            "stop": pygame.Rect(r.x + 188, r.y + 116, 132, 36),
-            "evolved": pygame.Rect(r.x + 24, r.y + 396, 144, 32),
-            "random": pygame.Rect(r.x + 176, r.y + 396, 144, 32),
-            "list": pygame.Rect(r.x + 24, r.y + 440, roster_width, r.height - 492),
-            "replay": pygame.Rect(r.right - 180, r.bottom - 92, 156, 36),
+        compact = r.height < 640
+        pad = 24
+        x = r.x + pad
+        text_width = max(200, r.width - pad * 2)
+
+        actions_y = r.y + (108 if compact else 114)
+        start_rect = pygame.Rect(x, actions_y, 158, CONTROL_HEIGHT)
+        stop_rect = pygame.Rect(start_rect.right + 8, actions_y, 128, CONTROL_HEIGHT)
+
+        table_y = start_rect.bottom + (12 if compact else 16)
+        row_h = 26 if compact else 30
+        header_h = 30 if compact else 34
+        table_h = header_h + 5 * row_h + 8
+        table_rect = pygame.Rect(x, table_y, text_width, table_h)
+
+        seg_y = table_rect.bottom + (10 if compact else 14)
+        seg_w = min(308, text_width)
+        seg_track = pygame.Rect(x, seg_y, seg_w, 34)
+        seg_item_w = (seg_track.width - 8) // 2
+        evolved_rect = pygame.Rect(seg_track.x + 3, seg_track.y + 3, seg_item_w, 28)
+        random_rect = pygame.Rect(evolved_rect.right + 2, seg_track.y + 3, seg_track.width - 8 - seg_item_w, 28)
+
+        list_y = seg_track.bottom + (8 if compact else 10)
+        footer_h = 34
+        list_h = max(112, r.bottom - footer_h - list_y)
+        roster_width = round((r.width - 64) * 0.59)
+        list_rect = pygame.Rect(x, list_y, roster_width, list_h)
+
+        detail_x = list_rect.right + 16
+        detail_w = max(180, r.right - pad - detail_x)
+        detail_rect = pygame.Rect(detail_x, list_y, detail_w, list_h)
+
+        replay_rect = pygame.Rect(
+            detail_rect.x + 16,
+            detail_rect.bottom - CONTROL_HEIGHT - 14,
+            max(120, detail_rect.width - 32),
+            CONTROL_HEIGHT,
+        )
+
+        rects = {
+            "start": start_rect,
+            "stop": stop_rect,
+            "evolved": evolved_rect,
+            "random": random_rect,
+            "list": list_rect,
+            "replay": replay_rect,
         }
+        return rects, table_rect, seg_track, detail_rect, compact
+
+    @classmethod
+    def _rects(cls, layout):
+        return cls._compute_layout(layout)[0]
 
     def draw(self, surface, layout, fonts, mouse, focus) -> None:
         from . import app
         from .training import baseline_seed
 
         r = layout.content_rect
-        app._panel(surface, r)
+        draw_panel(surface, r, fill=SURFACE, radius=RADIUS_PANEL)
         x, y = r.x + 24, r.y + 18
         text_width = r.width - 48
 
-        def text(value, pos, color=app.SECONDARY, width=text_width, font="small"):
+        def text(value, pos, color=SECONDARY, width=text_width, font="small"):
             app._text(surface, app._fitted_text(value, fonts[font], width), pos, fonts[font], color)
 
-        text("Compare", (x, y), app.TEXT, font="title")
+        text("Compare", (x, y), TEXT, font="title")
         cfg = self.config
         total = cfg.population_size * cfg.generation_limit if cfg else None
-        setting = (f"{total:,} episodes/group | {cfg.step_limit:,} steps/episode | {total * cfg.step_limit:,} maximum steps/group"
-                   if cfg else "Configure population, generations, seed, fuel, detectors, and map in Training, then start a batch.")
-        text(setting, (x, y + 34))
-        seeds = (f"Run seed {cfg.seed} | Baseline action stream {baseline_seed(cfg.seed)} | {cfg.map_definition.name}"
-                 if cfg else "Both groups use the same episode rules. Each baseline matches its evolved partner's detectors.")
-        text(seeds, (x, y + 56), app.MUTED)
-        text(self.detail, (x, y + 78), app.AMBER if self.active else app.SECONDARY)
-        rects = self._rects(layout)
+        setting = (
+            f"{total:,} episodes/group · {cfg.step_limit:,} steps/episode · {total * cfg.step_limit:,} maximum steps/group"
+            if cfg else "Configure population, generations, seed, fuel, detectors, and map in Training, then start a batch."
+        )
+        text(setting, (x, y + 32))
+        seeds = (
+            f"Run seed {cfg.seed} · Baseline action stream {baseline_seed(cfg.seed)} · {cfg.map_definition.name}"
+            if cfg else "Both groups use the same episode rules. Each baseline matches its evolved partner's detectors."
+        )
+        text(seeds, (x, y + 52), MUTED)
+        text(self.detail, (x, y + 72), AMBER if self.active else SECONDARY)
+
+        rects, table, seg_track, detail_rect, compact = self._compute_layout(layout)
         for key, label, icon in (("start", "Start new batch", "play"), ("stop", "Stop batch", "stop")):
             enabled = (key == "start" and not self.active) or (key == "stop" and self.active)
-            self._button(
-                surface, rects[key], label, fonts["micro"] if key == "start" else fonts["small"],
-                mouse, enabled, focus, key, app, primary=(key == "start"), danger=(key == "stop"), icon=icon,
+            draw_button(
+                surface,
+                rects[key],
+                label,
+                fonts["small"],
+                icon=icon,
+                primary=(key == "start"),
+                danger=(key == "stop"),
+                hover=enabled and rects[key].collidepoint(mouse),
+                enabled=enabled,
+                focus=(focus == ("compare", key)),
+                radius=RADIUS_CONTROL,
+                draw_icon_fn=draw_icon,
             )
+
         if cfg:
             fuel, detectors = cfg.fuel_config, cfg.sensor_config
-            text(f"Fuel {fuel.start_amount:g}/{fuel.capacity:g} | {fuel.movement_cost:g}/px | recharge x{fuel.recharge_multiplier:g}, {fuel.charge_range:g}px | walls {'on' if fuel.recharge_at_walls else 'off'}",
-                 (x + 340, r.y + 116), app.MUTED, width=text_width - 340)
-            text(f"Detectors {detectors.min_rays}-{detectors.max_rays}, {detectors.ray_length:g}px, {detectors.fuel_per_ray_second:g}/s | purge {cfg.kill_percentage:g}% | protect {cfg.protect_top} | mutate {cfg.mutation_percentage:g}%",
-                 (x + 340, r.y + 138), app.MUTED, width=text_width - 340)
+            meta_x = rects["stop"].right + 16
+            meta_w = max(80, r.right - 24 - meta_x)
+            text(
+                f"Fuel {fuel.start_amount:g}/{fuel.capacity:g} · {fuel.movement_cost:g}/px · recharge x{fuel.recharge_multiplier:g}, {fuel.charge_range:g}px · walls {'on' if fuel.recharge_at_walls else 'off'}",
+                (meta_x, rects["start"].y),
+                MUTED,
+                width=meta_w,
+            )
+            text(
+                f"Detectors {detectors.min_rays}-{detectors.max_rays}, {detectors.ray_length:g}px, {detectors.fuel_per_ray_second:g}/s · purge {cfg.kill_percentage:g}% · protect {cfg.protect_top} · mutate {cfg.mutation_percentage:g}%",
+                (meta_x, rects["start"].y + 18),
+                MUTED,
+                width=meta_w,
+            )
 
-        table = pygame.Rect(x, r.y + 168, text_width, 212)
-        app._panel(surface, table, fill=app.RAISED, radius=8)
-        col = (table.x + 16, table.x + round(table.width * .39), table.x + round(table.width * .70))
+        # --- Summary comparison table ---
+        draw_panel(surface, table, fill=RAISED, radius=RADIUS_CARD)
+        col = (table.x + 16, table.x + round(table.width * 0.40), table.x + round(table.width * 0.70))
+        header_h = 30 if compact else 34
+        row_h = 26 if compact else 30
+        header_ty = table.y + (header_h - fonts["small"].get_height()) // 2
         for px, label in zip(col, ("Metric", "Evolved", "Random movement")):
-            text(label, (px, table.y + 12), width=table.width * .28)
-        summaries = [self._summary(k) for k in ("evolved", "random")]
-        rows = (("Completed episodes", "completed"), ("Successes / success rate", "success"),
-                ("Best / median fitness", "fitness"), ("Mean steps to goal (successes)", "steps"),
-                ("Collision / out of fuel / timeout", "failures"))
-        for i, (label, key) in enumerate(rows):
-            yy = table.y + 44 + i * 32
-            text(label, (col[0], yy), width=table.width * .36)
-            for px, summary in zip(col[1:], summaries):
-                text(summary[key], (px, yy), app.TEXT, width=table.width * .28)
+            text(label, (px, header_ty), MUTED, width=table.width * 0.28)
+        pygame.draw.line(surface, EDGE, (table.x + 12, table.y + header_h), (table.right - 12, table.y + header_h), 1)
 
-        for key, label in (("evolved", f"Evolved ({len(self.results['evolved'])})"), ("random", f"Random ({len(self.results['random'])})")):
-            self._button(surface, rects[key], label, fonts["small"], mouse, True, focus, key, app, selected=self.selected_group == key)
-        text(self.backend_detail or "Select a sample | Up/Down or scroll", (x + 336, r.y + 405), app.MUTED, width=text_width - 336)
+        summaries = [self._summary(k) for k in ("evolved", "random")]
+        rows = (
+            ("Completed episodes", "completed"),
+            ("Successes / success rate", "success"),
+            ("Best / median fitness", "fitness"),
+            ("Mean steps to goal (successes)", "steps"),
+            ("Collision / out of fuel / timeout", "failures"),
+        )
+        row_divider = blend(RAISED, EDGE, 0.7)
+        num_font_key = "number_sm" if "number_sm" in fonts else "small"
+        for i, (label, key) in enumerate(rows):
+            row_top = table.y + header_h + i * row_h
+            if i > 0:
+                pygame.draw.line(surface, row_divider, (table.x + 12, row_top), (table.right - 12, row_top), 1)
+            label_y = row_top + (row_h - fonts["small"].get_height()) // 2
+            num_y = row_top + (row_h - fonts[num_font_key].get_height()) // 2
+            text(label, (col[0], label_y), SECONDARY, width=table.width * 0.36, font="small")
+            for px, summary in zip(col[1:], summaries):
+                text(summary[key], (px, num_y), TEXT, width=table.width * 0.28, font=num_font_key)
+
+        # --- Segmented control above episode list ---
+        draw_segmented_track(surface, seg_track, radius=RADIUS_CARD)
+        for key, label in (
+            ("evolved", f"Evolved ({len(self.results['evolved'])})"),
+            ("random", f"Random ({len(self.results['random'])})"),
+        ):
+            draw_segmented_item(
+                surface,
+                rects[key],
+                label,
+                fonts["small"],
+                active=(self.selected_group == key),
+                hover=rects[key].collidepoint(mouse),
+                focus=(focus == ("compare", key)),
+                radius=RADIUS_CONTROL,
+                draw_icon_fn=draw_icon,
+            )
+        hint_x = seg_track.right + 16
+        hint_w = max(80, r.right - 24 - hint_x)
+        text(
+            self.backend_detail or "Select a sample · Up/Down or scroll",
+            (hint_x, seg_track.centery - fonts["small"].get_height() // 2),
+            MUTED,
+            width=hint_w,
+        )
+
+        # --- Episode list ---
         list_rect = rects["list"]
-        app._panel(surface, list_rect, fill=app.SURFACE, radius=8)
+        draw_panel(surface, list_rect, fill=SURFACE, radius=RADIUS_CARD)
         vals = self.results[self.selected_group]
         visible = max(1, (list_rect.height - 12) // 32)
         self.scroll = max(0, min(self.scroll, max(0, len(vals) - visible)))
+        has_scroll = len(vals) > visible
+        row_right_pad = 14 if has_scroll else 8
         previous_clip = surface.get_clip()
         surface.set_clip(list_rect.inflate(-8, -8))
         if not vals:
-            text("No completed episodes yet.", (list_rect.x + 12, list_rect.y + 14), app.MUTED)
+            text("No completed episodes yet.", (list_rect.x + 12, list_rect.y + 14), MUTED)
         for i, item in enumerate(vals[self.scroll:self.scroll + visible]):
             idx, yy = self.scroll + i, list_rect.y + 6 + i * 32
             if idx == self.selected_index:
-                pygame.draw.rect(surface, app.HOVER, pygame.Rect(list_rect.x + 5, yy, list_rect.width - 10, 28), border_radius=5)
-            label = f"G{item.generation} #{item.candidate} | {item.outcome.value} | {item.steps} steps | {item.fitness:.1f} fitness"
-            text(label, (list_rect.x + 12, yy + 5), app.TEXT, width=list_rect.width - 24)
+                pygame.draw.rect(
+                    surface,
+                    HOVER,
+                    pygame.Rect(list_rect.x + 5, yy, list_rect.width - row_right_pad - 3, 28),
+                    border_radius=RADIUS_CONTROL,
+                )
+            label = f"G{item.generation} #{item.candidate} · {item.outcome.value} · {item.steps} steps · {item.fitness:.1f} fitness"
+            text(label, (list_rect.x + 12, yy + 6), TEXT, width=list_rect.width - row_right_pad - 16)
         surface.set_clip(previous_clip)
+        if has_scroll:
+            draw_scrollbar(
+                surface,
+                pygame.Rect(list_rect.right - 8, list_rect.y + 6, 4, list_rect.height - 12),
+                self.scroll,
+                visible,
+                len(vals),
+            )
 
-        detail_x = list_rect.right + 16
-        detail_width = r.right - 24 - detail_x
+        # --- Right-hand sample detail card with docked Replay CTA ---
+        draw_panel(surface, detail_rect, fill=RAISED, radius=RADIUS_CARD)
+        detail_inner_x = detail_rect.x + 16
+        detail_inner_w = max(80, detail_rect.width - 32)
+        replay_rect = rects["replay"]
+        detail_clip = pygame.Rect(
+            detail_rect.x + 8,
+            detail_rect.y + 8,
+            detail_rect.width - 16,
+            max(0, replay_rect.y - detail_rect.y - 16),
+        )
+        surface.set_clip(detail_clip)
         if vals:
             selected = vals[self.selected_index]
-            text(f"Selected sample: G{selected.generation} #{selected.candidate}", (detail_x, list_rect.y + 4), app.TEXT, width=detail_width)
-            detail_lines = ((f"Action seed {selected.baseline_action_seed}" if selected.baseline_action_seed is not None
-                             else selected.codename),
-                            f"{len(selected.genome.ray_angles)} detectors | {selected.sensor_config.ray_length:g} px | fuel {selected.fuel_remaining:.1f}")
-            for i, value in enumerate(detail_lines):
-                text(value, (detail_x, list_rect.y + 30 + i * 22), width=detail_width)
+            dy = detail_rect.y + 14
+            text(f"Selected sample · G{selected.generation} #{selected.candidate}", (detail_inner_x, dy), TEXT, width=detail_inner_w, font="section")
+            dy += fonts["section"].get_height() + 8
+            pygame.draw.line(surface, EDGE, (detail_inner_x, dy), (detail_rect.right - 16, dy), 1)
+            dy += 10
+            detail_lines = (
+                (f"Action seed {selected.baseline_action_seed}" if selected.baseline_action_seed is not None else selected.codename, SECONDARY),
+                (f"Outcome: {selected.outcome.value} · {selected.steps} steps · {selected.fitness:.1f} fitness", TEXT),
+                (f"{len(selected.genome.ray_angles)} detectors · {selected.sensor_config.ray_length:g} px · fuel {selected.fuel_remaining:.1f}", MUTED),
+            )
+            for value, color in detail_lines:
+                text(value, (detail_inner_x, dy), color, width=detail_inner_w)
+                dy += 22
         else:
-            text("Completed outcomes remain available after Stop.", (detail_x, list_rect.y + 4), width=detail_width)
-        self._button(surface, rects["replay"], "Replay selected", fonts["small"], mouse, bool(vals), focus, "replay", app, primary=bool(vals), icon="play")
-        text("Rates use completed episodes. Single episodes are samples; results describe this map and configuration.", (x, r.bottom - 32), app.MUTED)
+            text("Sample details", (detail_inner_x, detail_rect.y + 14), TEXT, width=detail_inner_w, font="section")
+            text("Completed outcomes remain available after Stop.", (detail_inner_x, detail_rect.y + 42), MUTED, width=detail_inner_w)
+        surface.set_clip(previous_clip)
+
+        draw_button(
+            surface,
+            replay_rect,
+            "Replay selected",
+            fonts["small"],
+            icon="replay",
+            primary=bool(vals),
+            hover=bool(vals) and replay_rect.collidepoint(mouse),
+            enabled=bool(vals),
+            focus=(focus == ("compare", "replay")),
+            radius=RADIUS_CONTROL,
+            draw_icon_fn=draw_icon,
+        )
+
+        text("Rates use completed episodes. Single episodes are samples; results describe this map and configuration.", (x, r.bottom - 26), MUTED)
 
     def _summary(self, group):
         from .comparison import summarize_results
         s = summarize_results(self.results[group])
-        return {"completed": f"{s.completed}", "success": "—" if s.success_count is None else f"{s.success_count} / {s.success_rate:.0%}", "fitness": "—" if s.best_fitness is None else f"{s.best_fitness:.1f} / {s.median_fitness:.1f}", "steps": "—" if s.mean_steps_to_goal is None else f"{s.mean_steps_to_goal:.1f}", "failures": "—" if s.collision_count is None else f"{s.collision_count} / {s.out_of_fuel_count} / {s.timeout_count}"}
-
-    @staticmethod
-    def _button(surface, rect, label, font, mouse, enabled, focus, key, app, selected=False, primary=False, danger=False, icon=None):
-        hovering = enabled and rect.collidepoint(mouse)
-        if not enabled:
-            fill, border, ink = app.SURFACE, app.EDGE, app.QUIET
-        elif primary:
-            fill = (255, 200, 92) if hovering else app.AMBER
-            border, ink = fill, app.BG
-        elif danger:
-            fill = (82, 38, 42) if hovering else app.CORAL_DARK
-            border, ink = app.CORAL, app.TEXT
-        elif selected:
-            fill, border, ink = app.AMBER_DARK, app.AMBER, app.TEXT
-        else:
-            fill = app.HOVER if hovering else app.RAISED
-            border = app.EDGE_LIGHT if hovering else app.EDGE
-            ink = app.TEXT if hovering else app.SECONDARY
-        pygame.draw.rect(surface, fill, rect, border_radius=8)
-        pygame.draw.rect(surface, border, rect, 1, border_radius=8)
-        if icon:
-            img = font.render(label, True, ink)
-            total_w = 14 + 6 + img.get_width()
-            sx = rect.centerx - total_w // 2
-            app._draw_icon(surface, icon, (sx + 7, rect.centery), ink)
-            surface.blit(img, (sx + 20, rect.centery - img.get_height() // 2))
-        else:
-            app._center_text(surface, label, rect, font, ink)
+        return {
+            "completed": f"{s.completed}",
+            "success": "—" if s.success_count is None else f"{s.success_count} / {s.success_rate:.0%}",
+            "fitness": "—" if s.best_fitness is None else f"{s.best_fitness:.1f} / {s.median_fitness:.1f}",
+            "steps": "—" if s.mean_steps_to_goal is None else f"{s.mean_steps_to_goal:.1f}",
+            "failures": "—" if s.collision_count is None else f"{s.collision_count} / {s.out_of_fuel_count} / {s.timeout_count}",
+        }

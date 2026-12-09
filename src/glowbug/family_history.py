@@ -6,6 +6,7 @@ import time
 
 import pygame
 
+from . import theme
 from .families import active_family_palette, family_color
 
 
@@ -63,12 +64,21 @@ class FamilyHistory:
 
     def draw(self, surface, rect, fonts, mouse, max_generations: int = 0, *, refresh_interval=0.15):
         from . import app
-        app._text(surface, "Family share · 100%", (rect.x + 20, rect.y + 10), fonts["section"])
-        app._text(surface, "Hover a band for details", (rect.x + 204, rect.y + 13), fonts["small"], app.MUTED)
+
+        title_pos = (rect.x + 20, rect.y + 12)
+        title_rect = app._text(surface, "Family share · 100%", title_pos, fonts["section"])
+        hint = "Hover a band"
+        small = fonts["small"]
+        hint_x = title_rect.right + 12
+        hint_w = small.size(hint)[0]
+        if hint_x + hint_w <= rect.right - 44:
+            hint_y = title_pos[1] + max(0, fonts["section"].get_ascent() - small.get_ascent())
+            app._text(surface, hint, (hint_x, hint_y), small, theme.MUTED)
+
         plot = pygame.Rect(rect.x + 52, rect.y + 42, rect.width - 72, max(20, rect.height - 66))
         if not self.points:
             self._hover_visible = []
-            app._center_text(surface, "Family shares appear after a complete generation", plot, fonts["small"], app.MUTED)
+            app._center_text(surface, "Family shares appear after a complete generation", plot, small, theme.MUTED)
             return
 
         visible = self.points[-max_generations:] if max_generations > 0 else self.points
@@ -94,7 +104,7 @@ class FamilyHistory:
                 columns.append(self._column(group[0][0], counts))
             if self._image is None or self._image.get_size() != plot.size:
                 self._image = pygame.Surface(plot.size)
-            self._image.fill(app.SURFACE)
+            self._image.fill(theme.SURFACE)
             if len(columns) == 1:
                 columns = [columns[0], columns[0]]
             denom = len(columns) - 1
@@ -116,17 +126,23 @@ class FamilyHistory:
             self._last_rebuild = now
 
         surface.blit(self._image, plot)
+        num_font = fonts["number_sm"]
+        label_h = num_font.get_height()
         for fraction in (0.0, 0.5, 1.0):
-            y = round(plot.bottom - fraction * plot.height)
-            app._text(surface, f"{fraction:.0%}", (rect.x + 8, y - 7), fonts["number_sm"], app.MUTED)
-        app._text(surface, str(visible[0][0]), (plot.x, plot.bottom + 4), fonts["number_sm"], app.MUTED)
+            y = round(plot.bottom - 1 - fraction * (plot.height - 1))
+            txt = f"{fraction:.0%}"
+            tw = num_font.size(txt)[0]
+            ly = max(plot.y, min(plot.bottom - label_h, y - label_h // 2))
+            app._text(surface, txt, (plot.x - 8 - tw, ly), num_font, theme.MUTED)
+        app._text(surface, str(visible[0][0]), (plot.x, plot.bottom + 4), num_font, theme.MUTED)
         if len(visible) > 1:
             end_label = str(visible[-1][0])
-            app._text(surface, end_label, (plot.right - fonts["number_sm"].size(end_label)[0], plot.bottom + 4), fonts["number_sm"], app.MUTED)
+            app._text(surface, end_label, (plot.right - num_font.size(end_label)[0], plot.bottom + 4), num_font, theme.MUTED)
         self.draw_hover(surface, rect, fonts, mouse)
 
     def draw_hover(self, surface, rect, fonts, mouse):
         from . import app
+
         visible = self._hover_visible
         plot = pygame.Rect(rect.x + 52, rect.y + 42, rect.width - 72, max(20, rect.height - 66))
         if visible and plot.collidepoint(mouse):
@@ -140,10 +156,5 @@ class FamilyHistory:
                 if height_fraction <= cumulative:
                     label = f"Gen {generation} · {name} · {counts[name] / total:.1%} ({counts[name]}/{total})"
                     label = app._fitted_text(label, fonts["small"], rect.width - 32)
-                    image = fonts["small"].render(label, True, app.TEXT)
-                    tooltip = pygame.Rect(mouse[0] + 10, mouse[1] - 30, image.get_width() + 16, image.get_height() + 12)
-                    tooltip.clamp_ip(rect)
-                    pygame.draw.rect(surface, app.RAISED, tooltip, border_radius=6)
-                    pygame.draw.rect(surface, app.EDGE_LIGHT, tooltip, 1, border_radius=6)
-                    surface.blit(image, (tooltip.x + 8, tooltip.y + 6))
+                    app._draw_tooltip(surface, label, pygame.Rect(mouse[0], mouse[1] - 4, 1, 1), fonts)
                     break

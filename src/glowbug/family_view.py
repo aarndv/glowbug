@@ -7,6 +7,7 @@ import pygame
 
 from .families import family_color, short_family_name
 from .simulation import Outcome
+from . import icons, theme
 
 
 def ancestor_family_name(family_name: str) -> str:
@@ -140,102 +141,163 @@ class FamilyView:
         w, h = surface.get_size()
         pad = 24 if (w >= 1120 and h >= 720) else 12
         rect = pygame.Rect(pad, pad, max(1, w - pad * 2), max(1, h - pad * 2))
-        app._panel(surface, rect, fill=app.SURFACE, radius=14, border=app.EDGE_LIGHT)
+        theme.draw_panel(surface, rect, fill=theme.SURFACE, radius=theme.RADIUS_PANEL, border=theme.EDGE_LIGHT)
+
+        # Header action buttons (32px flat buttons, laid out right-to-left first so title max_width is exact)
+        btn_y = rect.y + 18
+        self._back_rect = pygame.Rect(rect.right - 24 - 92, btn_y, 92, theme.CONTROL_HEIGHT)
+        self._sort_rect = pygame.Rect(self._back_rect.x - 8 - 138, btn_y, 138, theme.CONTROL_HEIGHT)
+        if self.family_name != self.ancestor_name or self.include_branches:
+            self._scope_rect = pygame.Rect(self._sort_rect.x - 8 - 108, btn_y, 108, theme.CONTROL_HEIGHT)
+        else:
+            self._scope_rect = pygame.Rect(0, 0, 0, 0)
+
+        buttons_left = self._scope_rect.x if self._scope_rect.width > 0 else self._sort_rect.x
+        title_max_w = max(100, buttons_left - (rect.x + 48) - 16)
 
         color = family_color(self.ancestor_name if self.include_branches else self.family_name)
-        app._aa_circle(surface, color, (rect.x + 30, rect.y + 30), 7)
+        theme.aa_circle(surface, color, (rect.x + 30, rect.y + 30), 7)
         heading = f"{self.ancestor_name} (all branches)" if self.include_branches else self.family_name
-        app._text(surface, app._fitted_text(heading, fonts["title"], rect.width - 440), (rect.x + 48, rect.y + 18), fonts["title"], app.TEXT)
+        app._text(surface, app._fitted_text(heading, fonts["title"], title_max_w), (rect.x + 48, rect.y + 18), fonts["title"], theme.TEXT)
 
         sub = f"Ancestor lineage: {self.ancestor_name}" if self.family_name != self.ancestor_name else "Founder lineage"
         if self.gens:
             sub += f" · Active Gen {self.gens[0]}–{self.gens[-1]}"
-        app._text(surface, app._fitted_text(sub, fonts["small"], rect.width - 440), (rect.x + 48, rect.y + 48), fonts["small"], app.SECONDARY)
+        app._text(surface, app._fitted_text(sub, fonts["small"], title_max_w), (rect.x + 48, rect.y + 48), fonts["small"], theme.SECONDARY)
 
-        # Header action buttons
-        self._back_rect = pygame.Rect(rect.right - 124, rect.y + 20, 100, 34)
-        self._sort_rect = pygame.Rect(self._back_rect.x - 156, rect.y + 20, 146, 34)
-        app._draw_control_button(surface, self._back_rect, "Back", fonts, mouse, None, "family_back")
-        sort_label = "Sort: Fitness" if self.sort_mode == "fitness" else "Sort: Generation"
-        app._draw_control_button(surface, self._sort_rect, sort_label, fonts, mouse, None, "family_sort")
-        if self.family_name != self.ancestor_name or self.include_branches:
-            self._scope_rect = pygame.Rect(self._sort_rect.x - 160, rect.y + 20, 150, 34)
-            scope_label = "Exact branch" if self.include_branches else "Include branches"
-            app._draw_control_button(surface, self._scope_rect, scope_label, fonts, mouse, None, "family_scope", active=self.include_branches)
-        else:
-            self._scope_rect = pygame.Rect(0, 0, 0, 0)
+        theme.draw_button(
+            surface,
+            self._back_rect,
+            "Back",
+            fonts["small"],
+            icon="chevron_left",
+            hover=self._back_rect.collidepoint(mouse),
+        )
+        sort_label = "Sort: Fitness" if self.sort_mode == "fitness" else "Sort: Gen"
+        theme.draw_button(
+            surface,
+            self._sort_rect,
+            sort_label,
+            fonts["small"],
+            hover=self._sort_rect.collidepoint(mouse),
+        )
+        if self._scope_rect.width > 0:
+            theme.draw_button(
+                surface,
+                self._scope_rect,
+                "Branches",
+                fonts["small"],
+                active=self.include_branches,
+                hover=self._scope_rect.collidepoint(mouse),
+            )
 
         # KPI strip (4 cards)
         kpi_y = rect.y + 76
         kpi_rect = pygame.Rect(rect.x + 24, kpi_y, rect.width - 48, 72)
-        app._panel(surface, kpi_rect, fill=app.RAISED, radius=10)
+        theme.draw_panel(surface, kpi_rect, fill=theme.RAISED, radius=theme.RADIUS_CARD)
         success_rate = f"{self.successes}/{self.count} ({self.successes / self.count:.0%})" if self.count else "—"
         kpis = (
-            ("Total members", str(self.count), app.TEXT),
-            ("Best / Median fit", f"{self.best.fitness:.1f} / {self.median_fitness:.1f}" if self.best else "—", app.AMBER),
-            ("Goal reached", success_rate, app.GREEN if self.successes else app.SECONDARY),
-            ("Mean rays · Retained", f"{self.mean_rays:.1f} · {self.retained_count} ({self.protected_count} prot)", app.TEXT),
+            ("Total members", str(self.count), theme.TEXT),
+            ("Best / Median fit", f"{self.best.fitness:.1f} / {self.median_fitness:.1f}" if self.best else "—", theme.AMBER),
+            ("Goal reached", success_rate, theme.GREEN if self.successes else theme.SECONDARY),
+            ("Mean rays · Retained", f"{self.mean_rays:.1f} · {self.retained_count} ({self.protected_count} prot)", theme.TEXT),
         )
         cell_w = kpi_rect.width // len(kpis)
         for idx, (lbl, val, col) in enumerate(kpis):
             cx = kpi_rect.x + idx * cell_w + 18
             if idx:
-                pygame.draw.line(surface, app.EDGE, (kpi_rect.x + idx * cell_w, kpi_rect.y + 12), (kpi_rect.x + idx * cell_w, kpi_rect.bottom - 12), 1)
-            app._text(surface, lbl, (cx, kpi_rect.y + 12), fonts["small"], app.MUTED)
+                pygame.draw.line(surface, theme.EDGE, (kpi_rect.x + idx * cell_w, kpi_rect.y + 12), (kpi_rect.x + idx * cell_w, kpi_rect.bottom - 12), 1)
+            app._text(surface, lbl, (cx, kpi_rect.y + 12), fonts["small"], theme.MUTED)
             app._text(surface, app._fitted_text(val, fonts["section"], cell_w - 28), (cx, kpi_rect.y + 36), fonts["section"], col)
 
-        # Outcome breakdown bar
+        # Outcome breakdown bar with cleanly rounded outer corners + compact legend
         bar_y = kpi_rect.bottom + 10
         bar = pygame.Rect(rect.x + 24, bar_y, rect.width - 48, 8)
-        pygame.draw.rect(surface, app.BG, bar, border_radius=4)
+        pygame.draw.rect(surface, theme.BG, bar, border_radius=4)
         if self.count:
             sw = round(bar.width * self.successes / self.count)
             cw = round(bar.width * self.collisions / self.count)
             fw = round(bar.width * self.out_of_fuel / self.count)
             tw = max(0, bar.width - sw - cw - fw)
-            if sw:
-                pygame.draw.rect(surface, app.GREEN, pygame.Rect(bar.x, bar.y, sw, bar.height), border_radius=4)
-            if cw:
-                pygame.draw.rect(surface, app.CORAL, pygame.Rect(bar.x + sw, bar.y, cw, bar.height))
-            if fw:
-                pygame.draw.rect(surface, app.AMBER, pygame.Rect(bar.x + sw + cw, bar.y, fw, bar.height))
-            if tw:
-                pygame.draw.rect(surface, app.MUTED, pygame.Rect(bar.right - tw, bar.y, tw, bar.height), border_radius=4)
+            segments = [
+                (bar.x, sw, theme.GREEN),
+                (bar.x + sw, cw, theme.CORAL),
+                (bar.x + sw + cw, fw, theme.AMBER),
+                (bar.right - tw, tw, theme.MUTED),
+            ]
+            non_zero = [(sx, width, col) for sx, width, col in segments if width > 0]
+            for idx, (sx, width, col) in enumerate(non_zero):
+                is_first = idx == 0
+                is_last = idx == len(non_zero) - 1
+                pygame.draw.rect(
+                    surface,
+                    col,
+                    pygame.Rect(sx, bar.y, width, bar.height),
+                    border_top_left_radius=4 if is_first else 0,
+                    border_bottom_left_radius=4 if is_first else 0,
+                    border_top_right_radius=4 if is_last else 0,
+                    border_bottom_right_radius=4 if is_last else 0,
+                )
+
+        legend_y = bar.bottom + 6
+        lx = rect.x + 24
+        for lbl, count, col in (
+            ("Goal", self.successes, theme.GREEN),
+            ("Collision", self.collisions, theme.CORAL),
+            ("Out of fuel", self.out_of_fuel, theme.AMBER),
+            ("Timeout", self.timeouts, theme.MUTED),
+        ):
+            item_txt = f"{lbl} {count}"
+            item_w = fonts["micro"].size(item_txt)[0]
+            if lx + 12 + item_w > rect.right - 24:
+                break
+            theme.aa_circle(surface, col, (lx + 4, legend_y + 6), 3)
+            app._text(surface, item_txt, (lx + 11, legend_y), fonts["micro"], theme.SECONDARY if count else theme.MUTED)
+            lx += 11 + item_w + 16
 
         # Best & Worst spotlight cards side-by-side
-        spot_y = bar.bottom + 14
+        spot_y = legend_y + 20
         spot_h = 74
         spot_w = (rect.width - 48 - 16) // 2
         self._best_rect = pygame.Rect(rect.x + 24, spot_y, spot_w, spot_h)
         self._worst_rect = pygame.Rect(self._best_rect.right + 16, spot_y, rect.width - 48 - 16 - spot_w, spot_h)
         for box, tag, accent, member in (
-            (self._best_rect, "Best member", app.GREEN, self.best),
-            (self._worst_rect, "Worst member", app.CORAL, self.worst),
+            (self._best_rect, "Best member", theme.GREEN, self.best),
+            (self._worst_rect, "Worst member", theme.CORAL, self.worst),
         ):
             hov = member is not None and box.collidepoint(mouse)
-            pygame.draw.rect(surface, app.HOVER if hov else app.RAISED, box, border_radius=10)
-            pygame.draw.rect(surface, accent if hov else app.EDGE, box, width=1, border_radius=10)
-            app._aa_circle(surface, accent, (box.x + 16, box.y + 18), 4)
+            theme.draw_panel(
+                surface,
+                box,
+                fill=theme.HOVER if hov else theme.RAISED,
+                radius=theme.RADIUS_CARD,
+                border=accent if hov else theme.EDGE,
+            )
+            theme.aa_circle(surface, accent, (box.x + 16, box.y + 18), 4)
             app._text(surface, tag, (box.x + 28, box.y + 10), fonts["micro"], accent)
             if member is None:
-                app._text(surface, "No members yet", (box.x + 16, box.y + 38), fonts["small"], app.MUTED)
+                app._text(surface, "No members yet", (box.x + 16, box.y + 38), fonts["small"], theme.MUTED)
             else:
-                app._text(
-                    surface,
-                    app._fitted_text(f"G{member.generation:02d}-{member.candidate:02d} · {member.codename}", fonts["body"], box.width - 140),
-                    (box.x + 16, box.y + 30),
-                    fonts["body"],
-                    app.TEXT,
-                )
-                meta = f"{member.outcome.value.title()} · {member.steps} steps · {len(member.genome.ray_angles)} rays · fuel {member.fuel_remaining:.1f}"
-                app._text(surface, app._fitted_text(meta, fonts["small"], box.width - 140), (box.x + 16, box.y + 51), fonts["small"], app.SECONDARY)
                 fit_str = f"{member.fitness:.2f}"
                 fit_img = fonts["metric"].render(fit_str, True, accent)
-                surface.blit(fit_img, (box.right - 16 - fit_img.get_width(), box.centery - fit_img.get_height() // 2))
+                chevron_x = box.right - 16
+                fit_x = chevron_x - 16 - fit_img.get_width()
+                text_max_w = max(60, fit_x - (box.x + 16) - 12)
+                app._text(
+                    surface,
+                    app._fitted_text(f"G{member.generation:02d}-{member.candidate:02d} · {member.codename}", fonts["body"], text_max_w),
+                    (box.x + 16, box.y + 30),
+                    fonts["body"],
+                    theme.TEXT,
+                )
+                meta = f"{member.outcome.value.title()} · {member.steps} steps · {len(member.genome.ray_angles)} rays · fuel {member.fuel_remaining:.1f}"
+                app._text(surface, app._fitted_text(meta, fonts["small"], text_max_w), (box.x + 16, box.y + 51), fonts["small"], theme.SECONDARY)
+                surface.blit(fit_img, (fit_x, box.centery - fit_img.get_height() // 2))
+                icons.draw_icon(surface, "chevron_right", (chevron_x, box.centery), accent if hov else theme.MUTED)
 
         # Member grid header & scrollable list
-        grid_top = spot_y + spot_h + 18
-        app._text(surface, f"All members ({self.count}) · click any specimen to inspect", (rect.x + 24, grid_top), fonts["small"], app.MUTED)
+        grid_top = spot_y + spot_h + 16
+        app._text(surface, f"All members ({self.count}) · click any specimen to inspect", (rect.x + 24, grid_top), fonts["small"], theme.MUTED)
         self._grid_rect = pygame.Rect(rect.x + 24, grid_top + 22, rect.width - 48, max(80, rect.bottom - 20 - (grid_top + 22)))
 
         ordered = self._ordered_members()
@@ -265,33 +327,33 @@ class FamilyView:
             is_best = result is self.best
             is_worst = result is self.worst and self.count > 1
             m_color = family_color(result.family_name)
-            border = app.AMBER if hov else (app.GREEN if is_best else (app.CORAL if is_worst else app.EDGE))
-            pygame.draw.rect(surface, app.HOVER if hov else app.RAISED, card, border_radius=8)
-            pygame.draw.rect(surface, border, card, width=1, border_radius=8)
+            border = theme.AMBER if hov else (theme.GREEN if is_best else (theme.CORAL if is_worst else theme.EDGE))
+            theme.draw_panel(surface, card, fill=theme.HOVER if hov else theme.RAISED, radius=theme.RADIUS_CARD, border=border)
 
             # Mini detector glyph
             center = (card.right - 18, card.y + 20)
             for angle in result.genome.ray_angles:
-                app._aa_line(surface, m_color, center, (round(center[0] + cos(angle) * 10), round(center[1] + sin(angle) * 10)))
-            app._aa_circle(surface, m_color, center, 2)
+                theme.aa_line(surface, m_color, center, (round(center[0] + cos(angle) * 10), round(center[1] + sin(angle) * 10)))
+            theme.aa_circle(surface, m_color, center, 2)
 
-            app._aa_circle(surface, m_color, (card.x + 14, card.y + 15), 3)
-            app._text(surface, f"G{result.generation:02d}-C{result.candidate:02d}", (card.x + 23, card.y + 8), fonts["number_sm"], app.TEXT)
-            app._text(surface, f"{result.fitness:.2f} fit", (card.x + 10, card.y + 29), fonts["number"], app.AMBER if is_best else app.TEXT)
-            out_col = app.GREEN if result.outcome is Outcome.SUCCESS else (app.CORAL if result.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL) else app.SECONDARY)
+            theme.aa_circle(surface, m_color, (card.x + 14, card.y + 15), 3)
+            app._text(surface, f"G{result.generation:02d}-C{result.candidate:02d}", (card.x + 23, card.y + 8), fonts["number_sm"], theme.TEXT)
+            app._text(surface, f"{result.fitness:.2f} fit", (card.x + 10, card.y + 29), fonts["number"], theme.AMBER if is_best else theme.TEXT)
+            out_col = theme.GREEN if result.outcome is Outcome.SUCCESS else (theme.CORAL if result.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL) else theme.SECONDARY)
             app._text(surface, app._fitted_text(f"{result.outcome.value.title()} · {len(result.genome.ray_angles)}r", fonts["small"], card.width - 20), (card.x + 10, card.y + 51), fonts["small"], out_col)
             status = self._status(result)
-            st_col = app.GREEN if status == "Protected" else (app.AMBER if status == "Retained" else (app.CORAL if status == "Evicted" else app.MUTED))
-            app._text(surface, status, (card.x + 10, card.y + 71), fonts["micro"], st_col)
+            st_col = theme.GREEN if status == "Protected" else (theme.AMBER if status == "Retained" else (theme.CORAL if status == "Evicted" else theme.MUTED))
+            status_y = card.y + 72
+            app._text(surface, status, (card.x + 10, status_y), fonts["micro"], st_col)
             if self.include_branches and result.family_name != self.ancestor_name:
-                b_lbl = short_family_name(result.family_name)
-                b_w = min(card.width - 80, fonts["small"].size(b_lbl)[0])
-                app._text(surface, app._fitted_text(b_lbl, fonts["small"], b_w), (card.right - b_w - 8, card.y + 71), fonts["small"], app.MUTED)
+                status_w = fonts["micro"].size(status)[0]
+                avail_w = card.width - 20 - status_w - 8
+                if avail_w >= 20:
+                    b_lbl = app._fitted_text(short_family_name(result.family_name), fonts["micro"], avail_w)
+                    b_w = fonts["micro"].size(b_lbl)[0]
+                    app._text(surface, b_lbl, (card.right - b_w - 10, status_y), fonts["micro"], theme.MUTED)
         surface.set_clip(old_clip)
 
         if self._max_scroll:
             track = pygame.Rect(self._grid_rect.right - 4, self._grid_rect.y + 4, 4, self._grid_rect.height - 8)
-            pygame.draw.rect(surface, app.BG, track, border_radius=2)
-            thumb_h = max(24, round(track.height * self._grid_rect.height / content_height))
-            thumb_y = track.y + round((track.height - thumb_h) * self.scroll / self._max_scroll)
-            pygame.draw.rect(surface, app.EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
+            theme.draw_scrollbar(surface, track, self.scroll, self._grid_rect.height, content_height)

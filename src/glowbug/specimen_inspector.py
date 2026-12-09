@@ -15,16 +15,8 @@ from .simulation import AGENT_RADIUS, MAX_CHARGE_PER_SECOND, Outcome
 from .training import EpisodeResult, PolicyGenome
 from .goal import GOAL_LABEL, sensed_ray
 from .goal_drawing import draw_goal_platform
+from . import theme
 
-
-BG = (14, 16, 19)
-PANEL = (21, 24, 29)
-CARD = (29, 33, 40)
-INK = (240, 242, 245)
-MUTED = (122, 131, 145)
-AMBER = (245, 185, 66)
-GREEN = (76, 195, 138)
-RED = (229, 91, 91)
 
 _GEN_CAND_RE = re.compile(r"\bG(\d+)-(\d+)\b")
 
@@ -411,7 +403,7 @@ class SpecimenInspector:
             return
         rows = (len(self._edit_values) + 1) // 2
         row = self._edit_focus % rows
-        top, bottom = row * 25, row * 25 + 21
+        top, bottom = row * 28, row * 28 + 24
         if top < self._edit_scroll:
             self._edit_scroll = top
         elif bottom > self._edit_scroll + self._edit_viewport.height:
@@ -470,11 +462,9 @@ class SpecimenInspector:
         surface.blit(app._get_scrim(surface.get_size(), 170), (0, 0))
         w, h = surface.get_size()
         rect = pygame.Rect(10, 10, max(1, w - 20), max(1, h - 20)) if (w < 1120 or h < 720) else pygame.Rect(24, 24, w - 48, h - 48)
-        app._panel(surface, rect, fill=BG, radius=14, border=app.EDGE_LIGHT)
+        theme.draw_panel(surface, rect, fill=theme.BG, radius=theme.RADIUS_PANEL, border=theme.EDGE_LIGHT)
 
         title_font = fonts["title"]
-        section_font = fonts["section"]
-        body_font = fonts["body"]
         small_font = fonts["small"]
         num_font = fonts["number_sm"]
         pad = 22
@@ -482,98 +472,143 @@ class SpecimenInspector:
 
         family_name = getattr(self.result, "family_name", "")
         is_baseline = (self.result.baseline_action_seed is not None) or not family_name
-        identity_color = MUTED if is_baseline else family_color(family_name)
+        identity_color = theme.MUTED if is_baseline else family_color(family_name)
+
+        self._close_rect = pygame.Rect(rect.right - pad - theme.ICON_BTN_SIZE, rect.y + 15, theme.ICON_BTN_SIZE, theme.ICON_BTN_SIZE)
+        close_hover = self._close_rect.collidepoint(mouse)
+        theme.draw_icon_button(surface, self._close_rect, "close", hover=close_hover)
 
         title_x = rect.x + pad
         if self._history:
-            self._back_btn = pygame.Rect(rect.x + pad, rect.y + 14, 82, 34)
-            app._draw_control_button(surface, self._back_btn, "Back", fonts, mouse, None, "insp_back", icon="chevron_left")
+            self._back_btn = pygame.Rect(rect.x + pad, rect.y + 15, 84, theme.CONTROL_HEIGHT)
+            theme.draw_button(
+                surface,
+                self._back_btn,
+                "Back",
+                small_font,
+                icon="chevron_left",
+                hover=self._back_btn.collidepoint(mouse),
+            )
             title_x = self._back_btn.right + 14
         else:
             self._back_btn = pygame.Rect(0, 0, 0, 0)
 
-        app._aa_circle(surface, identity_color, (title_x + 6, rect.y + 30), 6)
-        title_width = rect.right - title_x - 100
-        if self._god_enabled():
-            generation_files_left = rect.right - 548
-            title_width = min(title_width, max(80, generation_files_left - (title_x + 20) - 10))
-        app._text(surface, app._fitted_text(self.result.codename, title_font, title_width), (title_x + 20, rect.y + 17), title_font, INK)
-
-        self._close_rect = pygame.Rect(rect.right - pad - 36, rect.y + 14, 36, 34)
-        close_hover = self._close_rect.collidepoint(mouse)
-        pygame.draw.rect(surface, app.HOVER if close_hover else CARD, self._close_rect, border_radius=8)
-        pygame.draw.rect(surface, app.EDGE_LIGHT if close_hover else app.EDGE, self._close_rect, 1, border_radius=8)
-        app._center_text(surface, "×", self._close_rect, body_font, INK)
+        theme.aa_circle(surface, identity_color, (title_x + 6, rect.y + 31), 6)
+        title_width = max(80, self._close_rect.x - (title_x + 20) - 12)
+        app._text(surface, app._fitted_text(self.result.codename, title_font, title_width), (title_x + 20, rect.y + 18), title_font, theme.TEXT)
 
         content_top = rect.y + header_h
-        content_bottom = rect.bottom - 52
+        content_bottom = rect.bottom - 54
         content_h = max(120, content_bottom - content_top)
         left_w = int((rect.width - 3 * pad) * 0.60)
         left = pygame.Rect(rect.x + pad, content_top, left_w, content_h)
         right = pygame.Rect(left.right + pad, content_top, rect.right - pad - (left.right + pad), content_h)
 
         self._viewport = pygame.Rect(left.x, left.y, left.width, max(120, left.height - 54))
-        app._panel(surface, left, fill=PANEL, radius=10)
-        app._panel(surface, right, fill=PANEL, radius=10)
+        theme.draw_panel(surface, left, fill=theme.SURFACE, radius=theme.RADIUS_CARD)
+        theme.draw_panel(surface, right, fill=theme.SURFACE, radius=theme.RADIUS_CARD)
 
         pos, heading, fuel, rays, charge_rate = self._frame_data()
         self._draw_course(surface, self._viewport, fonts, pos, heading, fuel, rays, charge_rate)
 
-        # Playback & zoom toolbar under viewport
-        self._zoom_out_rect = pygame.Rect(left.x + 12, left.bottom - 43, 34, 32)
-        self._zoom_in_rect = pygame.Rect(left.x + 52, left.bottom - 43, 34, 32)
-        for r, label in ((self._zoom_out_rect, "-"), (self._zoom_in_rect, "+")):
-            hov = r.collidepoint(mouse)
-            pygame.draw.rect(surface, app.HOVER if hov else CARD, r, border_radius=8)
-            pygame.draw.rect(surface, app.EDGE_LIGHT if hov else app.EDGE, r, 1, border_radius=8)
-            app._center_text(surface, label, r, body_font, INK)
+        # Playback & zoom toolbar in a flat BG transport strip under viewport
+        btn_s = theme.ICON_BTN_SIZE
+        strip_y = left.bottom - 45
+        strip_h = btn_s + 4
+        btn_y = strip_y + 2
+        cx = left.x + 12 + 4
+        self._zoom_out_rect = pygame.Rect(cx, btn_y, btn_s, btn_s)
+        cx += btn_s + 2
+        self._zoom_in_rect = pygame.Rect(cx, btn_y, btn_s, btn_s)
+        cx += btn_s + 6
+        divider_x = cx
+        cx += 7
 
         self._buttons = {}
-        for key, icon_name, offset, width in (
-            ("play", "play" if self.paused else "pause", 100, 42),
-            ("restart", "restart", 148, 36),
-            ("step", "step_forward", 190, 36),
-            ("slower", "slower", 240, 34),
-            ("faster", "faster", 332, 34),
+        self._buttons["play"] = pygame.Rect(cx, btn_y, btn_s, btn_s)
+        cx += btn_s + 2
+        self._buttons["restart"] = pygame.Rect(cx, btn_y, btn_s, btn_s)
+        cx += btn_s + 2
+        self._buttons["step"] = pygame.Rect(cx, btn_y, btn_s, btn_s)
+        cx += btn_s + 6
+        self._buttons["slower"] = pygame.Rect(cx, btn_y, btn_s, btn_s)
+        cx += btn_s + 2
+        speed_rect = pygame.Rect(cx, btn_y, 46, btn_s)
+        cx += 46 + 2
+        self._buttons["faster"] = pygame.Rect(cx, btn_y, btn_s, btn_s)
+        cx += btn_s + 4
+
+        strip_rect = pygame.Rect(left.x + 12, strip_y, cx - (left.x + 12), strip_h)
+        theme.draw_panel(surface, strip_rect, fill=theme.BG, radius=theme.RADIUS_CARD)
+        pygame.draw.line(surface, theme.EDGE, (divider_x, strip_rect.y + 6), (divider_x, strip_rect.bottom - 6), 1)
+
+        theme.draw_icon_button(surface, self._zoom_out_rect, "zoom_out", hover=self._zoom_out_rect.collidepoint(mouse))
+        theme.draw_icon_button(surface, self._zoom_in_rect, "zoom_in", hover=self._zoom_in_rect.collidepoint(mouse))
+
+        for key, icon_name in (
+            ("play", "play" if self.paused else "pause"),
+            ("restart", "restart"),
+            ("step", "step_forward"),
+            ("slower", "slower"),
+            ("faster", "faster"),
         ):
-            button = pygame.Rect(left.x + offset, left.bottom - 43, width, 32)
-            self._buttons[key] = button
-            hov = button.collidepoint(mouse)
-            is_play_active = key == "play" and not self.paused
-            fill = app.AMBER_DARK if is_play_active else (app.HOVER if hov else CARD)
-            border = AMBER if is_play_active else (app.EDGE_LIGHT if hov else app.EDGE)
-            ink = AMBER if is_play_active else (INK if hov else app.SECONDARY)
-            pygame.draw.rect(surface, fill, button, border_radius=8)
-            pygame.draw.rect(surface, border, button, 1, border_radius=8)
-            app._draw_icon(surface, icon_name, button.center, ink)
-        speed_rect = pygame.Rect(left.x + 276, left.bottom - 43, 54, 32)
-        app._center_text(surface, f"{self.speed:g}×", speed_rect, num_font, app.SECONDARY)
+            button = self._buttons[key]
+            theme.draw_icon_button(
+                surface,
+                button,
+                icon_name,
+                hover=button.collidepoint(mouse),
+                active=(key == "play" and not self.paused),
+            )
+        app._center_text(surface, f"{self.speed:g}×", speed_rect, num_font, theme.SECONDARY)
         step_str = f"Step {int(self.elapsed)} / {self.result.steps}"
-        step_img = num_font.render(step_str, True, app.SECONDARY)
-        surface.blit(step_img, (left.right - 14 - step_img.get_width(), left.bottom - 34))
+        step_img = num_font.render(step_str, True, theme.SECONDARY)
+        surface.blit(step_img, (left.right - 14 - step_img.get_width(), strip_rect.centery - step_img.get_height() // 2))
 
         # Right panel: pinned Lineage & Family card on top, scrollable details below
         lineage_bottom = self._draw_lineage_card(surface, right, fonts, mouse, is_baseline, family_name)
         self._detail_rect = pygame.Rect(right.x, lineage_bottom + 6, right.width, max(60, right.bottom - (lineage_bottom + 6)))
         self._draw_details(surface, self._detail_rect, fonts, pos, heading, fuel, rays)
 
-        pygame.draw.line(surface, app.EDGE, (rect.x + pad, content_bottom + 12), (rect.right - pad, content_bottom + 12), 1)
+        pygame.draw.line(surface, theme.EDGE, (rect.x + pad, content_bottom + 10), (rect.right - pad, content_bottom + 10), 1)
         if not self._god_enabled():
             footer = "Space: play/pause  ·  Left / Right: step  ·  [ / ]: speed  ·  Wheel: zoom / scroll  ·  Click parents or family to navigate"
-            app._text(surface, app._fitted_text(footer, small_font, rect.width - pad * 2), (rect.x + pad, rect.bottom - 32), small_font, MUTED)
+            app._text(surface, app._fitted_text(footer, small_font, rect.width - pad * 2), (rect.x + pad, rect.bottom - 32), small_font, theme.MUTED)
 
         self._toolbar_rects = {}
         if self._god_enabled():
             current = self.result.generation == getattr(self.training_run, "_population_generation", None)
             x = rect.x + pad
-            for key, label, width in (("purge", "Purge specimen", 142), ("force", "Force parent", 126), ("family", "Purge family", 120), ("edit", "Edit traits", 104)):
-                button = pygame.Rect(x, rect.bottom - 42, width, 30)
+            btn_y = rect.bottom - 42
+            for key, label, width, icon, is_danger in (
+                ("purge", "Purge specimen", 148, "trash", True),
+                ("force", "Force parent", 116, None, False),
+                ("family", "Purge family", 128, "trash", True),
+                ("edit", "Edit traits", 112, "edit", False),
+            ):
+                button = pygame.Rect(x, btn_y, width, theme.CONTROL_HEIGHT)
                 self._toolbar_rects[key] = button
                 enabled = current and (self._can_edit() if key == "edit" else True)
-                app._draw_control_button(surface, button, label, fonts, mouse, None, f"god_{key}", enabled=enabled)
+                theme.draw_button(
+                    surface,
+                    button,
+                    label,
+                    small_font,
+                    icon=icon,
+                    danger=is_danger,
+                    hover=button.collidepoint(mouse),
+                    enabled=enabled,
+                )
                 x = button.right + 8
             feedback = self._feedback or ("Current generation controls" if current else "Historical specimens are read only")
-            app._text(surface, app._fitted_text(feedback, small_font, rect.right - pad - x), (x, rect.bottom - 35), small_font, MUTED)
+            fb_x = x + 6
+            fb_w = max(0, rect.right - pad - fb_x)
+            if fb_w > 24:
+                fb_y = btn_y + (theme.CONTROL_HEIGHT - small_font.get_height()) // 2
+                app._text(surface, app._fitted_text(feedback, small_font, fb_w), (fb_x, fb_y), small_font, theme.MUTED)
+
+        if close_hover and not self._edit_open:
+            app._draw_tooltip(surface, "Close (Esc)", self._close_rect, fonts)
         if self._edit_open:
             self._draw_edit_modal(surface, fonts, mouse)
 
@@ -582,57 +617,90 @@ class SpecimenInspector:
         w, h = surface.get_size()
         surface.blit(app._get_scrim((w, h), 190), (0, 0))
         rows = (len(self._edit_values) + 1) // 2
-        modal_h = min(h - 36, 112 + rows * 25)
-        modal_w = min(w - 32, 720)
+        row_pitch = 28
+        input_h = 24
+        footer_h = 72
+        modal_h = min(h - 36, 76 + rows * row_pitch + footer_h)
+        modal_w = min(w - 32, 740)
         modal = pygame.Rect((w - modal_w) // 2, (h - modal_h) // 2, modal_w, modal_h)
-        app._panel(surface, modal, fill=BG, radius=12, border=app.EDGE_LIGHT)
-        app._text(surface, "Edit evolvable traits", (modal.x + 20, modal.y + 14), fonts["section"], INK)
-        app._text(surface, "Angles: -360 to 360 degrees  |  Weights: -4 to 4", (modal.x + 20, modal.y + 42), fonts["small"], MUTED)
-        self._edit_remove = pygame.Rect(modal.right - 88, modal.y + 12, 30, 26)
-        self._edit_add = pygame.Rect(modal.right - 50, modal.y + 12, 30, 26)
+        theme.draw_panel(surface, modal, fill=theme.BG, radius=theme.RADIUS_PANEL, border=theme.EDGE_LIGHT)
+
+        app._text(surface, "Edit evolvable traits", (modal.x + 20, modal.y + 14), fonts["section"], theme.TEXT)
+        app._text(surface, "Angles: -360 to 360 degrees  ·  Weights: -4 to 4", (modal.x + 20, modal.y + 42), fonts["small"], theme.MUTED)
+
         edited_count = self._edited_detector_count()
-        app._draw_control_button(surface, self._edit_remove, "-", fonts, mouse, None, "detector_remove", enabled=edited_count > self.result.sensor_config.min_rays)
-        app._draw_control_button(surface, self._edit_add, "+", fonts, mouse, None, "detector_add", enabled=edited_count < self.result.sensor_config.max_rays)
+        self._edit_add = pygame.Rect(modal.right - 20 - 28, modal.y + 14, 28, 28)
+        self._edit_remove = pygame.Rect(self._edit_add.x - 4 - 28, modal.y + 14, 28, 28)
+        det_label = f"Detectors: {edited_count}"
+        det_img = fonts["small"].render(det_label, True, theme.SECONDARY)
+        surface.blit(det_img, (self._edit_remove.x - 10 - det_img.get_width(), self._edit_remove.centery - det_img.get_height() // 2))
+        theme.draw_icon_button(
+            surface,
+            self._edit_remove,
+            "minus",
+            hover=self._edit_remove.collidepoint(mouse),
+            enabled=edited_count > self.result.sensor_config.min_rays,
+        )
+        theme.draw_icon_button(
+            surface,
+            self._edit_add,
+            "plus",
+            hover=self._edit_add.collidepoint(mouse),
+            enabled=edited_count < self.result.sensor_config.max_rays,
+        )
+
         self._edit_rects = []
-        gap = 18
+        gap = 20
         col_w = (modal.width - 40 - gap) // 2
-        content_y = modal.y + 68
-        self._edit_viewport = pygame.Rect(modal.x + 14, content_y, modal.width - 28, max(40, modal.bottom - 54 - content_y))
-        self._edit_scroll_max = max(0, rows * 25 - self._edit_viewport.height)
+        content_y = modal.y + 70
+        self._edit_viewport = pygame.Rect(modal.x + 14, content_y, modal.width - 28, max(40, modal.bottom - footer_h - content_y))
+        total_content_h = rows * row_pitch
+        self._edit_scroll_max = max(0, total_content_h - self._edit_viewport.height)
         self._edit_scroll = max(0, min(self._edit_scroll, self._edit_scroll_max))
         old_clip = surface.get_clip()
         surface.set_clip(self._edit_viewport)
         for index, (label, value) in enumerate(zip(self._edit_labels, self._edit_values)):
             col, row = divmod(index, rows)
-            x, y = modal.x + 20 + col * (col_w + gap), content_y + row * 25 - self._edit_scroll
-            app._text(surface, app._fitted_text(label, fonts["small"], col_w - 86), (x, y + 4), fonts["small"], MUTED)
-            field = pygame.Rect(x + col_w - 82, y, 82, 21)
+            x, y = modal.x + 20 + col * (col_w + gap), content_y + row * row_pitch - self._edit_scroll
+            app._text(surface, app._fitted_text(label, fonts["small"], col_w - 94), (x, y + 4), fonts["small"], theme.MUTED)
+            field = pygame.Rect(x + col_w - 88, y, 88, input_h)
             self._edit_rects.append(field)
             focused = index == self._edit_focus
-            pygame.draw.rect(surface, CARD if not focused else PANEL, field, border_radius=5)
-            pygame.draw.rect(surface, AMBER if focused else app.EDGE, field, 1, border_radius=5)
             if focused and not self._edit_replace:
-                shown = value[-11:]
+                shown = value
             else:
                 try:
                     shown = f"{float(value):.6g}"
                 except ValueError:
                     shown = value
-            app._text(surface, app._fitted_text(shown, fonts["number_sm"], field.width - 12), (field.x + 6, field.y + 2), fonts["number_sm"], INK)
+            theme.draw_input(
+                surface,
+                field,
+                shown,
+                fonts["number_sm"],
+                editing=focused,
+                hover=field.collidepoint(mouse),
+                padding_x=8,
+            )
         surface.set_clip(old_clip)
         if self._edit_scroll_max:
-            track = pygame.Rect(modal.right - 8, self._edit_viewport.y + 2, 3, self._edit_viewport.height - 4)
-            thumb_h = max(22, round(track.height * self._edit_viewport.height / (self._edit_viewport.height + self._edit_scroll_max)))
-            thumb_y = track.y + round((track.height - thumb_h) * self._edit_scroll / self._edit_scroll_max)
-            pygame.draw.rect(surface, app.EDGE_LIGHT, track, border_radius=2)
-            pygame.draw.rect(surface, AMBER, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
-            app._text(surface, "Scroll or Tab to reach every field", (modal.x + 20, modal.bottom - 34), fonts["micro"], MUTED)
+            track = pygame.Rect(modal.right - 10, self._edit_viewport.y + 2, 4, self._edit_viewport.height - 4)
+            theme.draw_scrollbar(surface, track, self._edit_scroll, self._edit_viewport.height, total_content_h)
+
+        # Dedicated footer separated by hairline: error row above, scroll hint + actions below
+        footer_top = modal.bottom - footer_h
+        pygame.draw.line(surface, theme.EDGE, (modal.x + 20, footer_top + 4), (modal.right - 20, footer_top + 4), 1)
         if self._edit_error:
-            app._text(surface, app._fitted_text(self._edit_error, fonts["small"], modal.width - 230), (modal.x + 20, modal.bottom - 34), fonts["small"], RED)
-        self._edit_cancel = pygame.Rect(modal.right - 204, modal.bottom - 42, 84, 30)
-        self._edit_save = pygame.Rect(modal.right - 110, modal.bottom - 42, 90, 30)
-        app._draw_control_button(surface, self._edit_cancel, "Cancel", fonts, mouse, None, "edit_cancel")
-        app._draw_control_button(surface, self._edit_save, "Apply", fonts, mouse, None, "edit_apply")
+            app._text(surface, app._fitted_text(self._edit_error, fonts["small"], modal.width - 40), (modal.x + 20, footer_top + 10), fonts["small"], theme.CORAL)
+
+        self._edit_save = pygame.Rect(modal.right - 20 - 92, modal.bottom - 40, 92, theme.CONTROL_HEIGHT)
+        self._edit_cancel = pygame.Rect(self._edit_save.x - 8 - 88, modal.bottom - 40, 88, theme.CONTROL_HEIGHT)
+        if self._edit_scroll_max:
+            hint_w = max(40, self._edit_cancel.x - (modal.x + 20) - 12)
+            hint_y = self._edit_cancel.centery - fonts["micro"].get_height() // 2
+            app._text(surface, app._fitted_text("Scroll or Tab to reach every field", fonts["micro"], hint_w), (modal.x + 20, hint_y), fonts["micro"], theme.MUTED)
+        theme.draw_button(surface, self._edit_cancel, "Cancel", fonts["small"], hover=self._edit_cancel.collidepoint(mouse))
+        theme.draw_button(surface, self._edit_save, "Apply", fonts["small"], primary=True, hover=self._edit_save.collidepoint(mouse))
 
     def _draw_lineage_card(self, surface, right: pygame.Rect, fonts, mouse, is_baseline: bool, family_name: str) -> int:
         from . import app
@@ -649,47 +717,59 @@ class SpecimenInspector:
         parents = self.result.parent_codes or ()
         card_h = 114 + (32 if parents else 22)
         card = pygame.Rect(card_x, y, card_w, card_h)
-        pygame.draw.rect(surface, CARD, card, border_radius=10)
-        pygame.draw.rect(surface, app.EDGE, card, 1, border_radius=10)
+        theme.draw_panel(surface, card, fill=theme.RAISED, radius=theme.RADIUS_CARD)
 
         # Current Family (prominent)
-        app._text(surface, "Current family", (card.x + 14, card.y + 10), fonts["small"], MUTED)
+        app._text(surface, "Current family", (card.x + 14, card.y + 10), fonts["small"], theme.MUTED)
         if is_baseline:
-            app._text(surface, "Baseline / unassigned", (card.x + 14, card.y + 28), fonts["section"], app.SECONDARY)
+            app._text(surface, "Baseline / unassigned", (card.x + 14, card.y + 28), fonts["section"], theme.SECONDARY)
         else:
             fam_col = family_color(family_name)
-            app._aa_circle(surface, fam_col, (card.x + 20, card.y + 39), 5)
+            theme.aa_circle(surface, fam_col, (card.x + 20, card.y + 39), 5)
             btn_w = 104
-            app._text(surface, app._fitted_text(family_name, fonts["section"], card.width - btn_w - 48), (card.x + 32, card.y + 29), fonts["section"], INK)
+            app._text(surface, app._fitted_text(family_name, fonts["section"], card.width - btn_w - 48), (card.x + 32, card.y + 29), fonts["section"], theme.TEXT)
             if self.population_results:
                 self._family_btn = pygame.Rect(card.right - btn_w - 12, card.y + 24, btn_w, 28)
-                app._draw_control_button(surface, self._family_btn, "View family", fonts, mouse, None, "view_family")
+                theme.draw_button(
+                    surface,
+                    self._family_btn,
+                    "View family",
+                    fonts["small"],
+                    hover=self._family_btn.collidepoint(mouse),
+                    radius=theme.RADIUS_CONTROL,
+                )
 
         # Ancestor Family (prominent)
         anc_y = card.y + 62
-        app._text(surface, "Ancestor family", (card.x + 14, anc_y), fonts["small"], MUTED)
+        app._text(surface, "Ancestor family", (card.x + 14, anc_y), fonts["small"], theme.MUTED)
         if is_baseline:
-            app._text(surface, "—", (card.x + 14, anc_y + 18), fonts["body"], MUTED)
+            app._text(surface, "—", (card.x + 14, anc_y + 18), fonts["body"], theme.MUTED)
         else:
             anc_col = family_color(ancestor)
-            app._aa_circle(surface, anc_col, (card.x + 20, anc_y + 27), 4)
+            theme.aa_circle(surface, anc_col, (card.x + 20, anc_y + 27), 4)
             btn_w = 104
-            app._text(surface, app._fitted_text(ancestor, fonts["body"], card.width - btn_w - 48), (card.x + 32, anc_y + 18), fonts["body"], INK if is_branched else app.SECONDARY)
+            app._text(surface, app._fitted_text(ancestor, fonts["body"], card.width - btn_w - 48), (card.x + 32, anc_y + 18), fonts["body"], theme.TEXT if is_branched else theme.SECONDARY)
             if is_branched and self.population_results:
-                self._ancestor_btn = pygame.Rect(card.right - btn_w - 12, anc_y + 13, btn_w, 26)
-                app._draw_control_button(surface, self._ancestor_btn, "View lineage", fonts, mouse, None, "view_ancestor")
+                self._ancestor_btn = pygame.Rect(card.right - btn_w - 12, anc_y + 12, btn_w, 28)
+                theme.draw_button(
+                    surface,
+                    self._ancestor_btn,
+                    "View lineage",
+                    fonts["small"],
+                    hover=self._ancestor_btn.collidepoint(mouse),
+                    radius=theme.RADIUS_CONTROL,
+                )
             else:
-                tag_w = fonts["micro"].size("Founder")[0] + 12
+                tag_w = fonts["micro"].size("Founder")[0] + 14
                 tag = pygame.Rect(card.right - tag_w - 12, anc_y + 17, tag_w, 19)
-                pygame.draw.rect(surface, PANEL, tag, border_radius=4)
-                app._center_text(surface, "Founder", tag, fonts["micro"], MUTED)
+                theme.draw_badge(surface, tag, "Founder", fonts["micro"], fill=theme.SURFACE, ink=theme.MUTED, border=theme.EDGE)
 
         # Clickable Parent pointers
         par_y = card.y + 108
-        pygame.draw.line(surface, app.EDGE, (card.x + 12, par_y - 4), (card.right - 12, par_y - 4), 1)
-        app._text(surface, "Parents", (card.x + 14, par_y + 4), fonts["small"], MUTED)
+        pygame.draw.line(surface, theme.EDGE, (card.x + 12, par_y - 4), (card.right - 12, par_y - 4), 1)
+        app._text(surface, "Parents", (card.x + 14, par_y + 4), fonts["small"], theme.MUTED)
         if not parents:
-            app._text(surface, "Founder (no parents)", (card.x + 76, par_y + 4), fonts["small"], app.SECONDARY)
+            app._text(surface, "Founder (no parents)", (card.x + 76, par_y + 4), fonts["small"], theme.SECONDARY)
         else:
             px = card.x + 74
             max_x = card.right - 12
@@ -704,14 +784,14 @@ class SpecimenInspector:
                 if target is not None:
                     hov = pill.collidepoint(mouse)
                     pcol = family_color(target.family_name)
-                    pygame.draw.rect(surface, app.HOVER if hov else PANEL, pill, border_radius=5)
-                    pygame.draw.rect(surface, AMBER if hov else app.EDGE_LIGHT, pill, 1, border_radius=5)
-                    app._aa_circle(surface, pcol, (pill.x + 9, pill.centery), 3)
-                    app._text(surface, short_lbl, (pill.x + 17, pill.y + 4), fonts["number_sm"], AMBER if hov else INK)
+                    pygame.draw.rect(surface, theme.HOVER if hov else theme.RAISED, pill, border_radius=theme.RADIUS_CONTROL)
+                    pygame.draw.rect(surface, theme.AMBER if hov else theme.EDGE_LIGHT, pill, 1, border_radius=theme.RADIUS_CONTROL)
+                    theme.aa_circle(surface, pcol, (pill.x + 9, pill.centery), 3)
+                    app._text(surface, short_lbl, (pill.x + 17, pill.y + 4), fonts["number_sm"], theme.AMBER if hov else theme.TEXT)
                     self._parent_links.append((pill, target))
                 else:
-                    pygame.draw.rect(surface, PANEL, pill, border_radius=5)
-                    app._center_text(surface, short_lbl, pill, fonts["number_sm"], MUTED)
+                    pygame.draw.rect(surface, theme.SURFACE, pill, border_radius=theme.RADIUS_CONTROL)
+                    app._center_text(surface, short_lbl, pill, fonts["number_sm"], theme.MUTED)
                 px += pill_w + 6
 
         return card.bottom
@@ -720,12 +800,12 @@ class SpecimenInspector:
         from . import app
 
         result = self.result
-        identity_color = MUTED if result.baseline_action_seed is not None else family_color(result.family_name)
+        identity_color = theme.MUTED if result.baseline_action_seed is not None else family_color(result.family_name)
         definition = result.map_definition
         course = definition.course
         old_clip = surface.get_clip()
         surface.set_clip(viewport)
-        pygame.draw.rect(surface, app.COURSE, viewport, border_radius=10)
+        pygame.draw.rect(surface, theme.COURSE, viewport, border_radius=theme.RADIUS_CARD)
         diameter = 2 * (result.sensor_config.ray_length + 30)
         scale = min((viewport.width - 48) / diameter, (viewport.height - 92) / diameter) * self.zoom
         ox = viewport.centerx - pos[0] * scale
@@ -736,13 +816,13 @@ class SpecimenInspector:
 
         b = course.bounds
         brect = pygame.Rect(p((b.x, b.y)), (max(1, int(b.width * scale)), max(1, int(b.height * scale))))
-        pygame.draw.rect(surface, (18, 21, 26), brect)
-        pygame.draw.rect(surface, app.EDGE_LIGHT, brect, 2)
+        pygame.draw.rect(surface, theme.COURSE, brect)
+        pygame.draw.rect(surface, theme.EDGE_LIGHT, brect, 2)
         if result.goal_platform_enabled:
             draw_goal_platform(surface, p(definition.waypoints[-1]), scale)
         obstacle_colors = getattr(definition, "obstacle_colors", ()) or ()
         for index, (name, shape) in enumerate(course.obstacles):
-            color = obstacle_colors[index] if index < len(obstacle_colors) and obstacle_colors[index] is not None else app.OBSTACLE
+            color = obstacle_colors[index] if index < len(obstacle_colors) and obstacle_colors[index] is not None else theme.OBSTACLE
             if isinstance(shape, Rect):
                 pygame.draw.rect(surface, color, pygame.Rect(p((shape.x, shape.y)), (max(1, int(shape.width * scale)), max(1, int(shape.height * scale)))))
             elif isinstance(shape, Circle):
@@ -750,7 +830,7 @@ class SpecimenInspector:
             elif isinstance(shape, Polygon):
                 pygame.draw.polygon(surface, color, [p(v) for v in shape.vertices])
         for point in definition.waypoints:
-            app._aa_circle(surface, AMBER, p(point), max(3, int(4 * scale)))
+            theme.aa_circle(surface, theme.AMBER, p(point), max(3, int(4 * scale)))
         path = result.path
         if len(path) > 1:
             pygame.draw.lines(surface, identity_color, False, [p(point) for point in path], max(1, int(2 * scale)))
@@ -758,37 +838,43 @@ class SpecimenInspector:
         for hit in rays:
             end_pt = p(hit.end)
             if hit.hit:
-                col = GREEN if hit.hit_label == GOAL_LABEL else AMBER
+                col = theme.GREEN if hit.hit_label == GOAL_LABEL else theme.AMBER
                 pygame.draw.line(surface, col, center, end_pt, 2)
-                app._aa_circle(surface, col, end_pt, 2)
+                theme.aa_circle(surface, col, end_pt, 2)
             else:
-                app._aa_line(surface, app.RAY_MISS, center, end_pt)
+                theme.aa_line(surface, theme.RAY_MISS, center, end_pt)
         radius = max(7, int(12 * scale))
-        app._aa_circle(surface, BG, center, radius + 2)
-        app._aa_circle(surface, identity_color, center, radius)
+        theme.aa_circle(surface, theme.BG, center, radius + 2)
+        theme.aa_circle(surface, identity_color, center, radius)
         tip = p((pos[0] + cos(heading) * 16, pos[1] + sin(heading) * 16))
-        pygame.draw.line(surface, BG, center, tip, max(2, int(2 * scale)))
+        pygame.draw.line(surface, theme.BG, center, tip, max(2, int(2 * scale)))
 
         # Prominent live Fuel + Telemetry HUD strip at the bottom of the course viewport
         hud = pygame.Rect(viewport.x + 12, viewport.bottom - 52, viewport.width - 24, 40)
-        pygame.draw.rect(surface, (16, 19, 24), hud, border_radius=8)
-        pygame.draw.rect(surface, app.EDGE, hud, 1, border_radius=8)
+        theme.draw_panel(surface, hud, fill=theme.BG, radius=theme.RADIUS_CARD)
         cap = max(1e-6, result.fuel_config.capacity)
         pct = max(0.0, min(1.0, fuel / cap))
-        fuel_color = GREEN if pct > 0.25 else RED
+        fuel_color = theme.GREEN if pct > 0.25 else theme.CORAL
         fuel_label = f"Fuel {fuel:.1f}/{result.fuel_config.capacity:g} ({pct:.0%})"
-        app._text(surface, fuel_label, (hud.x + 12, hud.y + 6), fonts["number_sm"], INK)
+        fuel_img = fonts["number_sm"].render(fuel_label, True, theme.TEXT)
+        surface.blit(fuel_img, (hud.x + 12, hud.y + 6))
+        left_info_right = hud.x + 12 + fuel_img.get_width()
         if charge_rate > 0.0:
             chg_txt = f"+{charge_rate:.1f}/s"
-            app._text(surface, chg_txt, (hud.x + 186, hud.y + 6), fonts["number_sm"], GREEN)
+            chg_img = fonts["number_sm"].render(chg_txt, True, theme.GREEN)
+            chg_x = left_info_right + 10
+            surface.blit(chg_img, (chg_x, hud.y + 6))
+            left_info_right = chg_x + chg_img.get_width()
         gauge = pygame.Rect(hud.x + 12, hud.y + 25, min(220, hud.width // 2 - 24), 7)
-        pygame.draw.rect(surface, PANEL, gauge, border_radius=4)
+        pygame.draw.rect(surface, theme.SURFACE, gauge, border_radius=4)
         fill_w = round(gauge.width * pct)
         if fill_w:
             pygame.draw.rect(surface, fuel_color, pygame.Rect(gauge.x, gauge.y, fill_w, gauge.height), border_radius=4)
 
+        left_hud_right = max(gauge.right, left_info_right)
+        telem_max_w = max(40, hud.right - 12 - left_hud_right - 16)
         telem = f"Pos {pos[0]:.1f}, {pos[1]:.1f}  ·  Hdg {heading * 180 / pi:.1f}°  ·  {len(rays)} rays"
-        telem_img = fonts["number_sm"].render(app._fitted_text(telem, fonts["number_sm"], hud.width - gauge.width - 44), True, app.SECONDARY)
+        telem_img = fonts["number_sm"].render(app._fitted_text(telem, fonts["number_sm"], telem_max_w), True, theme.SECONDARY)
         surface.blit(telem_img, (hud.right - 12 - telem_img.get_width(), hud.centery - telem_img.get_height() // 2))
         surface.set_clip(old_clip)
 
@@ -842,12 +928,12 @@ class SpecimenInspector:
         for label, value in rows:
             if value is None:
                 if y + head_h >= rect.y and y < rect.bottom:
-                    app._text(surface, label, (rect.x + 14, y + 6), fonts["micro"], AMBER)
+                    app._text(surface, label, (rect.x + 14, y + 6), fonts["micro"], theme.AMBER)
                 y += head_h
             else:
                 if y + row_h >= rect.y and y < rect.bottom:
-                    app._text(surface, app._fitted_text(label, small, label_w), (rect.x + 14, y + 2), small, MUTED)
-                    app._text(surface, app._fitted_text(value, num, value_w), (value_x, y + 3), num, INK)
+                    app._text(surface, app._fitted_text(label, small, label_w), (rect.x + 14, y + 2), small, theme.MUTED)
+                    app._text(surface, app._fitted_text(value, num, value_w), (value_x, y + 3), num, theme.TEXT)
                 y += row_h
         surface.set_clip(old_clip)
 
@@ -855,7 +941,5 @@ class SpecimenInspector:
         max_scroll = max(0, total_h - rect.height + 12)
         self.detail_scroll = min(max_scroll, self.detail_scroll)
         if max_scroll:
-            track = pygame.Rect(rect.right - 6, rect.y + 8, 3, rect.height - 16)
-            height = max(24, round(track.height * rect.height / (rect.height + max_scroll)))
-            top = track.y + round((track.height - height) * self.detail_scroll / max_scroll)
-            pygame.draw.rect(surface, app.EDGE_LIGHT, (track.x, top, track.width, height), border_radius=2)
+            track = pygame.Rect(rect.right - 6, rect.y + 8, 4, rect.height - 16)
+            theme.draw_scrollbar(surface, track, self.detail_scroll, rect.height, rect.height + max_scroll)

@@ -7,10 +7,7 @@ import pygame
 
 from .families import family_color, short_family_name
 from .specimen_inspector import SpecimenInspector
-
-
-def _blend(a: tuple[int, int, int], b: tuple[int, int, int], weight: float) -> tuple[int, int, int]:
-    return tuple(round(ca * weight + cb * (1.0 - weight)) for ca, cb in zip(a, b))
+from . import theme
 
 
 class GenerationReviewView:
@@ -135,11 +132,8 @@ class GenerationReviewView:
         self.scroll = max(0, min(self._max_scroll, self.scroll))
 
     def draw(self, surface, layout, fonts, mouse, focus=None) -> None:
-        # Import app styling lazily so app.py can import this view without a cycle.
-        from .app import (
-            BG, SURFACE, RAISED, HOVER, EDGE, EDGE_LIGHT, TEXT, SECONDARY, MUTED,
-            AMBER, GREEN, CORAL, _aa_circle, _aa_line, _panel, _text, _fitted_text, _draw_control_button,
-        )
+        # Import app text helpers lazily so app.py can import this view without a cycle.
+        from .app import _text, _fitted_text, _draw_tooltip
 
         def label(value, position, font, color, width=None):
             if width is not None:
@@ -147,42 +141,61 @@ class GenerationReviewView:
             _text(surface, str(value), position, font, color)
 
         rect = layout.content_rect
-        _panel(surface, rect, fill=SURFACE, radius=14)
+        theme.draw_panel(surface, rect, fill=theme.SURFACE, radius=theme.RADIUS_PANEL)
+
+        btn_y = rect.y + 18
+        self._back_rect = pygame.Rect(rect.right - 24 - 92, btn_y, 92, theme.CONTROL_HEIGHT)
+        self._filter_rect = pygame.Rect(self._back_rect.x - 8 - 104, btn_y, 104, theme.CONTROL_HEIGHT)
+
+        # Reserve 104px to the left of _filter_rect for the Files button drawn by generation_library_ui.
+        title_max_w = max(100, (self._filter_rect.x - 104) - (rect.x + 24) - 16)
         label(
             f"Generation {self.generation} review",
             (rect.x + 24, rect.y + 18),
             fonts["title"],
-            TEXT,
-            max(100, rect.width - 596),
+            theme.TEXT,
+            title_max_w,
         )
         label(
             f"Sorted by fitness · highest first · {len(self.results)} specimens",
             (rect.x + 24, rect.y + 52),
             fonts["small"],
-            SECONDARY,
+            theme.SECONDARY,
+            title_max_w,
         )
 
-        self._back_rect = pygame.Rect(rect.right - 180, rect.y + 20, 156, 36)
-        self._filter_rect = pygame.Rect(self._back_rect.x - 180, rect.y + 20, 168, 36)
-        _draw_control_button(surface, self._back_rect, "Back to population", fonts, mouse, focus, "generation_review_back")
+        back_focus = focus == ("training", "generation_review_back")
+        theme.draw_button(
+            surface,
+            self._back_rect,
+            "Back",
+            fonts["small"],
+            icon="chevron_left",
+            hover=self._back_rect.collidepoint(mouse),
+            focus=back_focus,
+        )
 
-        mark_label = f"Mark purged: {'On' if self.mark_purged else 'Off'} (P)"
-        if self.mark_purged and self.summary is not None:
-            hovering = self._filter_rect.collidepoint(mouse)
-            fill = _blend(CORAL, RAISED, 0.30 if hovering else 0.22)
-            pygame.draw.rect(surface, fill, self._filter_rect, border_radius=8)
-            pygame.draw.rect(surface, CORAL, self._filter_rect, width=1, border_radius=8)
-            img = fonts["small"].render(mark_label, True, TEXT)
-            surface.blit(img, img.get_rect(center=self._filter_rect.center))
-        else:
-            _draw_control_button(
-                surface, self._filter_rect, mark_label, fonts, mouse, None,
-                "purged_filter", enabled=self.summary is not None,
-            )
+        purged_enabled = self.summary is not None
+        purged_active = self.mark_purged and purged_enabled
+        purged_hover = self._filter_rect.collidepoint(mouse)
+        theme.draw_button(
+            surface,
+            self._filter_rect,
+            "Purged",
+            fonts["small"],
+            icon="filter",
+            active=purged_active,
+            danger=purged_active,
+            hover=purged_hover,
+            enabled=purged_enabled,
+        )
+        if purged_hover and self.inspector is None:
+            tip = "Hide purged highlights (P)" if purged_active else "Highlight purged specimens (P)"
+            _draw_tooltip(surface, tip, self._filter_rect, fonts)
 
         if self.summary is None:
             summary_text = "Selection pending · this generation has no completed purge summary"
-            summary_color = MUTED
+            summary_color = theme.MUTED
         else:
             evicted = len(self.all_results) - len(self.summary.survivor_candidates)
             summary_text = (
@@ -192,9 +205,9 @@ class GenerationReviewView:
             )
             if self.mark_purged:
                 summary_text += " · Highlighting purged specimens in context"
-            summary_color = CORAL if self.mark_purged else AMBER
+            summary_color = theme.CORAL if self.mark_purged else theme.AMBER
         label(summary_text, (rect.x + 24, rect.y + 78), fonts["small"], summary_color, rect.width - 48)
-        pygame.draw.line(surface, EDGE, (rect.x + 24, rect.y + 104), (rect.right - 24, rect.y + 104), 1)
+        pygame.draw.line(surface, theme.EDGE, (rect.x + 24, rect.y + 104), (rect.right - 24, rect.y + 104), 1)
 
         self._grid_rect = pygame.Rect(rect.x + 24, rect.y + 116, rect.width - 48, rect.height - 136)
         cols = self._column_count()
@@ -209,7 +222,7 @@ class GenerationReviewView:
         grid_w = self._grid_rect.width - (10 if self._max_scroll else 0)
         card_w = (grid_w - (cols - 1) * self._gap) // cols
         if not self.results:
-            label("No completed specimens yet.", (self._grid_rect.x + 8, self._grid_rect.y + 12), fonts["body"], SECONDARY)
+            label("No completed specimens yet.", (self._grid_rect.x + 8, self._grid_rect.y + 12), fonts["body"], theme.SECONDARY)
 
         pitch = self._card_height + self._gap
         first_row = max(0, self.scroll // pitch)
@@ -238,91 +251,99 @@ class GenerationReviewView:
 
             if self.mark_purged:
                 if is_evicted:
-                    card_fill = _blend(CORAL, RAISED, 0.28 if (selected or hovered) else 0.20)
-                    border_col = CORAL
+                    card_fill = theme.CORAL_DARK_HOVER if (selected or hovered) else theme.CORAL_DARK
+                    border_col = theme.CORAL
                     border_w = 2
-                    accent_col = CORAL
-                    rank_col = TEXT
-                    fam_col = (242, 204, 204)
-                    fit_col = TEXT
-                    ray_col = _blend(CORAL, TEXT, 0.72)
+                    accent_col = theme.CORAL
+                    rank_col = theme.TEXT
+                    fam_col = theme.blend(theme.CORAL, theme.TEXT, 0.72)
+                    fit_col = theme.TEXT
+                    ray_col = theme.blend(theme.CORAL, theme.TEXT, 0.28)
                 else:
-                    card_fill = _blend(SURFACE, BG, 0.75) if not hovered else RAISED
-                    border_col = EDGE_LIGHT if selected else EDGE
+                    card_fill = theme.RAISED if hovered else theme.blend(theme.BG, theme.SURFACE, 0.75)
+                    border_col = theme.EDGE_LIGHT if selected else theme.EDGE
                     border_w = 2 if selected else 1
-                    accent_col = _blend(family, SURFACE, 0.35)
-                    rank_col = MUTED
-                    fam_col = MUTED
-                    fit_col = SECONDARY
-                    ray_col = _blend(family, SURFACE, 0.35)
+                    accent_col = theme.blend(theme.SURFACE, family, 0.35)
+                    rank_col = theme.MUTED
+                    fam_col = theme.MUTED
+                    fit_col = theme.SECONDARY
+                    ray_col = theme.blend(theme.SURFACE, family, 0.35)
             else:
-                card_fill = HOVER if hovered else (_blend(family, RAISED, 0.16) if selected else RAISED)
-                border_col = AMBER if selected else (EDGE_LIGHT if hovered else EDGE)
+                card_fill = theme.HOVER if hovered else (theme.blend(theme.RAISED, family, 0.16) if selected else theme.RAISED)
+                border_col = theme.AMBER if selected else (theme.EDGE_LIGHT if hovered else theme.EDGE)
                 border_w = 2 if selected else 1
                 accent_col = family
-                rank_col = TEXT
-                fam_col = SECONDARY
-                fit_col = TEXT
+                rank_col = theme.TEXT
+                fam_col = theme.SECONDARY
+                fit_col = theme.TEXT
                 ray_col = family
 
-            pygame.draw.rect(surface, card_fill, card, border_radius=10)
-            pygame.draw.rect(surface, border_col, card, border_w, border_radius=10)
+            pygame.draw.rect(surface, card_fill, card, border_radius=theme.RADIUS_CARD)
+            pygame.draw.rect(surface, border_col, card, border_w, border_radius=theme.RADIUS_CARD)
 
             # Detector ray mini-glyph (antialiased)
             center = (card.right - 20, card.y + 22)
             for angle in result.genome.ray_angles:
-                _aa_line(
+                theme.aa_line(
                     surface,
                     ray_col,
                     center,
                     (round(center[0] + cos(angle) * 11), round(center[1] + sin(angle) * 11)),
                 )
-            _aa_circle(surface, ray_col, center, 3)
+            theme.aa_circle(surface, ray_col, center, 3)
 
             # Purged corner X mark when mark_purged is enabled
-            if self.mark_purged and is_evicted:
-                mx, my = card.right - 15, card.bottom - 16
-                _aa_circle(surface, _blend(CORAL, BG, 0.35), (mx, my), 8)
-                _aa_line(surface, CORAL, (mx - 3, my - 3), (mx + 3, my + 3))
-                _aa_line(surface, CORAL, (mx - 3, my + 3), (mx + 3, my - 3))
+            show_purged_mark = self.mark_purged and is_evicted
+            if show_purged_mark:
+                mx, my = card.right - 16, card.bottom - 17
+                theme.aa_circle(surface, theme.blend(theme.BG, theme.CORAL, 0.35), (mx, my), 7)
+                theme.aa_line(surface, theme.CORAL, (mx - 3, my - 3), (mx + 3, my + 3))
+                theme.aa_line(surface, theme.CORAL, (mx - 3, my + 3), (mx + 3, my - 3))
 
             x_text = card.x + 12
-            label(f"#{self._ranks[result.candidate]} · C{result.candidate:02d}", (x_text, card.y + 10), fonts["number_sm"], MUTED if not (self.mark_purged and is_evicted) else rank_col, card.width - 48)
+            label(f"#{self._ranks[result.candidate]} · C{result.candidate:02d}", (x_text, card.y + 10), fonts["number_sm"], theme.MUTED if not show_purged_mark else rank_col, card.width - 48)
             family_label = short_family_name(result.family_name)
-            _aa_circle(surface, accent_col, (x_text + 4, card.y + 36), 4)
+            theme.aa_circle(surface, accent_col, (x_text + 4, card.y + 36), 4)
             label(family_label, (x_text + 14, card.y + 29), fonts["small"], fam_col, card.width - 54)
             label(f"{result.fitness:.2f}", (x_text, card.y + 52), fonts["number"], fit_col, card.width - 24)
 
-            # Status pill
-            pill_text = "PURGED" if (self.mark_purged and is_evicted) else status
-            if self.mark_purged and is_evicted:
-                pill_fill = CORAL
-                pill_ink = BG
+            # Sentence-case status badge (never collides with purged corner mark on 148px cards)
+            if show_purged_mark:
+                pill_text = "Purged"
+                pill_fill = theme.CORAL
+                pill_ink = theme.BG
             elif status == "Protected":
-                pill_fill = _blend(GREEN, SURFACE, 0.22)
-                pill_ink = GREEN
+                pill_text = "Protected"
+                pill_fill = theme.GREEN_DARK
+                pill_ink = theme.GREEN
             elif status == "Retained":
-                pill_fill = _blend(AMBER, SURFACE, 0.18)
-                pill_ink = AMBER if not self.mark_purged else SECONDARY
+                pill_text = "Retained"
+                pill_fill = theme.AMBER_DARK
+                pill_ink = theme.AMBER if not self.mark_purged else theme.SECONDARY
             elif status == "Evicted":
-                pill_fill = _blend(CORAL, SURFACE, 0.20)
-                pill_ink = (242, 168, 165)
+                pill_text = "Evicted"
+                pill_fill = theme.CORAL_DARK
+                pill_ink = theme.CORAL
             else:
-                pill_fill = SURFACE
-                pill_ink = MUTED
+                pill_text = "Pending"
+                pill_fill = theme.SURFACE
+                pill_ink = theme.MUTED
 
-            pill_w = min(card.width - 36, fonts["micro"].size(pill_text)[0] + 12)
+            max_pill_w = max(36, card.width - (44 if show_purged_mark else 24))
+            pill_w = min(max_pill_w, fonts["micro"].size(pill_text)[0] + 12)
             pill_rect = pygame.Rect(x_text, card.bottom - 26, pill_w, 18)
-            pygame.draw.rect(surface, pill_fill, pill_rect, border_radius=4)
-            pill_img = fonts["micro"].render(_fitted_text(pill_text, fonts["micro"], pill_w - 8), True, pill_ink)
-            surface.blit(pill_img, pill_img.get_rect(center=pill_rect.center))
+            theme.draw_badge(
+                surface,
+                pill_rect,
+                _fitted_text(pill_text, fonts["micro"], pill_w - 8),
+                fonts["micro"],
+                fill=pill_fill,
+                ink=pill_ink,
+            )
 
         surface.set_clip(old_clip)
         if self._max_scroll:
             track = pygame.Rect(self._grid_rect.right - 4, self._grid_rect.y + 4, 4, self._grid_rect.height - 8)
-            pygame.draw.rect(surface, BG, track, border_radius=2)
-            thumb_h = max(24, round(track.height * self._grid_rect.height / content_height))
-            thumb_y = track.y + round((track.height - thumb_h) * self.scroll / self._max_scroll)
-            pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
+            theme.draw_scrollbar(surface, track, self.scroll, self._grid_rect.height, content_height)
         if self.inspector is not None:
             self.inspector.draw(surface, fonts, mouse)
