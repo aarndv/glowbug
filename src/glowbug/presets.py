@@ -32,6 +32,7 @@ class RunPreset:
     brain_type: str = "linear"
     geodesic_shaping: bool = False
     adaptive_mutation: bool = False
+    description: str = ""
 
 
 def default_preset_path() -> Path:
@@ -40,56 +41,184 @@ def default_preset_path() -> Path:
 
 
 def builtin_presets() -> tuple[RunPreset, ...]:
-    """Curated ready-to-run built-in presets for common training workflows."""
+    """Curated ready-to-run built-in presets tuned to Glowbug's simulation physics."""
     return (
+        # 1. Balanced GPU default: 512 agents (~51 survivors at 90% kill, 8 protected
+        # elites) with 2048 steps (~34 s @ 60 Hz, ~4096 px max travel) and 175 px rays.
         RunPreset(
-            name="Quick Explore",
-            population_size=200, generation_limit=40, step_limit=900,
-            kill_percentage=90.0, protect_top=4, mutation_percentage=20.0,
-            fuel_config=FuelConfig(), sensor_config=SensorConfig(),
+            name="Universal (GPU)",
+            population_size=512, generation_limit=100, step_limit=2048,
+            kill_percentage=90.0, protect_top=8, mutation_percentage=15.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=175.0, min_rays=6, max_rays=18, fuel_per_ray_second=0.01),
             evaluation_backend="gpu", saved_at="Built-in",
             brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="All-map GPU default: balanced MLP, geodesic shaping, and adaptive mutation.",
         ),
+        # 2. Rapid prototyping: half population and 1024-step (~17 s) horizon with 18%
+        # mutation for fast signal on new maps.
         RunPreset(
-            name="Maze Solver (MLP)",
-            population_size=500, generation_limit=120, step_limit=1800,
-            kill_percentage=92.0, protect_top=8, mutation_percentage=22.0,
-            fuel_config=FuelConfig(), sensor_config=SensorConfig(ray_length=180.0, min_rays=6, max_rays=20),
+            name="Quick Iteration",
+            population_size=256, generation_limit=40, step_limit=1024,
+            kill_percentage=88.0, protect_top=4, mutation_percentage=18.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=160.0, min_rays=4, max_rays=16, fuel_per_ray_second=0.01),
             evaluation_backend="gpu", saved_at="Built-in",
             brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="Fast GPU smoke test for rapid map prototyping and quick behavior checks.",
         ),
+        # 3. High-tortuosity mazes: recurrent state tracks recent turns across a 2560-step
+        # (~42.7 s) horizon; 14% mutation stabilizes recurrent weight updates.
         RunPreset(
-            name="Deep Memory (Recurrent)",
-            population_size=400, generation_limit=100, step_limit=2000,
-            kill_percentage=90.0, protect_top=6, mutation_percentage=25.0,
-            fuel_config=FuelConfig(), sensor_config=SensorConfig(ray_length=175.0, min_rays=6, max_rays=18),
+            name="Labyrinth Memory",
+            population_size=512, generation_limit=140, step_limit=2560,
+            kill_percentage=90.0, protect_top=8, mutation_percentage=14.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=185.0, min_rays=6, max_rays=18, fuel_per_ray_second=0.01),
             evaluation_backend="gpu", saved_at="Built-in",
             brain_type="recurrent", geodesic_shaping=True, adaptive_mutation=True,
+            description="Recurrent memory brain for switchbacks, spirals, and high-tortuosity mazes.",
         ),
+        # 4. Tight obstacle fields: dense 12-24 short (145 px) rays with halved ray fuel
+        # cost (0.005/s) and fine 11% mutation + 10 elites to preserve clean threading.
+        RunPreset(
+            name="Corridor Precision",
+            population_size=512, generation_limit=120, step_limit=1536,
+            kill_percentage=90.0, protect_top=10, mutation_percentage=11.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=145.0, min_rays=12, max_rays=24, fuel_per_ray_second=0.005),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="High-density short rays and fine mutation for tight obstacle-field courses.",
+        ),
+        # 5. Broad parallel search: 2048 GPU agents with 94% kill (~123 survivors, 16
+        # elites) to sample deceptive local optima in parallel.
         RunPreset(
             name="Mega Swarm (GPU)",
-            population_size=2000, generation_limit=60, step_limit=1500,
-            kill_percentage=95.0, protect_top=15, mutation_percentage=20.0,
-            fuel_config=FuelConfig(), sensor_config=SensorConfig(),
+            population_size=2048, generation_limit=75, step_limit=2048,
+            kill_percentage=94.0, protect_top=16, mutation_percentage=16.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=175.0, min_rays=6, max_rays=18, fuel_per_ray_second=0.01),
             evaluation_backend="gpu", saved_at="Built-in",
             brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="Large 2048-agent GPU swarm for broad search on deceptive or difficult maps.",
         ),
+        # 6. Long convergence: 768 agents x 250 gens with 92% kill (~61 survivors, 12
+        # elites) and low 12% mutation for late-stage trajectory polishing.
         RunPreset(
-            name="Fuel Survival",
-            population_size=350, generation_limit=80, step_limit=2200,
-            kill_percentage=90.0, protect_top=5, mutation_percentage=20.0,
-            fuel_config=FuelConfig(start_amount=65.0, capacity=100.0, movement_cost=0.045, recharge_multiplier=1.4, charge_range=95.0),
-            sensor_config=SensorConfig(ray_length=165.0, min_rays=4, max_rays=16, fuel_per_ray_second=0.02),
+            name="Deep Marathon",
+            population_size=768, generation_limit=250, step_limit=2048,
+            kill_percentage=92.0, protect_top=12, mutation_percentage=12.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=180.0, min_rays=6, max_rays=20, fuel_per_ray_second=0.01),
             evaluation_backend="gpu", saved_at="Built-in",
             brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="250-generation convergence run with strong elitism and low-noise polishing.",
         ),
+        # 7. Energy-constrained routing: 45 start / 75 cap fuel at 0.055/px (~818 px on
+        # initial tank) with 0.70x interior-only charging within 52 px of obstacles.
+        RunPreset(
+            name="Fuel Scarcity",
+            population_size=512, generation_limit=120, step_limit=2560,
+            kill_percentage=90.0, protect_top=8, mutation_percentage=15.0,
+            fuel_config=FuelConfig(
+                start_amount=45.0, capacity=75.0, movement_cost=0.055,
+                recharge_multiplier=0.70, charge_range=52.0, recharge_at_walls=False,
+            ),
+            sensor_config=SensorConfig(ray_length=165.0, min_rays=4, max_rays=16, fuel_per_ray_second=0.04),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="Scarce fuel with interior-only charging forces obstacle-hugging energy paths.",
+        ),
+        # 8. Fixed-tank efficiency: recharge disabled (0.0x), 90 fuel at 0.028/px (~3214 px
+        # theoretical range minus 0.03/ray/s drain) rewards shortest-path trajectories.
+        RunPreset(
+            name="Single-Tank Sprint",
+            population_size=512, generation_limit=100, step_limit=2048,
+            kill_percentage=90.0, protect_top=8, mutation_percentage=15.0,
+            fuel_config=FuelConfig(
+                start_amount=90.0, capacity=90.0, movement_cost=0.028,
+                recharge_multiplier=0.0, charge_range=90.0, recharge_at_walls=False,
+            ),
+            sensor_config=SensorConfig(ray_length=180.0, min_rays=4, max_rays=14, fuel_per_ray_second=0.03),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="Zero recharging: fixed tank rewards direct, high-efficiency shortest paths.",
+        ),
+        # 9. Sensor parsimony: heavy 0.45/ray/s drain (~7.2 fuel/s at 16 rays vs ~0.9/s at
+        # 2 rays) creates strong selection pressure for lean 2-6 detector morphologies.
+        RunPreset(
+            name="Minimalist Sensors",
+            population_size=512, generation_limit=120, step_limit=2048,
+            kill_percentage=90.0, protect_top=8, mutation_percentage=16.0,
+            fuel_config=FuelConfig(
+                start_amount=75.0, capacity=100.0, movement_cost=0.025,
+                recharge_multiplier=0.55, charge_range=55.0, recharge_at_walls=False,
+            ),
+            sensor_config=SensorConfig(ray_length=180.0, min_rays=2, max_rays=16, fuel_per_ray_second=0.45),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="High per-ray fuel drain evolves lean 2-6 detector arrays instead of dense fans.",
+        ),
+        # 10. Time-attack optimization: 95% kill (~26 survivors, 6 elites), tight 1024-step
+        # clock (~17 s), and 200 px lookahead for early high-speed cornering.
+        RunPreset(
+            name="Speedrunner",
+            population_size=512, generation_limit=100, step_limit=1024,
+            kill_percentage=95.0, protect_top=6, mutation_percentage=13.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=200.0, min_rays=6, max_rays=16, fuel_per_ray_second=0.01),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="High purge pressure, long lookahead, and tight clock to minimize finish time.",
+        ),
+        # 11. Pure exploration without geodesic hints: doubled 1024 population, 88% kill
+        # (~123 survivors), and 17% mutation to discover goals through raw coverage.
+        RunPreset(
+            name="Unguided Discovery",
+            population_size=1024, generation_limit=120, step_limit=2048,
+            kill_percentage=88.0, protect_top=10, mutation_percentage=17.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=180.0, min_rays=4, max_rays=18, fuel_per_ray_second=0.01),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=False, adaptive_mutation=True,
+            description="No geodesic shaping: larger population discovers goals via pure ray coverage.",
+        ),
+        # 12. Lineage diversity: gentle 75% kill (~128 survivors, 4 elites), 18% mutation,
+        # and wide 2-24 ray bounds let multiple morphological niches coexist.
+        RunPreset(
+            name="Speciation Lab",
+            population_size=512, generation_limit=120, step_limit=2048,
+            kill_percentage=75.0, protect_top=4, mutation_percentage=18.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=170.0, min_rays=2, max_rays=24, fuel_per_ray_second=0.01),
+            evaluation_backend="gpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="Low purge rate and wide 2-24 ray range keep diverse lineages coexisting.",
+        ),
+        # 13. Control baseline: direct linear reflex policy with geodesic shaping and
+        # adaptive mutation disabled for clean A/B comparisons.
         RunPreset(
             name="Classic Linear",
-            population_size=250, generation_limit=80, step_limit=900,
-            kill_percentage=95.0, protect_top=2, mutation_percentage=20.0,
-            fuel_config=FuelConfig(), sensor_config=SensorConfig(),
+            population_size=256, generation_limit=80, step_limit=1024,
+            kill_percentage=92.0, protect_top=3, mutation_percentage=20.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=155.0, min_rays=4, max_rays=16, fuel_per_ray_second=0.01),
             evaluation_backend="gpu", saved_at="Built-in",
             brain_type="linear", geodesic_shaping=False, adaptive_mutation=False,
+            description="Baseline linear reflex brain without shaping or adaptive mutation for A/B.",
+        ),
+        # 14. CPU fallback: 64 agents with 85% kill (~10 survivors, 2 elites) keeps CPU
+        # generations responsive without collapsing genetic diversity.
+        RunPreset(
+            name="CPU Lightweight",
+            population_size=64, generation_limit=50, step_limit=1200,
+            kill_percentage=85.0, protect_top=2, mutation_percentage=16.0,
+            fuel_config=FuelConfig(),
+            sensor_config=SensorConfig(ray_length=165.0, min_rays=4, max_rays=14, fuel_per_ray_second=0.01),
+            evaluation_backend="cpu", saved_at="Built-in",
+            brain_type="mlp", geodesic_shaping=True, adaptive_mutation=True,
+            description="Lightweight CPU run with a healthy survivor pool for machines without GPU.",
         ),
     )
 
@@ -98,7 +227,7 @@ _TOP_FIELDS = {"version", "presets"}
 _PRESET_FIELDS = {
     "name", "population_size", "generation_limit", "step_limit", "kill_percentage", "mutation_percentage",
     "fuel_config", "sensor_config", "seed_mode", "seed", "evaluation_backend", "protect_top", "saved_at",
-    "brain_type", "geodesic_shaping", "adaptive_mutation",
+    "brain_type", "geodesic_shaping", "adaptive_mutation", "description",
 }
 
 
@@ -121,6 +250,10 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
         raise ValueError("saved_at must be a string")
     if "\r" in preset.saved_at or "\n" in preset.saved_at:
         raise ValueError("saved_at must fit on one line")
+    if not isinstance(preset.description, str):
+        raise ValueError("description must be a string")
+    if "\r" in preset.description or "\n" in preset.description:
+        raise ValueError("description must fit on one line")
     try:
         TrainingConfig(
             seed=preset.seed,
@@ -151,6 +284,7 @@ def _valid_preset(preset: RunPreset) -> RunPreset:
         brain_type=preset.brain_type,
         geodesic_shaping=preset.geodesic_shaping,
         adaptive_mutation=preset.adaptive_mutation,
+        description=preset.description.strip(),
     )
 
 
@@ -158,7 +292,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
     label = f"preset {index}"
     if not isinstance(record, dict):
         raise ValueError(f"{label} must be an object")
-    missing = (_PRESET_FIELDS - {"mutation_percentage", "evaluation_backend", "protect_top", "saved_at", "brain_type", "geodesic_shaping", "adaptive_mutation"}) - record.keys()
+    missing = (_PRESET_FIELDS - {"mutation_percentage", "evaluation_backend", "protect_top", "saved_at", "brain_type", "geodesic_shaping", "adaptive_mutation", "description"}) - record.keys()
     extra = record.keys() - _PRESET_FIELDS
     if missing or extra:
         details = []
@@ -190,7 +324,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
             kill_percentage=record["kill_percentage"],
             fuel_config=FuelConfig(**record["fuel_config"]),
             sensor_config=SensorConfig(**record["sensor_config"]),
-            mutation_percentage=record.get("mutation_percentage", 0.0),
+            mutation_percentage=record.get("mutation_percentage", DEFAULT_MUTATION_PERCENTAGE),
             evaluation_backend=record.get("evaluation_backend", "cpu"),
             seed_mode=record["seed_mode"], seed=record["seed"],
             protect_top=record.get("protect_top", 0),
@@ -198,6 +332,7 @@ def _from_record(record: Any, index: int) -> RunPreset:
             brain_type=record.get("brain_type", "linear"),
             geodesic_shaping=record.get("geodesic_shaping", False),
             adaptive_mutation=record.get("adaptive_mutation", False),
+            description=record.get("description", ""),
         )
         return _valid_preset(preset)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -259,6 +394,7 @@ def save_preset(preset: RunPreset, path: str | Path | None = None) -> RunPreset:
                 "sensor_config": asdict(entry.sensor_config),
                 "seed_mode": entry.seed_mode,
                 "seed": entry.seed,
+                "description": entry.description,
             }
             for entry in entries
         ],

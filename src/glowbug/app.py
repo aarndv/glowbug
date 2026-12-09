@@ -409,6 +409,9 @@ class _SmoothFont:
     def get_height(self) -> int:
         return self._height
 
+    def get_ascent(self) -> int:
+        return int(round(self._ft.get_sized_ascender()))
+
 
 _scrim_cache: dict[tuple[tuple[int, int], int], pygame.Surface] = {}
 
@@ -2036,20 +2039,24 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
     b_header = pygame.Rect(b_area.x + 1, b_area.y + 1, b_area.width - 2, 27)
     pygame.draw.rect(surface, RAISED, b_header, border_top_left_radius=9, border_top_right_radius=9)
     pygame.draw.line(surface, EDGE, (b_area.x + 1, b_area.y + 28), (b_area.right - 1, b_area.y + 28), 1)
-    _text(surface, "Built-in presets", (b_area.x + 16, b_area.y + 6), fonts["micro"], AMBER)
-    _text(surface, "Profile", (date_col_x, b_area.y + 6), fonts["micro"], MUTED)
-    _text(surface, "Action", (action_col_x, b_area.y + 6), fonts["micro"], MUTED)
     built_ins = builtin_presets()
-    brain_short = {"linear": "Linear", "mlp": "MLP", "recurrent": "Recurrent"}
+    profile_col_x = b_area.right - 266
+    _text(surface, f"Built-in presets ({len(built_ins)})", (b_area.x + 16, b_area.y + 6), fonts["micro"], AMBER)
+    _text(surface, "Profile", (profile_col_x, b_area.y + 6), fonts["micro"], MUTED)
+    _text(surface, "Action", (action_col_x, b_area.y + 6), fonts["micro"], MUTED)
+    brain_short = {"linear": "Lin", "mlp": "MLP", "recurrent": "Rec"}
+    hovered_builtin_desc = ""
     for index, rect in _builtin_preset_rows(layout, state):
         preset = built_ins[index]
         hovered = rect.collidepoint(mouse)
         if hovered:
             pygame.draw.rect(surface, HOVER, rect, border_radius=6)
-        name_max_w = max(80, date_col_x - (rect.x + 10) - 16)
+            if preset.description:
+                hovered_builtin_desc = preset.description
+        name_max_w = max(80, profile_col_x - (rect.x + 10) - 16)
         _text(surface, _fitted_text(preset.name, fonts["body"], name_max_w), (rect.x + 10, rect.y + 6), fonts["body"], TEXT)
-        profile = f"{brain_short.get(preset.brain_type, preset.brain_type)} · P{preset.population_size}"
-        _text(surface, _fitted_text(profile, fonts["number_sm"], action_col_x - date_col_x - 12), (date_col_x, rect.y + 8), fonts["number_sm"], SECONDARY)
+        profile = f"{brain_short.get(preset.brain_type, preset.brain_type)} · P{preset.population_size} · G{preset.generation_limit} · {preset.evaluation_backend.upper()}"
+        _text(surface, _fitted_text(profile, fonts["number_sm"], action_col_x - profile_col_x - 12), (profile_col_x, rect.y + 8), fonts["number_sm"], SECONDARY)
         _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if hovered else SECONDARY)
     if len(built_ins) > 4:
         max_scroll = len(built_ins) - 4
@@ -2060,7 +2067,9 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
         pygame.draw.rect(surface, EDGE_LIGHT, pygame.Rect(track.x, thumb_y, track.width, thumb_h), border_radius=2)
 
     pygame.draw.line(surface, EDGE, (panel.x + 24, panel.bottom - 72), (panel.right - 24, panel.bottom - 72), 1)
-    _text(surface, _fitted_text(state.preset_message or "Click a preset row to load it · scroll each list to view more", fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], SECONDARY)
+    status_text = hovered_builtin_desc or state.preset_message or "Hover a built-in preset to inspect · click to load · scroll lists for more"
+    status_color = TEXT if hovered_builtin_desc else SECONDARY
+    _text(surface, _fitted_text(status_text, fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], status_color)
 
 
 _theme_swatch_cache: dict[str, pygame.Surface] = {}

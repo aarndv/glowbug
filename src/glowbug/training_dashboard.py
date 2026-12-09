@@ -70,50 +70,63 @@ def _draw_telemetry_strip(surface, rect, fonts, summaries, population_size):
 
     stag_color = app.CORAL if stag >= 8 else (app.AMBER if stag >= 4 else app.GREEN)
     row1 = (
-        ("Stagnation", f"{stag} gen{'s' if stag != 1 else ''}", stag_color),
-        ("Eff. Mutation", f"{eff_mut:.0f}%", app.AMBER if eff_mut > 0 else app.TEXT),
-        ("Peak Progress", f"{peak_prog:.0%}", app.GREEN if peak_prog >= 0.75 else app.TEXT),
-        ("Families", f"{active_fam}", app.TEXT),
-        ("Avg Rays", f"{mean_rays:.1f}", app.TEXT),
-        ("Speed", f"{gen_s:.1f} gen/s · {ep_s:.0f} ep/s" if gen_sec > 0 else "—", app.SECONDARY),
+        ("Stagnation", f"{stag} gen{'s' if stag != 1 else ''}", "999 gens", stag_color),
+        ("Eff. Mutation", f"{eff_mut:.0f}%", "100%", app.AMBER if eff_mut > 0 else app.TEXT),
+        ("Peak Progress", f"{peak_prog:.0%}", "100%", app.GREEN if peak_prog >= 0.75 else app.TEXT),
+        ("Families", f"{active_fam}", "999", app.TEXT),
+        ("Avg Rays", f"{mean_rays:.1f}", "32.0", app.TEXT),
+        ("Speed", f"{gen_s:.1f} gen/s · {ep_s:.0f} ep/s" if gen_sec > 0 else "—", "99.9 gen/s · 99999 ep/s", app.SECONDARY),
     )
     row2 = (
-        ("Fuel Spent", f"{latest.mean_fuel_consumed:.1f}", app.AMBER),
-        ("Fuel Regained", f"{latest.mean_fuel_recharged:.1f}", app.GREEN),
-        ("Fuel Remaining", f"{latest.mean_fuel_remaining:.1f}", app.SECONDARY),
-        ("Detector Use", f"{latest.mean_detector_fuel_consumed:.2f}", app.CORAL),
+        ("Fuel Spent", f"{latest.mean_fuel_consumed:.1f}", "999.9", app.AMBER),
+        ("Fuel Regained", f"{latest.mean_fuel_recharged:.1f}", "999.9", app.GREEN),
+        ("Fuel Remaining", f"{latest.mean_fuel_remaining:.1f}", "999.9", app.SECONDARY),
+        ("Detector Use", f"{latest.mean_detector_fuel_consumed:.2f}", "999.99", app.CORAL),
     )
 
-    # Row 1: Diagnostics numbers
+    ascent_delta = small.get_ascent() - num.get_ascent()
+    right_limit = rect.right - 14
+
+    # Row 1: Diagnostics numbers (fixed slots so changing digits never shift neighbors)
     x = rect.x + 16
-    y1 = rect.y + 7
-    for label, value, color in row1:
+    y1_small = rect.y + (28 - small.get_height()) // 2 + 1
+    y1_num = y1_small + ascent_delta
+    for index, (label, value, sample, color) in enumerate(row1):
         lbl = f"{label}: "
-        app._text(surface, lbl, (x, y1), small, app.MUTED)
-        x += small.size(lbl)[0]
-        app._text(surface, value, (x, y1), num, color)
-        x += num.size(value)[0] + 18
-        if x > rect.right - 90:
+        lbl_w = small.size(lbl)[0]
+        is_last = index == len(row1) - 1
+        slot_w = max(0, right_limit - x) if is_last else (lbl_w + num.size(sample)[0] + 18)
+        if x + lbl_w + 16 > right_limit:
             break
+        app._text(surface, lbl, (x, y1_small), small, app.MUTED)
+        val_max_w = max(12, min(right_limit - (x + lbl_w), slot_w - lbl_w - (0 if is_last else 10)))
+        app._text(surface, app._fitted_text(value, num, val_max_w), (x + lbl_w, y1_num), num, color)
+        x += slot_w
 
     # Divider
     pygame.draw.line(surface, app.EDGE, (rect.x + 14, rect.y + 28), (rect.right - 14, rect.y + 28), 1)
 
-    # Row 2: Fuel numbers (replaces the fuel graph)
+    # Row 2: Fuel numbers (fixed slots + baseline-aligned with labels)
     x = rect.x + 16
-    y2 = rect.y + 33
-    app._text(surface, f"Gen {latest.generation} Fuel avg:", (x, y2), small, app.MUTED)
-    x += small.size(f"Gen {latest.generation} Fuel avg:")[0] + 12
-    for label, value, color in row2:
-        app._aa_circle(surface, color, (x + 4, y2 + 7), 3)
-        x += 12
+    y2_small = rect.y + 29 + (27 - small.get_height()) // 2
+    y2_num = y2_small + ascent_delta
+    dot_y = y2_small + round(small.get_ascent() * 0.65)
+    prefix_slot_w = small.size("Gen 9999 Fuel avg:")[0] + 14
+    prefix_text = app._fitted_text(f"Gen {latest.generation} Fuel avg:", small, prefix_slot_w - 8)
+    app._text(surface, prefix_text, (x, y2_small), small, app.MUTED)
+    x += prefix_slot_w
+    for index, (label, value, sample, color) in enumerate(row2):
         lbl = f"{label} "
-        app._text(surface, lbl, (x, y2), small, app.SECONDARY)
-        x += small.size(lbl)[0]
-        app._text(surface, value, (x, y2), num, app.TEXT)
-        x += num.size(value)[0] + 20
-        if x > rect.right - 70:
+        lbl_w = small.size(lbl)[0]
+        is_last = index == len(row2) - 1
+        slot_w = max(0, right_limit - x) if is_last else (12 + lbl_w + num.size(sample)[0] + 20)
+        if x + 12 + lbl_w + 16 > right_limit:
             break
+        app._aa_circle(surface, color, (x + 4, dot_y), 3)
+        app._text(surface, lbl, (x + 12, y2_small), small, app.SECONDARY)
+        val_max_w = max(12, min(right_limit - (x + 12 + lbl_w), slot_w - 12 - lbl_w - (0 if is_last else 10)))
+        app._text(surface, app._fitted_text(value, num, val_max_w), (x + 12 + lbl_w, y2_num), num, app.TEXT)
+        x += slot_w
 
 
 def _fitness(surface, rect, fonts, summaries):
