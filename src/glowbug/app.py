@@ -3363,7 +3363,10 @@ def _draw_population_trails(surface, rect, population, selected, step, ox, oy, s
     generation_id = population[0].generation if population else None
     filter_key = frozenset(matching_candidates) if matching_candidates is not None else None
     key = (rect.size, generation_id, selected.candidate if selected else None, active_family_palette(), filter_key)
-    if cache.get("key") != key or step < cache.get("step", 0):
+    sources = {specimen.candidate: specimen for specimen in population}
+    replaced = any(sources.get(candidate) is not specimen
+                   for candidate, specimen in cache.get("sources", {}).items())
+    if cache.get("key") != key or step < cache.get("step", 0) or replaced:
         layer = cache.get("layer")
         if layer is None or layer.get_size() != rect.size:
             layer = pygame.Surface(rect.size, pygame.SRCALPHA)
@@ -3399,7 +3402,28 @@ def _draw_population_trails(surface, rect, population, selected, step, ox, oy, s
             pygame.draw.lines(layer, color, False, points[previous:last + 1], 3 if focused else 1)
         indices_map[identity] = last
     cache["step"] = step
+    # Retain the source objects as well as their ids: compaction/editing can
+    # replace a generation's results while this generation remains selected.
+    cache["sources"] = sources
     surface.blit(layer, rect.topleft)
+    # Only completed sample segments live in the persistent layer. Draw the
+    # fractional head fresh so rewinding never leaves temporary trail marks.
+    for specimen in population:
+        if not specimen.path:
+            continue
+        focused = selected is not None and selected.candidate == specimen.candidate
+        if matching_candidates is not None and not focused and specimen.candidate not in matching_candidates:
+            continue
+        last = _population_path_index(specimen, step)
+        position, _, _ = _population_replay_state(specimen, step, index=last)
+        start = specimen.path[last]
+        color = family_color(specimen.family_name)
+        if selected is not None and not focused:
+            color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * .12) for i in range(3))
+        pygame.draw.line(surface, color,
+                         (round(ox + start[0] * scale), round(oy + start[1] * scale)),
+                         (round(ox + position[0] * scale), round(oy + position[1] * scale)),
+                         3 if focused else 1)
 
 
 def _population_draw_order(population, selected_candidate=None, matching_candidates=None):
@@ -3506,8 +3530,7 @@ def _draw_population_map(
         color = family_color(specimen.family_name)
         if dimmed:
             color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * 0.14) for i in range(3))
-        last_index = _population_path_index(specimen, playback_position)
-        position = specimen.path[last_index]
+        position, _, _ = _population_replay_state(specimen, playback_position)
         dead = playback_position >= specimen.steps and specimen.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
         center = point(position)
         pygame.draw.circle(surface, BG, center, radius + 2)
@@ -3520,14 +3543,14 @@ def _draw_population_map(
         specimen = focused_specimen
         color = family_color(specimen.family_name)
         last_index = _population_path_index(specimen, playback_position)
-        position = specimen.path[last_index]
+        position, heading, fuel = _population_replay_state(specimen, playback_position, index=last_index)
         dead = playback_position >= specimen.steps and specimen.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
-        ray_key = (id(specimen), last_index)
-        rays = _focused_rays_cache.get(ray_key)
+        ray_key = (id(specimen), min(max(playback_position, 0.), float(specimen.steps)))
+        ray_entry = _focused_rays_cache.get(ray_key)
+        rays = ray_entry[1] if ray_entry is not None and ray_entry[0] is specimen else None
         if rays is None:
             if len(_focused_rays_cache) > 8:
                 _focused_rays_cache.clear()
-            heading = specimen.path_headings[last_index]
             goal_pt = specimen.map_definition.waypoints[-1] if specimen.goal_platform_enabled else None
             active_foods = tuple(
                 Circle(node.x, node.y, node.radius)
@@ -3559,7 +3582,7 @@ def _draw_population_map(
                         )
                 computed_rays.append(ray)
             rays = tuple(computed_rays)
-            _focused_rays_cache[ray_key] = rays
+            _focused_rays_cache[ray_key] = (specimen, rays)
         center = point(position)
         sensitivities = specimen.genome.ray_sensitivities()
         for r_idx, ray in enumerate(rays):
@@ -3586,13 +3609,32 @@ def _draw_population_map(
             pygame.draw.circle(surface, CORAL, center, radius + 2, 2)
             pygame.draw.line(surface, BG, (center[0]-3, center[1]-3), (center[0]+3, center[1]+3), 2)
             pygame.draw.line(surface, BG, (center[0]-3, center[1]+3), (center[0]+3, center[1]-3), 2)
-        fuel = specimen.path_fuel[last_index]
         tag_font = fonts["number_sm"] if fonts else _font(12, mono=True)
         _text(surface, f"#{specimen.candidate} Fuel {fuel:.1f}/{specimen.fuel_config.capacity:g}", (center[0] + 10, center[1] - 20), tag_font, TEXT)
 
 
 def _population_path_index(result: EpisodeResult, step: float) -> int:
     return max(0, min(len(result.path) - 1, bisect_right(result.path_steps, step) - 1))
+
+
+def _population_replay_state(result: EpisodeResult, step: float, *, index: int | None = None) -> tuple[Vec2, float, float]:
+    """Interpolate by saved timestamps, including sparsely archived paths."""
+    if not result.path:
+        return result.map_definition.start, 0., result.fuel_config.start_amount
+    index = _population_path_index(result, step) if index is None else index
+    position = result.path[index]
+    heading = result.path_headings[index]
+    fuel = result.path_fuel[index]
+    if index + 1 < len(result.path):
+        a, b = result.path_steps[index:index + 2]
+        fraction = max(0., min(1., (step - a) / (b - a))) if b > a else 0.
+        nxt = result.path[index + 1]
+        position = (position[0] + (nxt[0] - position[0]) * fraction,
+                    position[1] + (nxt[1] - position[1]) * fraction)
+        turn = (result.path_headings[index + 1] - heading + pi) % (2 * pi) - pi
+        heading += turn * fraction
+        fuel += (result.path_fuel[index + 1] - fuel) * fraction
+    return position, heading, fuel
 
 
 def _chart_maximum(values):
@@ -3737,8 +3779,7 @@ def _population_map_specimen_at(layout: Layout, position: tuple[int, int], state
     for specimen in _population_draw_order(results, selected_candidate, matching):
         if not specimen.path:
             continue
-        last_index = _population_path_index(specimen, state.playback_position)
-        pos = specimen.path[last_index]
+        pos, _, _ = _population_replay_state(specimen, state.playback_position)
         cx = round(ox + pos[0] * scale)
         cy = round(oy + pos[1] * scale)
         dist = hypot(position[0] - cx, position[1] - cy)
@@ -3880,10 +3921,8 @@ def _draw_population_workspace(
         tooltip=f"Auto-advance generations: On ({k_follow})" if state.follow_generations else f"Auto-advance generations: Off ({k_follow})",
     )
     if selected:
-        at = _population_path_index(selected, state.playback_position)
-        fuel = selected.path_fuel[at] if selected.path_fuel else selected.fuel_remaining
+        position, _, fuel = _population_replay_state(selected, state.playback_position)
         status = "Dead" if state.playback_position >= selected.steps and selected.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL) else "Alive"
-        position = selected.path[min(at, len(selected.path) - 1)]
         config = selected.fuel_config
         course = selected.map_definition.course
         clearance = min((shape_clearance(position, obstacle) - AGENT_RADIUS for _, obstacle in course.obstacles), default=float("inf"))
