@@ -288,6 +288,12 @@ class FamilyTreeView:
         self._view_family_rect = pygame.Rect(0, 0, 0, 0)
         self._view_lineage_rect = pygame.Rect(0, 0, 0, 0)
         self._inspect_best_rect = pygame.Rect(0, 0, 0, 0)
+        self._cryo_best_rect = pygame.Rect(0, 0, 0, 0)
+        self._cryo_family_rect = pygame.Rect(0, 0, 0, 0)
+        self._export_csv_rect = pygame.Rect(0, 0, 0, 0)
+        self.on_cryofreeze_specimen = None
+        self.on_cryofreeze_group = None
+        self.on_export_lineage = None
 
         self._rebuild_tree()
 
@@ -431,6 +437,8 @@ class FamilyTreeView:
             self.population_results,
             self.summaries,
             include_branches=include_branches,
+            on_cryofreeze_group=self.on_cryofreeze_group,
+            on_cryofreeze_specimen=self.on_cryofreeze_specimen,
         )
 
     def _open_inspector(self, specimen) -> None:
@@ -443,6 +451,8 @@ class FamilyTreeView:
             population_results=self.population_results,
             summaries=self.summaries,
             training_run=self.training_run,
+            on_cryofreeze=self.on_cryofreeze_specimen,
+            on_cryofreeze_group=self.on_cryofreeze_group,
         )
 
     def _zoom_by(self, factor: float, anchor_x: int | None = None) -> None:
@@ -592,6 +602,9 @@ class FamilyTreeView:
                 return False
             if self._back_rect.collidepoint(pos):
                 return True
+            if self.on_export_lineage is not None and self._export_csv_rect.width > 0 and self._export_csv_rect.collidepoint(pos):
+                self.on_export_lineage("csv")
+                return False
             for mode, frect in self._filter_rects.items():
                 if frect.collidepoint(pos):
                     if self.filter_mode != mode:
@@ -631,6 +644,28 @@ class FamilyTreeView:
                     and self._inspect_best_rect.collidepoint(pos)
                 ):
                     self._open_inspector(node.best_specimen)
+                    return False
+                if (
+                    self.on_cryofreeze_specimen is not None
+                    and node.best_specimen is not None
+                    and self._cryo_best_rect.width > 0
+                    and self._cryo_best_rect.collidepoint(pos)
+                ):
+                    self.on_cryofreeze_specimen(node.best_specimen)
+                    return False
+                if (
+                    self.on_cryofreeze_group is not None
+                    and self._cryo_family_rect.width > 0
+                    and self._cryo_family_rect.collidepoint(pos)
+                ):
+                    members = [
+                        r
+                        for gen in sorted(self.population_results)
+                        for r in self.population_results[gen]
+                        if getattr(r, "family_name", "") == node.name
+                    ]
+                    if members:
+                        self.on_cryofreeze_group(members, node.name)
                     return False
 
             if self._canvas_rect.collidepoint(pos):
@@ -703,10 +738,24 @@ class FamilyTreeView:
         seg_item_w = 58
         seg_w = seg_item_w * len(_FILTER_OPTIONS) + 6
         seg_rect = pygame.Rect(self._zoom_out_rect.x - 12 - seg_w, btn_y, seg_w, theme.CONTROL_HEIGHT)
+        if self.on_export_lineage is not None:
+            self._export_csv_rect = pygame.Rect(seg_rect.x - 10 - 94, btn_y, 94, theme.CONTROL_HEIGHT)
+            theme.draw_button(
+                surface,
+                self._export_csv_rect,
+                "Export",
+                fonts["small"],
+                icon="export",
+                hover=self._export_csv_rect.collidepoint(eff_mouse),
+            )
+            title_right_limit = self._export_csv_rect.x
+        else:
+            self._export_csv_rect = pygame.Rect(0, 0, 0, 0)
+            title_right_limit = seg_rect.x
 
         # Title & summary stats
         title_x = rect.x + 20
-        title_max_w = max(100, seg_rect.x - title_x - 16)
+        title_max_w = max(100, title_right_limit - title_x - 16)
         icons.draw_icon(surface, "tree", (title_x + 10, rect.y + 30), theme.AMBER)
         _text(
             surface,
@@ -1123,6 +1172,12 @@ class FamilyTreeView:
         self._view_family_rect = pygame.Rect(0, 0, 0, 0)
         self._view_lineage_rect = pygame.Rect(0, 0, 0, 0)
         self._inspect_best_rect = pygame.Rect(0, 0, 0, 0)
+        self._cryo_best_rect = pygame.Rect(0, 0, 0, 0)
+        self._cryo_family_rect = pygame.Rect(0, 0, 0, 0)
+        self._export_csv_rect = pygame.Rect(0, 0, 0, 0)
+        self.on_cryofreeze_specimen = None
+        self.on_cryofreeze_group = None
+        self.on_export_lineage = None
 
         node = self._selected_node()
         if node is None:
@@ -1230,10 +1285,12 @@ class FamilyTreeView:
 
         # Reserve bottom area for action buttons
         has_lineage = bool(node.children) or (node.parent_family is not None)
+        has_cryo = (self.on_cryofreeze_specimen is not None or self.on_cryofreeze_group is not None)
         btn_h = theme.CONTROL_HEIGHT
         btn_gap = 8
-        # Layout: top row = View family (+ View lineage if applicable), bottom row = Inspect best
-        actions_h = btn_h * 2 + btn_gap
+        # Layout: row 1 = View family / lineage, row 2 = Cryofreeze best / family (if enabled), bottom row = Inspect best
+        rows_count = 3 if has_cryo else 2
+        actions_h = btn_h * rows_count + btn_gap * (rows_count - 1)
         actions_top = panel_rect.bottom - pad - actions_h
 
         pygame.draw.line(surface, theme.EDGE, (inner_x, y), (inner_x + inner_w, y), 1)
@@ -1360,7 +1417,35 @@ class FamilyTreeView:
                 hover=self._view_family_rect.collidepoint(mouse),
             )
 
-        self._inspect_best_rect = pygame.Rect(inner_x, actions_top + btn_h + btn_gap, inner_w, btn_h)
+        next_y = actions_top + btn_h + btn_gap
+        if has_cryo:
+            half_w = (inner_w - btn_gap) // 2
+            self._cryo_best_rect = pygame.Rect(inner_x, next_y, half_w, btn_h)
+            self._cryo_family_rect = pygame.Rect(inner_x + half_w + btn_gap, next_y, inner_w - half_w - btn_gap, btn_h)
+            theme.draw_button(
+                surface,
+                self._cryo_best_rect,
+                "Cryo best",
+                fonts["micro"],
+                icon="cryo",
+                hover=self._cryo_best_rect.collidepoint(mouse),
+                enabled=node.best_specimen is not None,
+            )
+            theme.draw_button(
+                surface,
+                self._cryo_family_rect,
+                "Cryo family",
+                fonts["micro"],
+                icon="cryo",
+                hover=self._cryo_family_rect.collidepoint(mouse),
+                enabled=node.total_specimens > 0,
+            )
+            next_y += btn_h + btn_gap
+        else:
+            self._cryo_best_rect = pygame.Rect(0, 0, 0, 0)
+            self._cryo_family_rect = pygame.Rect(0, 0, 0, 0)
+
+        self._inspect_best_rect = pygame.Rect(inner_x, next_y, inner_w, btn_h)
         theme.draw_button(
             surface,
             self._inspect_best_rect,

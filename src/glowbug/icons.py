@@ -76,6 +76,35 @@ def draw_icon(
         pygame.draw.rect(surface, color, pygame.Rect(cx - 6, cy - 6, 12, 4), width=1, border_radius=1)
         pygame.draw.rect(surface, color, pygame.Rect(cx - 6, cy - 1, 12, 4), width=1, border_radius=1)
         pygame.draw.rect(surface, color, pygame.Rect(cx - 6, cy + 4, 8, 2), border_radius=1)
+    elif name in ("museum", "trophy"):
+        # Hall of Fame trophy cup
+        pygame.draw.rect(surface, color, pygame.Rect(cx - 4, cy - 6, 8, 7), width=1, border_radius=2)
+        pygame.draw.line(surface, color, (cx - 6, cy - 5), (cx - 4, cy - 5), 1)
+        pygame.draw.line(surface, color, (cx - 6, cy - 5), (cx - 6, cy - 2), 1)
+        pygame.draw.line(surface, color, (cx - 6, cy - 2), (cx - 4, cy - 1), 1)
+        pygame.draw.line(surface, color, (cx + 4, cy - 5), (cx + 6, cy - 5), 1)
+        pygame.draw.line(surface, color, (cx + 6, cy - 5), (cx + 6, cy - 2), 1)
+        pygame.draw.line(surface, color, (cx + 6, cy - 2), (cx + 4, cy - 1), 1)
+        pygame.draw.line(surface, color, (cx, cy + 1), (cx, cy + 5), 2)
+        pygame.draw.line(surface, color, (cx - 4, cy + 5), (cx + 4, cy + 5), 2)
+    elif name in ("cryo", "snowflake"):
+        # Six-point cryofreeze crystal
+        for angle_deg in (0, 60, 120):
+            rad = math.radians(angle_deg)
+            dx = round(6 * math.cos(rad))
+            dy = round(6 * math.sin(rad))
+            pygame.draw.line(surface, color, (cx - dx, cy - dy), (cx + dx, cy + dy), 1)
+        aa_circle(surface, color, (cx, cy), 2)
+    elif name == "gauntlet":
+        # Teleport / arena crossed blades & warp ring
+        pygame.draw.line(surface, color, (cx - 5, cy - 5), (cx + 5, cy + 5), 2)
+        pygame.draw.line(surface, color, (cx + 5, cy - 5), (cx - 5, cy + 5), 2)
+        aa_circle(surface, color, (cx, cy), 6, width=1)
+    elif name == "target":
+        # Auto-stop / goal trigger bullseye
+        aa_circle(surface, color, (cx, cy), 6, width=1)
+        aa_circle(surface, color, (cx, cy), 3, width=1)
+        aa_circle(surface, color, (cx, cy), 1)
 
     # --- Playback & Transport ---
     elif name == "play":

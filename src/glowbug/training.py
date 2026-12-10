@@ -108,6 +108,47 @@ class PolicyGenome:
 
 
 @dataclass(frozen=True)
+class AutoStopConfig:
+    """Zero-overhead per-generation goal/stop trigger rules."""
+
+    enabled: bool = False
+    stop_on_first_success: bool = False
+    target_success_rate: float | None = None
+    target_best_fitness: float | None = None
+    max_stagnant_generations: int | None = None
+    auto_cryofreeze_champion: bool = False
+
+    def active_rules_count(self) -> int:
+        if not self.enabled:
+            return 0
+        count = 0
+        if self.stop_on_first_success:
+            count += 1
+        if self.target_success_rate is not None:
+            count += 1
+        if self.target_best_fitness is not None:
+            count += 1
+        if self.max_stagnant_generations is not None:
+            count += 1
+        return count
+
+    def check(self, summary: GenerationSummary, population_size: int) -> str | None:
+        if not self.enabled:
+            return None
+        if self.stop_on_first_success and summary.success_count > 0:
+            return f"First goal reached (Gen {summary.generation}, {summary.success_count} finisher{'s' if summary.success_count != 1 else ''})"
+        if self.target_success_rate is not None:
+            rate = 100.0 * summary.success_count / max(1, population_size)
+            if rate >= self.target_success_rate:
+                return f"Success rate {rate:.1f}% reached target {self.target_success_rate:.1f}%"
+        if self.target_best_fitness is not None and summary.best_fitness >= self.target_best_fitness:
+            return f"Best fitness {summary.best_fitness:.1f} reached target {self.target_best_fitness:.1f}"
+        if self.max_stagnant_generations is not None and summary.stagnant_generations >= self.max_stagnant_generations:
+            return f"Stagnant for {summary.stagnant_generations} generations (limit {self.max_stagnant_generations})"
+        return None
+
+
+@dataclass(frozen=True)
 class TrainingConfig:
     seed: int
     population_size: int = 48
@@ -663,6 +704,10 @@ class TrainingRun:
         self._parents: list[tuple[str, ...]] = []
         self._codenames: list[str] = []
         self._initial_generation: tuple[int, tuple[object, ...]] | None = None
+        self._cryo_lineup: tuple[tuple[object, ...], str] | None = None
+        self._auto_stop: AutoStopConfig = AutoStopConfig()
+        self._goal_triggered_pause = False
+        self._goal_trigger_armed = True
         self._at_selection_gate = False
         self._at_generation_gate = False
         self._budget_done = False
@@ -692,6 +737,37 @@ class TrainingRun:
         if len(items) != self.config.population_size or any(item.candidate != i for i, item in enumerate(items, 1)):
             raise ValueError("Installed generation must match the configured population slots")
         self._initial_generation = (generation, items)
+
+    def install_cryo_lineup(self, specimens, fill_mode: str = "exact_plus_random") -> None:
+        """Seed Generation 1 with cryofrozen specimens before starting a new run."""
+        if self.running:
+            raise RuntimeError("Stage a Cryo Lineup before starting the run")
+        if fill_mode not in ("exact_plus_random", "clones_mutated"):
+            raise ValueError("fill_mode must be 'exact_plus_random' or 'clones_mutated'")
+        items = tuple(specimens)
+        if not items:
+            self._cryo_lineup = None
+            return
+        self._cryo_lineup = (items, fill_mode)
+
+    @property
+    def auto_stop(self) -> AutoStopConfig:
+        return self._auto_stop
+
+    def set_auto_stop(self, config: AutoStopConfig) -> None:
+        with self._budget_condition:
+            self._auto_stop = config
+            if config.enabled:
+                self._goal_trigger_armed = True
+
+    def resume_from_goal_trigger(self) -> None:
+        """Resume a run paused by an auto-stop goal trigger without adding budget."""
+        with self._budget_condition:
+            if not self._goal_triggered_pause or not self.running:
+                return
+            self._goal_triggered_pause = False
+            self._goal_trigger_armed = False
+            self._budget_condition.notify_all()
 
     def replace_current_specimen(self, candidate: int, specimen) -> None:
         with self._population_lock:
@@ -751,9 +827,12 @@ class TrainingRun:
         if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1:
             raise ValueError("Generation extension must be a positive whole number")
         with self._budget_condition:
-            if not self._budget_done or not self.running:
+            if (not self._budget_done and not self._goal_triggered_pause) or not self.running:
                 raise ValueError("Finish the current generation budget before extending it")
-            self.config = replace(self.config, generation_limit=self.config.generation_limit + amount)
+            if self._budget_done:
+                self.config = replace(self.config, generation_limit=self.config.generation_limit + amount)
+            self._goal_triggered_pause = False
+            self._goal_trigger_armed = False
             self._budget_condition.notify_all()
             return self.config.generation_limit
 
@@ -894,6 +973,42 @@ class TrainingRun:
             parents = [tuple(item.parent_codes) for item in saved]
             codenames = [item.codename for item in saved]
             used_families: set[str] = set(family)
+        elif self._cryo_lineup is not None:
+            thawed_items, fill_mode = self._cryo_lineup
+            pop_size = self.config.population_size
+            selected = thawed_items[:pop_size]
+            population = [item.genome for item in selected]
+            family = [item.family_name for item in selected]
+            parents = [tuple(item.parent_codes) for item in selected]
+            used_families = set(family)
+            generation = 1
+            if fill_mode == "clones_mutated" and selected:
+                mut_pct = max(8.0, self.config.mutation_percentage)
+                idx = 0
+                while len(population) < pop_size:
+                    base = selected[idx % len(selected)]
+                    idx += 1
+                    child = _crossbreed(
+                        base.genome,
+                        base.genome,
+                        variation_rng,
+                        self.config.sensor_config,
+                        mut_pct,
+                        same_family=True,
+                    )
+                    population.append(child)
+                    family.append(base.family_name)
+                    parents.append((base.codename,))
+            else:
+                slot_idx = len(population) + 1
+                while len(population) < pop_size:
+                    population.append(self._new_genome(population_rng, self.config.sensor_config, self.config.brain_type))
+                    fam = founder_family(slot_idx, name_rng, used=used_families)
+                    used_families.add(fam)
+                    family.append(fam)
+                    parents.append(())
+                    slot_idx += 1
+            codenames = [specimen_name(family[i], generation, i + 1, parents[i]) for i in range(len(population))]
         else:
             population = [self._new_genome(population_rng, self.config.sensor_config, self.config.brain_type)
                           for _ in range(self.config.population_size)]
@@ -982,6 +1097,22 @@ class TrainingRun:
                 generation_seconds=gen_seconds,
             )
             generations_completed += 1; self._events.put(("generation", summary))
+            if self._goal_trigger_armed:
+                trigger_reason = self._auto_stop.check(summary, len(generation_results))
+                if trigger_reason:
+                    self._goal_triggered_pause = True
+                    self._goal_trigger_armed = False
+                    self._events.put(
+                        (
+                            "goal_triggered",
+                            {
+                                "reason": trigger_reason,
+                                "generation": generation,
+                                "summary": summary,
+                                "auto_cryofreeze": self._auto_stop.auto_cryofreeze_champion,
+                            },
+                        )
+                    )
             if self.god_mode:
                 self._publish_selection()
             # Keep the evaluated population stable until both the budget and
@@ -997,12 +1128,16 @@ class TrainingRun:
                         self._at_selection_gate = False
                     else:
                         dirty = []
-                        if not self._budget_done and (not self.god_mode or self._automatic or self._manual_steps > 0):
+                        if (
+                            not self._budget_done
+                            and not self._goal_triggered_pause
+                            and (not self.god_mode or self._automatic or self._manual_steps > 0)
+                        ):
                             self._at_selection_gate = False
                             if self._manual_steps > 0:
                                 self._manual_steps -= 1
                             break
-                        if self._budget_done:
+                        if self._budget_done or self._goal_triggered_pause:
                             self._events.put(("budget_complete", (episodes_completed, generations_completed)))
                         else:
                             self._events.put(("generation_ready", generation))

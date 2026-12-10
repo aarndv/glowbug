@@ -492,8 +492,9 @@ class GraphExplorer:
         ("dynamics", "Dynamics"),
     )
 
-    def __init__(self, graph_name: str = "fitness") -> None:
+    def __init__(self, graph_name: str = "fitness", *, on_export_analytics=None) -> None:
         self.graph = graph_name if graph_name in EXPLORER_GRAPH_NAMES else "fitness"
+        self.on_export_analytics = on_export_analytics
         self.view_start = 0.0
         self.view_end = 1.0  # Normalized [0, 1] window over all generations
         self._dragging = False
@@ -575,6 +576,13 @@ class GraphExplorer:
             if self._buttons.get("reset") and self._buttons["reset"].collidepoint(pos):
                 self.reset_view()
                 return True
+            if self.on_export_analytics is not None:
+                if self._buttons.get("export_csv") and self._buttons["export_csv"].collidepoint(pos):
+                    self.on_export_analytics("csv")
+                    return True
+                if self._buttons.get("export_json") and self._buttons["export_json"].collidepoint(pos):
+                    self.on_export_analytics("json")
+                    return True
             for name, rect in self._tabs.items():
                 if rect.collidepoint(pos):
                     self.graph = name
@@ -619,6 +627,13 @@ class GraphExplorer:
         zin_r = pygame.Rect(reset_r.x - 4 - btn_sz, btn_y, btn_sz, btn_sz)
         zout_r = pygame.Rect(zin_r.x - 4 - btn_sz, btn_y, btn_sz, btn_sz)
         self._buttons = {"close": close_r, "reset": reset_r, "zoom_in": zin_r, "zoom_out": zout_r}
+        if self.on_export_analytics is not None:
+            exp_json_r = pygame.Rect(zout_r.x - 12 - 90, btn_y, 90, btn_sz)
+            exp_csv_r = pygame.Rect(exp_json_r.x - 6 - 84, btn_y, 84, btn_sz)
+            self._buttons["export_json"] = exp_json_r
+            self._buttons["export_csv"] = exp_csv_r
+            theme.draw_button(surface, exp_csv_r, "CSV", fonts["micro"], icon="export", hover=exp_csv_r.collidepoint(mouse))
+            theme.draw_button(surface, exp_json_r, "JSON", fonts["micro"], icon="export", hover=exp_json_r.collidepoint(mouse))
 
         pygame.draw.line(surface, theme.EDGE, (div_x, btn_y + 6), (div_x, btn_y + btn_sz - 6), 1)
         for key, icon_name, tip_text in (
