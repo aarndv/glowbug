@@ -181,6 +181,12 @@ def draw_icon(
         aa_circle(surface, color, (cx - 1, cy - 1), 5, width=1)
         _thick_line(surface, color, (cx + 3, cy + 3), (cx + 6, cy + 6), 2)
         pygame.draw.line(surface, color, (cx - 3, cy - 1), (cx + 1, cy - 1), 1)
+    elif name == "expand":
+        # Two diagonal outward corner arrows (top-right and bottom-left)
+        pygame.draw.lines(surface, color, False, [(cx + 1, cy - 5), (cx + 5, cy - 5), (cx + 5, cy - 1)], 2)
+        _thick_line(surface, color, (cx + 5, cy - 5), (cx + 1, cy - 1), 1)
+        pygame.draw.lines(surface, color, False, [(cx - 5, cy + 1), (cx - 5, cy + 5), (cx - 1, cy + 5)], 2)
+        _thick_line(surface, color, (cx - 5, cy + 5), (cx - 1, cy + 1), 1)
     elif name == "plus":
         pygame.draw.line(surface, color, (cx - 4, cy), (cx + 4, cy), 2)
         pygame.draw.line(surface, color, (cx, cy - 4), (cx, cy + 4), 2)

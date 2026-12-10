@@ -12,6 +12,7 @@ from .fitness import FitnessBreakdown, fitness_breakdown
 from .geometry import Circle, Polygon, RayResult, Rect, _ray_shape_distance, shape_clearance
 from .families import family_color
 from .family_view import FamilyView, ancestor_family_name
+from .neural_view import NeuralNetworkView
 from .simulation import (
     AGENT_RADIUS,
     AGENT_SPEED,
@@ -261,6 +262,9 @@ class SpecimenInspector:
 
         self._history: list[tuple[EpisodeResult, float, str]] = []
         self.family_view: FamilyView | None = None
+        self.neural_view: NeuralNetworkView | None = None
+        self._expand_brain_btn = pygame.Rect(0, 0, 0, 0)
+        self._brain_diag_rect = pygame.Rect(0, 0, 0, 0)
         self.paused = True
         self.speed = 1.0
         self.zoom = 1.0
@@ -297,6 +301,7 @@ class SpecimenInspector:
 
     def _load_specimen(self, result: EpisodeResult, step: float, selection_status: str) -> None:
         self.result = result
+        self.neural_view = None
         self.elapsed = max(0.0, min(float(step), float(result.steps)))
         self.selection_status = str(selection_status)
         self.detail_scroll = 0
@@ -520,6 +525,10 @@ class SpecimenInspector:
                 self.family_view = None
                 self._navigate_to(chosen)
             return False
+        if self.neural_view is not None:
+            if self.neural_view.handle_event(event):
+                self.neural_view = None
+            return False
 
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
@@ -615,6 +624,13 @@ class SpecimenInspector:
                     self.speed = min(64.0, self.speed * 2)
                 if target is not None:
                     return False
+                if self._right_tab == "brain" and self._detail_rect.collidepoint(pos):
+                    if (
+                        (self._expand_brain_btn.width > 0 and self._expand_brain_btn.collidepoint(pos))
+                        or (self._brain_diag_rect.width > 0 and self._brain_diag_rect.collidepoint(pos))
+                    ):
+                        self.neural_view = NeuralNetworkView(self)
+                        return False
                 if self._zoom_in_rect.collidepoint(pos):
                     self.zoom = min(4.0, self.zoom * 1.2)
                 elif self._zoom_out_rect.collidepoint(pos):
@@ -836,6 +852,9 @@ class SpecimenInspector:
         if self.family_view is not None:
             self.family_view.draw(surface, fonts, mouse)
             return
+        if self.neural_view is not None:
+            self.neural_view.draw(surface, fonts, mouse)
+            return
 
         surface.blit(app._get_scrim(surface.get_size(), 170), (0, 0))
         w, h = surface.get_size()
@@ -984,9 +1003,11 @@ class SpecimenInspector:
         self._detail_rect = pygame.Rect(right.x, tab_track.bottom + 6, right.width, max(60, right.bottom - (tab_track.bottom + 6)))
         if self._right_tab == "brain":
             self._draw_brain_and_score(
-                surface, self._detail_rect, fonts, pos, heading, fuel, readings, charge_rate, est_speed, activations
+                surface, self._detail_rect, fonts, mouse, pos, heading, fuel, readings, charge_rate, est_speed, activations
             )
         else:
+            self._expand_brain_btn = pygame.Rect(0, 0, 0, 0)
+            self._brain_diag_rect = pygame.Rect(0, 0, 0, 0)
             self._draw_details(surface, self._detail_rect, fonts, pos, heading, fuel, readings)
 
         pygame.draw.line(surface, theme.EDGE, (rect.x + pad, content_bottom + 10), (rect.right - pad, content_bottom + 10), 1)
@@ -1360,7 +1381,7 @@ class SpecimenInspector:
                 est_speed = min(AGENT_SPEED, hypot(position[0] - prev[0], position[1] - prev[1]) / ((b - a) * FIXED_STEP))
         return position, heading, fuel, est_speed
 
-    def _draw_brain_and_score(self, surface, rect, fonts, pos, heading, fuel, readings, charge_rate, est_speed, activations):
+    def _draw_brain_and_score(self, surface, rect, fonts, mouse, pos, heading, fuel, readings, charge_rate, est_speed, activations):
         from . import app
 
         r = self.result
@@ -1452,8 +1473,26 @@ class SpecimenInspector:
 
         # --- Section 2: Live Brain Visualizer ---
         btype = getattr(r.genome, "brain_type", "linear")
-        app._text(surface, f"LIVE BRAIN · {btype.upper()}", (pad_x, y), micro, theme.AMBER)
-        y += 18
+        can_expand = bool(activations is not None and btype in ("mlp", "recurrent") and activations.get("hidden"))
+        app._text(surface, f"LIVE BRAIN · {btype.upper()}", (pad_x, y + 3), micro, theme.AMBER)
+        if can_expand:
+            exp_w = 84
+            exp_rect = pygame.Rect(pad_x + inner_w - exp_w, y - 3, exp_w, 24)
+            clipped_exp = exp_rect.clip(clip_rect)
+            self._expand_brain_btn = clipped_exp
+            theme.draw_button(
+                surface,
+                exp_rect,
+                "Expand",
+                micro,
+                icon="expand",
+                hover=clipped_exp.width > 0 and clipped_exp.collidepoint(mouse),
+                radius=theme.RADIUS_BADGE,
+            )
+            y += 24
+        else:
+            self._expand_brain_btn = pygame.Rect(0, 0, 0, 0)
+            y += 18
 
         # Proprioception pills: Fuel %, Charge +X/s, Speed %
         cap = max(1e-6, r.fuel_config.capacity)
@@ -1513,7 +1552,16 @@ class SpecimenInspector:
         # Brain diagram canvas
         diag_h = 196
         diag_rect = pygame.Rect(pad_x, y, inner_w, diag_h)
-        theme.draw_panel(surface, diag_rect, fill=theme.BG, radius=theme.RADIUS_CARD, border=theme.EDGE)
+        clipped_diag = diag_rect.clip(clip_rect) if can_expand else pygame.Rect(0, 0, 0, 0)
+        self._brain_diag_rect = clipped_diag
+        diag_hover = can_expand and clipped_diag.width > 0 and clipped_diag.collidepoint(mouse)
+        theme.draw_panel(
+            surface,
+            diag_rect,
+            fill=theme.BG,
+            radius=theme.RADIUS_CARD,
+            border=theme.AMBER if diag_hover else theme.EDGE,
+        )
         if activations is None:
             app._center_text(surface, "Random baseline — no neural weights", diag_rect, small, theme.MUTED)
         elif btype == "linear":
