@@ -798,22 +798,45 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
 _TRAINING_WORKSPACE_Y = 288
 
 
-def _best_identity_rects(layout, *, replay=False):
+def _best_identity_labels(result, *, replay=False):
+    if result is None:
+        return {}
+    return {"name": ("Name: " if replay else "Best specimen: ") + result.codename,
+            "family": "Family: " + result.family_name}
+
+
+def _best_identity_rects(layout, result, fonts, *, replay=False):
+    labels = _best_identity_labels(result, replay=replay)
     if replay:
         panel = layout.inspector_rect
-        return {key: pygame.Rect(panel.x + 16, panel.y + 12 + i * 28, panel.width - 32, 22)
-                for i, key in enumerate(("name", "family"))}
-    content = layout.content_rect
-    width = (content.width - 64) // 2
-    return {key: pygame.Rect(content.x + 32 + i * width, content.y + 224, width - 12, 24)
-            for i, key in enumerate(("name", "family"))}
+        x, y = panel.x + 16, panel.y + 10
+        max_width = min(300, panel.width - 48)
+    else:
+        content = layout.content_rect
+        x, y = content.x + 32, content.y + 224
+        max_width = min(360, (content.width - 72) // 2)
+    rects = {}
+    for key, label in labels.items():
+        width = min(max_width, max(80, ceil((fonts["small"].size(label)[0] + 52) / 4) * 4))
+        rects[key] = pygame.Rect(x, y, width, 24)
+        if replay:
+            y += 28
+        else:
+            x += width + 8
+    return rects
 
 
 def _draw_best_identity(surface, layout, fonts, mouse, result, *, replay=False):
-    for key, box in _best_identity_rects(layout, replay=replay).items():
-        label = (("Name: " if replay else "Best specimen: ") + result.codename) if key == "name" else ("Family: " + result.family_name)
-        draw_button(surface, box, _fitted_text(label, fonts["small"], box.width - 24),
-                          fonts["small"], hover=box.collidepoint(mouse))
+    labels = _best_identity_labels(result, replay=replay)
+    for key, box in _best_identity_rects(layout, result, fonts, replay=replay).items():
+        label = labels[key]
+        hovered = box.collidepoint(mouse)
+        draw_button(surface, box, "", fonts["small"], hover=hovered)
+        _aa_circle(surface, family_color(result.family_name), (box.x + 12, box.centery), 3)
+        text = _fitted_text(label, fonts["small"], box.width - 52)
+        image = fonts["small"].render(text, True, TEXT if hovered else SECONDARY)
+        surface.blit(image, (box.x + 24, box.centery - image.get_height() // 2))
+        _draw_icon(surface, "chevron_right", (box.right - 12, box.centery), SECONDARY if hovered else MUTED)
         if box.collidepoint(mouse):
             _draw_tooltip(surface, label + (" · Inspect specimen" if key == "name" else " · View family"), box, fonts)
 
@@ -3132,6 +3155,27 @@ def _draw_population_trails(surface, rect, population, selected, step, ox, oy, s
     surface.blit(layer, rect.topleft)
 
 
+def _population_draw_order(population, selected_candidate=None, matching_candidates=None):
+    """Keep overlap order independent of streamed results and roster ordering."""
+    return sorted(population, key=lambda specimen: (
+        specimen.candidate == selected_candidate,
+        matching_candidates is None or specimen.candidate in matching_candidates,
+        specimen.candidate,
+    ))
+
+
+def _population_matching_candidates(state, results):
+    summary = _summary_for_generation(state, state.view_generation)
+    if state.trail_filter == "parents":
+        return set(summary.survivor_candidates) if summary else set()
+    if state.trail_filter == "successes":
+        return {item.candidate for item in results if item.outcome is Outcome.SUCCESS}
+    if state.trail_filter == "family" and results:
+        anchor = next((item for item in results if item.candidate == state.selected_candidate), results[0])
+        return {item.candidate for item in results if item.family_name == anchor.family_name}
+    return None
+
+
 def _draw_population_map(
     surface: pygame.Surface,
     rect: pygame.Rect,
@@ -3146,6 +3190,8 @@ def _draw_population_map(
     overlay_corridor: bool = False,
     fuel_config: FuelConfig | None = None,
 ) -> None:
+    population = _population_draw_order(population, result.candidate if result is not None else None,
+                                        matching_candidates)
     scale = min((rect.width - 20) / ARENA_WIDTH, (rect.height - 20) / ARENA_HEIGHT)
     width, height = round(ARENA_WIDTH * scale), round(ARENA_HEIGHT * scale)
     lox, loy = (rect.width - width) // 2, (rect.height - height) // 2
@@ -3419,18 +3465,24 @@ def _population_map_specimen_at(layout: Layout, position: tuple[int, int], state
     hit_radius = max(10, round(AGENT_RADIUS * scale) + 6)
     best_cand: int | None = None
     best_dist = float(hit_radius)
-    for specimen in results:
+    body_hit: int | None = None
+    body_radius = max(3, round(AGENT_RADIUS * scale)) + 2
+    selected_candidate = None if state.all_specimens else state.selected_candidate
+    matching = _population_matching_candidates(state, results)
+    for specimen in _population_draw_order(results, selected_candidate, matching):
         if not specimen.path:
             continue
         last_index = _population_path_index(specimen, state.playback_position)
         pos = specimen.path[last_index]
-        cx = ox + pos[0] * scale
-        cy = oy + pos[1] * scale
+        cx = round(ox + pos[0] * scale)
+        cy = round(oy + pos[1] * scale)
         dist = hypot(position[0] - cx, position[1] - cy)
+        if dist <= body_radius:
+            body_hit = specimen.candidate
         if dist <= best_dist:
             best_dist = dist
             best_cand = specimen.candidate
-    return best_cand
+    return body_hit if body_hit is not None else best_cand
 
 
 def _handle_population_map_click(layout: Layout, position: tuple[int, int], state: TrainingViewState) -> bool:
@@ -3658,17 +3710,7 @@ def _draw_population_workspace(
             MUTED,
         )
 
-    summary = _summary_for_generation(state, state.view_generation)
-    survivors = set(summary.survivor_candidates) if summary else set()
-    matching_candidates: set[int] | None = None
-    if state.trail_filter == "parents":
-        matching_candidates = survivors
-    elif state.trail_filter == "successes":
-        matching_candidates = {item.candidate for item in results if item.outcome is Outcome.SUCCESS}
-    elif state.trail_filter == "family" and results:
-        anchor_spec = next((item for item in results if item.candidate == state.selected_candidate), results[0])
-        target_fam = anchor_spec.family_name
-        matching_candidates = {item.candidate for item in results if item.family_name == target_fam}
+    matching_candidates = _population_matching_candidates(state, results)
 
     map_rect = pygame.Rect(map_panel.x + 16, map_panel.y + 144, map_panel.width - 32, map_panel.height - 158)
     _draw_population_map(
@@ -4594,7 +4636,11 @@ def _run_app() -> None:
                 training_state.dashboard_visibility[graph] = not training_state.dashboard_visibility[graph]
 
     while running:
-        target_fps = 30 if (page == "training" and _training_active(training_state) and not training_state.population_view) else 60
+        replay_overlay_open = (training_state.inspector is not None
+                               or training_state.generation_review is not None
+                               or training_state.family_tree is not None)
+        target_fps = 30 if (page == "training" and _training_active(training_state)
+                            and not training_state.population_view and not replay_overlay_open) else 60
         elapsed = clock.tick(target_fps) / 1000.0
         _update_training_state(training_state)
         comparison_state.update()
@@ -4723,15 +4769,22 @@ def _run_app() -> None:
                 if not header_click:
                     action = map_editor.handle_event(event, layout.content_rect)
                     if action == "apply":
-                        if _training_active(training_state) or comparison_state.active:
-                            map_editor.status = "Stop the active run before applying a different map"
-                        else:
+                        try:
+                            if comparison_state.active:
+                                raise ValueError("Stop the comparison before applying a different map")
+                            if _training_active(training_state):
+                                if training_state.run is None:
+                                    raise ValueError("Wait for training to stop before applying a map")
+                                training_state.run.change_map(map_editor.draft)
+                                training_state.status_detail = f"Map changed to {map_editor.draft.name}. Resume to use it for the next generation."
                             training_state.map_definition = map_editor.draft
                             episode = Episode(map_definition=map_editor.draft, fuel_config=training_state.fuel_config)
                             page = "course"
                             paused = True
                             accumulator = 0.0
                             focus = ("nav", "course")
+                        except ValueError as error:
+                            map_editor.status = str(error)
                     continue
             if event.type == pygame.QUIT:
                 running = False
@@ -5000,7 +5053,7 @@ def _run_app() -> None:
                     accumulator = 0.0
                 elif page == "course":
                     replay_result = getattr(episode, "replay_result", None)
-                    identity = next((key for key, box in _best_identity_rects(layout, replay=True).items() if box.collidepoint(event.pos)), None)
+                    identity = next((key for key, box in _best_identity_rects(layout, replay_result, fonts, replay=True).items() if box.collidepoint(event.pos)), None)
                     if replay_result is not None and identity is not None:
                         _open_result_identity(training_state, replay_result, identity)
                         paused = True
@@ -5056,7 +5109,7 @@ def _run_app() -> None:
                             focus = ("playback", "speed")
                             accumulator = 0.0
                 elif page == "training":
-                    identity = next((key for key, box in _best_identity_rects(layout).items() if box.collidepoint(event.pos)), None)
+                    identity = next((key for key, box in _best_identity_rects(layout, training_state.best_episode, fonts).items() if box.collidepoint(event.pos)), None)
                     if training_state.best_episode is not None and identity is not None:
                         _open_result_identity(training_state, training_state.best_episode, identity)
                         continue

@@ -230,6 +230,17 @@ class FamilyTreeView:
         self.training_run = training_run
 
         self.filter_mode: str = "all"  # "all", "active", "wins"
+        self.search = ""
+        self.generation_text = ""
+        self.generation_filter: int | None = None
+        self.show_ancestors = False
+        self._input_focus: str | None = None
+        self._replace_input = False
+        self._search_rect = pygame.Rect(0, 0, 0, 0)
+        self._generation_rect = pygame.Rect(0, 0, 0, 0)
+        self._ancestors_rect = pygame.Rect(0, 0, 0, 0)
+        self._clear_filters_rect = pygame.Rect(0, 0, 0, 0)
+        self._scroll_track = pygame.Rect(0, 0, 0, 0)
         self.selected_family: str | None = initial_family
         self.scroll_y: int = 0
         self._max_scroll_y: int = 0
@@ -268,6 +279,7 @@ class FamilyTreeView:
         self._zoom_reset_rect = pygame.Rect(0, 0, 0, 0)
         self._canvas_rect = pygame.Rect(0, 0, 0, 0)
         self._rows_rect = pygame.Rect(0, 0, 0, 0)
+        self._timeline_rect = pygame.Rect(0, 0, 0, 0)
         self._row_hits: list[tuple[pygame.Rect, str]] = []
         self._parent_link_rect = pygame.Rect(0, 0, 0, 0)
         self._parent_link_target: str | None = None
@@ -301,21 +313,33 @@ class FamilyTreeView:
             self._min_gen,
             self._max_gen,
         ) = _build_family_tree(self.population_results)
+        self._families_by_generation = {
+            gen: {r.family_name for r in results}
+            for gen, results in self.population_results.items()
+        }
+        self._detector_scale = max((max(node.best_specimen.genome.effective_ray_lengths(node.best_specimen.sensor_config.ray_length), default=1.0)
+                                   for node in self._all_ordered if node.best_specimen is not None), default=1.0)
         self._rebuild_visible()
 
     def _rebuild_visible(self) -> None:
-        if self.filter_mode == "all":
-            self._visible_nodes = list(self._all_ordered)
-        else:
-            keep: set[str] = set()
-            for node in self._all_ordered:
-                match = node.extant if self.filter_mode == "active" else (node.successes > 0)
-                if match:
-                    cur: FamilyNode | None = node
-                    while cur is not None and cur.name not in keep:
-                        keep.add(cur.name)
-                        cur = self._nodes_by_name.get(cur.parent_family) if cur.parent_family else None
-            self._visible_nodes = [n for n in self._all_ordered if n.name in keep]
+        query = self.search.strip().casefold()
+        generation_names = self._families_by_generation.get(self.generation_filter, set())
+        keep: set[str] = set()
+        for node in self._all_ordered:
+            match = (self.filter_mode == "all" or
+                     (node.extant if self.filter_mode == "active" else node.successes > 0))
+            if (match and (not query or query in node.name.casefold())
+                    and (self.generation_filter is None or node.name in generation_names)):
+                keep.add(node.name)
+        self._match_count = len(keep)
+        if self.show_ancestors:
+            for name in tuple(keep):
+                node = self._nodes_by_name[name]
+                while node.parent_family and node.parent_family not in keep:
+                    node = self._nodes_by_name[node.parent_family]
+                    keep.add(node.name)
+        self._visible_nodes = [n for n in self._all_ordered if n.name in keep]
+        self._row_index_by_name = {node.name: idx for idx, node in enumerate(self._visible_nodes)}
 
         visible_names = {n.name for n in self._visible_nodes}
         if self.selected_family not in visible_names:
@@ -332,6 +356,8 @@ class FamilyTreeView:
             return
         if not any(n.name == name for n in self._visible_nodes):
             self.filter_mode = "all"
+            self.search = self.generation_text = ""
+            self.generation_filter = None
             self._rebuild_visible()
         self.selected_family = name
         self._children_scroll = 0
@@ -349,8 +375,46 @@ class FamilyTreeView:
                     self.scroll_y = top
                 elif bottom > self.scroll_y + self._rows_rect.height - 12:
                     self.scroll_y = max(0, bottom - (self._rows_rect.height - 12))
-                self.scroll_y = max(0, min(self._max_scroll_y, self.scroll_y))
+                maximum = max(0, len(self._visible_nodes) * self._row_height + 12 - self._rows_rect.height)
+                self.scroll_y = max(0, min(maximum, self.scroll_y))
+                self._reveal_generation(node.origin_gen)
                 break
+
+    def _reveal_generation(self, generation: int, *, center: bool = False) -> None:
+        if self._timeline_rect.width <= 0:
+            return
+        px_per_gen, max_pan, left_pad = self._compute_x_scale(self._timeline_rect.width)
+        x = left_pad + (generation - self._min_gen) * px_per_gen
+        if center or x - self.pan_x < 0 or x - self.pan_x > self._timeline_rect.width:
+            self.pan_x = max(0., min(max_pan, x - self._timeline_rect.width / 2))
+
+    def _set_input_focus(self, field: str | None) -> None:
+        self._input_focus = field
+        self._replace_input = False
+        if field is None:
+            pygame.key.stop_text_input()
+        else:
+            pygame.key.start_text_input()
+
+    def _apply_generation_filter(self) -> None:
+        self.generation_filter = (max(self._min_gen, min(self._max_gen, int(self.generation_text)))
+                                  if self.generation_text else None)
+        self.generation_text = str(self.generation_filter) if self.generation_filter is not None else ""
+        self.scroll_y = 0
+        self._rebuild_visible()
+        if self.generation_filter is not None:
+            self.zoom_x = max(4., self.zoom_x)
+            self._reveal_generation(self.generation_filter, center=True)
+        else:
+            self._reset_view()
+
+    def _clear_filters(self) -> None:
+        self.search = self.generation_text = ""
+        self.generation_filter = None
+        self.show_ancestors = False
+        self.scroll_y = 0
+        self._reset_view()
+        self._rebuild_visible()
 
     def _selection_status(self, result) -> str:
         summary = self._summary_by_gen.get(getattr(result, "generation", -1))
@@ -419,9 +483,46 @@ class FamilyTreeView:
                 self._open_inspector(spec)
             return False
 
+        if event.type == pygame.TEXTINPUT and self._input_focus:
+            field = "search" if self._input_focus == "search" else "generation_text"
+            value = "" if self._replace_input else getattr(self, field)
+            text = event.text if field == "search" else "".join(c for c in event.text if c in "0123456789")
+            setattr(self, field, (value + text)[:80 if field == "search" else 6])
+            self._replace_input = False
+            if field == "search":
+                self.scroll_y = 0
+                self._rebuild_visible()
+            return False
+
         if event.type == pygame.KEYDOWN:
+            if self._input_focus:
+                if event.key in (pygame.K_ESCAPE, pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_TAB):
+                    field = self._input_focus
+                    if field == "generation":
+                        self._apply_generation_filter()
+                    self._set_input_focus(("generation" if field == "search" else "search") if event.key == pygame.K_TAB else None)
+                elif event.key == pygame.K_a and getattr(event, "mod", 0) & pygame.KMOD_CTRL:
+                    self._replace_input = True
+                elif event.key == pygame.K_BACKSPACE:
+                    field = "search" if self._input_focus == "search" else "generation_text"
+                    setattr(self, field, "" if self._replace_input else getattr(self, field)[:-1])
+                    self._replace_input = False
+                    if field == "search":
+                        self.scroll_y = 0
+                        self._rebuild_visible()
+                return False
+            if event.key == pygame.K_f and getattr(event, "mod", 0) & pygame.KMOD_CTRL:
+                self._set_input_focus("search")
+                return False
             if event.key == pygame.K_ESCAPE:
                 return True
+            if event.key in (pygame.K_HOME, pygame.K_END, pygame.K_PAGEUP, pygame.K_PAGEDOWN) and self._visible_nodes:
+                idx = self._row_index_by_name.get(self.selected_family, 0)
+                page = max(1, self._rows_rect.height // self._row_height - 1)
+                target = (0 if event.key == pygame.K_HOME else len(self._visible_nodes) - 1
+                          if event.key == pygame.K_END else idx + (page if event.key == pygame.K_PAGEDOWN else -page))
+                self._select_family(self._visible_nodes[max(0, min(len(self._visible_nodes) - 1, target))].name)
+                return False
             if event.key in (pygame.K_UP, pygame.K_DOWN) and self._visible_nodes:
                 names = [n.name for n in self._visible_nodes]
                 try:
@@ -459,6 +560,8 @@ class FamilyTreeView:
                 mods = pygame.key.get_mods()
                 if mods & pygame.KMOD_CTRL:
                     self._zoom_by(1.2 if event.y > 0 else 1.0 / 1.2, anchor_x=mouse[0])
+                elif mods & pygame.KMOD_SHIFT or event.x:
+                    self.pan_x = max(0., self.pan_x - (event.x or event.y) * 60.)
                 else:
                     self.scroll_y = max(
                         0,
@@ -468,6 +571,25 @@ class FamilyTreeView:
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             pos = event.pos
+            field = ("search" if self._search_rect.collidepoint(pos) else
+                     "generation" if self._generation_rect.collidepoint(pos) else None)
+            if self._input_focus == "generation" and field != "generation":
+                self._apply_generation_filter()
+            self._set_input_focus(field)
+            if field:
+                return False
+            if self._clear_filters_rect.collidepoint(pos):
+                self._clear_filters()
+                return False
+            if self._ancestors_rect.collidepoint(pos):
+                self.show_ancestors = not self.show_ancestors
+                self.scroll_y = 0
+                self._rebuild_visible()
+                return False
+            if self._max_scroll_y and self._scroll_track.inflate(12, 0).collidepoint(pos):
+                fraction = (pos[1] - self._scroll_track.y) / max(1, self._scroll_track.height)
+                self.scroll_y = round(max(0., min(1., fraction)) * self._max_scroll_y)
+                return False
             if self._back_rect.collidepoint(pos):
                 return True
             for mode, frect in self._filter_rects.items():
@@ -670,8 +792,45 @@ class FamilyTreeView:
         divider_y = rect.y + 72
         pygame.draw.line(surface, theme.EDGE, (rect.x + 20, divider_y), (rect.right - 20, divider_y), 1)
 
+        # Search and generation filters stay visible above the scrolling tree.
+        toolbar_y = divider_y + 10
+        search_w = min(320, max(180, (rect.width - 40) // 3))
+        self._search_rect = pygame.Rect(rect.x + 20, toolbar_y, search_w, 32)
+        self._generation_rect = pygame.Rect(self._search_rect.right + 10, toolbar_y, 142, 32)
+        self._ancestors_rect = pygame.Rect(self._generation_rect.right + 10, toolbar_y, 128, 32)
+        self._clear_filters_rect = pygame.Rect(self._ancestors_rect.right + 8, toolbar_y, 62, 32)
+        for field, field_rect, value, placeholder in (
+            ("search", self._search_rect, self.search, "Search family (Ctrl+F)"),
+            ("generation", self._generation_rect, self.generation_text, "all"),
+        ):
+            focused = self._input_focus == field
+            theme.draw_panel(surface, field_rect, fill=theme.BG, radius=theme.RADIUS_CONTROL,
+                             border=theme.AMBER if focused else theme.EDGE_LIGHT)
+            text = (value + "|") if focused else (value or placeholder)
+            if field == "generation":
+                text = "At gen: " + text
+            _text(surface, _fitted_text(text, fonts["small"], field_rect.width - 20),
+                  (field_rect.x + 10, field_rect.y + 8), fonts["small"],
+                  theme.TEXT if value or focused else theme.MUTED)
+        theme.draw_button(surface, self._ancestors_rect, "Ancestors", fonts["small"],
+                          active=self.show_ancestors, hover=self._ancestors_rect.collidepoint(eff_mouse))
+        theme.draw_button(surface, self._clear_filters_rect, "Clear", fonts["small"],
+                          hover=self._clear_filters_rect.collidepoint(eff_mouse))
+        count = f"{self._match_count} / {n_total} families"
+        if len(self._visible_nodes) > self._match_count:
+            count += f" (+{len(self._visible_nodes) - self._match_count} ancestors)"
+        _text(surface, _fitted_text(count, fonts["micro"], rect.right - 20 - self._clear_filters_rect.right - 12),
+              (self._clear_filters_rect.right + 12, toolbar_y + 10), fonts["micro"], theme.SECONDARY)
+        if not modal_open:
+            if self._generation_rect.collidepoint(eff_mouse):
+                _draw_tooltip(surface, "Families present at this generation. Enter to apply; blank shows all generations.", self._generation_rect, fonts)
+            elif self._ancestors_rect.collidepoint(eff_mouse):
+                _draw_tooltip(surface, "Include ancestors of matching families for lineage context", self._ancestors_rect, fonts)
+            elif self._search_rect.collidepoint(eff_mouse):
+                _draw_tooltip(surface, "Search by family name. Home/End and PgUp/PgDn navigate rows; Shift+wheel pans time.", self._search_rect, fonts)
+
         # --- Split body: Left ~70% timeline canvas, Right ~30% detail panel ---
-        body_y = divider_y + 12
+        body_y = toolbar_y + 44
         body_h = max(120, rect.bottom - 16 - body_y)
         body_w = max(240, rect.width - 40)
         gap = 14
@@ -725,6 +884,7 @@ class FamilyTreeView:
         label_width = min(256, max(152, self._rows_rect.width // 3))
         timeline_rect = pygame.Rect(self._rows_rect.x + label_width, self._rows_rect.y,
                                     self._rows_rect.width - label_width - 10, self._rows_rect.height)
+        self._timeline_rect = timeline_rect
         px_per_gen, max_pan_x, left_pad = self._compute_x_scale(timeline_rect.width)
         self.pan_x = max(0.0, min(max_pan_x, self.pan_x))
 
@@ -774,7 +934,7 @@ class FamilyTreeView:
             empty_msg = (
                 "No families recorded yet."
                 if not self._all_ordered
-                else f"No families match the '{self.filter_mode}' filter."
+                else "No matching families. Clear search or change the generation."
             )
             _text(
                 surface,
@@ -786,7 +946,7 @@ class FamilyTreeView:
             surface.set_clip(old_clip)
             return
 
-        row_index_by_name = {node.name: idx for idx, node in enumerate(self._visible_nodes)}
+        row_index_by_name = self._row_index_by_name
         scrollbar_pad = 10 if self._max_scroll_y > 0 else 4
 
         def row_cy(idx: int) -> int:
@@ -915,18 +1075,18 @@ class FamilyTreeView:
 
         surface.set_clip(old_clip)
 
+        self._scroll_track = pygame.Rect(0, 0, 0, 0)
         if self._max_scroll_y > 0:
-            track = pygame.Rect(
+            self._scroll_track = pygame.Rect(
                 self._rows_rect.right - 6,
                 self._rows_rect.y + 4,
                 4,
                 self._rows_rect.height - 8,
             )
-            theme.draw_scrollbar(surface, track, self.scroll_y, self._rows_rect.height, content_height)
+            theme.draw_scrollbar(surface, self._scroll_track, self.scroll_y, self._rows_rect.height, content_height)
 
     def _ray_scale(self):
-        return max((max(node.best_specimen.genome.effective_ray_lengths(node.best_specimen.sensor_config.ray_length), default=1.0)
-                    for node in self._all_ordered if node.best_specimen is not None), default=1.0)
+        return self._detector_scale
 
     @staticmethod
     def _draw_detector(surface, node, center, radius, scale):

@@ -330,7 +330,11 @@ def _validated(record: RunRecord) -> RunRecord:
         for result in values:
             if not isinstance(result, EpisodeResult): raise ValueError("results must contain EpisodeResult values")
             _result_from_dict(_result_dict(result))
-            if result.seed != record.config.seed or result.map_definition != record.config.map_definition: raise ValueError("result config does not match run config")
+            if result.seed != record.config.seed: raise ValueError("result config does not match run config")
+            # Training can change courses between generations; each result owns
+            # its validated map so historical replay stays faithful.
+            if record.kind == "comparison" and result.map_definition != record.config.map_definition:
+                raise ValueError("result config does not match run config")
             if result.fuel_config != record.config.fuel_config or result.sensor_config != record.config.sensor_config or result.step_limit != record.config.step_limit:
                 raise ValueError("result settings do not match run config")
             if result.goal_platform_enabled != record.config.goal_platform_enabled:

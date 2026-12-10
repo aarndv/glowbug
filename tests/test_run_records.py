@@ -49,6 +49,19 @@ class RunRecordTests(unittest.TestCase):
             self.assertEqual(record_to_dict(loaded), record_to_dict(record))
             verify_episode(loaded.results["evolved"][0])
 
+            # A continued run keeps each generation's original course.
+            continued_config = replace(config, generation_limit=2, map_definition=replace(config.map_definition, name="Changed course"))
+            continued = evaluate_policy(continued_config, ReactivePolicy(genome, config.sensor_config), genome,
+                                        2, 1, "Test family", "Continued candidate")
+            continued_path = Path(tmp) / "continued.json"
+            save_run_record(make_record("Changed map", "training", continued_config,
+                                        {"evolved": (result, continued)}), continued_path)
+            restored_results = load_run_record(continued_path).results["evolved"]
+            self.assertEqual(tuple(r.map_definition for r in restored_results),
+                             (config.map_definition, continued_config.map_definition))
+            for restored_result in restored_results:
+                verify_episode(restored_result)
+
             # A scoring rebalance must not change successful saved runs' scores.
             legacy_map = MapDefinition("Replay compatibility", Course(900, 650, Rect(30, 30, 840, 590), ()),
                                        (80., 550.), ((150., 550.),))

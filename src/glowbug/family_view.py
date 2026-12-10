@@ -126,6 +126,7 @@ class FamilyView:
         return result.family_name == self.family_name
 
     def _rebuild_members(self) -> None:
+        self._ordered_cache = None
         members = [
             result
             for gen in sorted(self.population_results)
@@ -163,8 +164,12 @@ class FamilyView:
         query = self.search.strip().casefold()
         if not query:
             return members
-        return tuple(r for r in members if query in
-                     f"{r.codename} {r.family_name} G{r.generation:02d}-C{r.candidate:02d} {self._status(r)} {r.outcome.value}".casefold())
+        key = (self.sort_mode, query)
+        if self._ordered_cache is None or self._ordered_cache[0] != key:
+            matches = tuple(r for r in members if query in
+                            f"{r.codename} {r.family_name} G{r.generation:02d}-C{r.candidate:02d} {self._status(r)} {r.outcome.value}".casefold())
+            self._ordered_cache = (key, matches)
+        return self._ordered_cache[1]
 
     def _status(self, result) -> str:
         summary = self._summary_by_gen.get(result.generation)
@@ -426,7 +431,11 @@ class FamilyView:
         surface.set_clip(self._grid_rect)
         grid_w = self._grid_rect.width - (10 if self._max_scroll else 0)
         card_w = (grid_w - (cols - 1) * self._gap) // cols
-        for index, result in enumerate(ordered):
+        stride = self._card_height + self._gap
+        first_index = (self.scroll // stride) * cols
+        last_index = min(len(ordered), ((self.scroll + self._grid_rect.height - 1) // stride + 1) * cols)
+        for index in range(first_index, last_index):
+            result = ordered[index]
             row, col = divmod(index, cols)
             card = pygame.Rect(
                 self._grid_rect.x + col * (card_w + self._gap),

@@ -296,6 +296,8 @@ class SpecimenInspector:
         self.detail_scroll = 0
         self._cached_elapsed: float | None = None
         self._cached_frame = None
+        self._food_collection_steps: tuple[tuple[float, ...], ...] | None = None
+        self._ancestor_name = ancestor_family_name(result.family_name, self.population_results)
         self._fitness_breakdown = _breakdown_for_result(result)
         self._inspect_policy = None
         if result.baseline_action_seed is None:
@@ -364,19 +366,25 @@ class SpecimenInspector:
         psteps = r.path_steps
         if not path or not psteps:
             return tuple(True for _ in nodes)
-        # Track cooldown expiration step per node (-1 means permanently collected).
-        collected_until: list[float] = [0.0] * len(nodes)
-        limit_idx = bisect_right(psteps, step)
-        for p_idx in range(min(limit_idx, len(path))):
-            px, py = path[p_idx]
-            st = float(psteps[p_idx])
-            for n_idx, node in enumerate(nodes):
-                until = collected_until[n_idx]
-                if until < 0.0 or st < until:
-                    continue
-                if hypot(px - node.x, py - node.y) <= AGENT_RADIUS + node.radius:
-                    collected_until[n_idx] = (st + node.respawn_steps) if node.respawn_steps > 0 else -1.0
-        return tuple(until >= 0.0 and step >= until for until in collected_until)
+        if self._food_collection_steps is None:
+            # Index pickups once per specimen. Binary searches then support
+            # forward playback, scrubbing and restart without rescanning paths.
+            pickups: list[list[float]] = [[] for _ in nodes]
+            collected_until = [0.0] * len(nodes)
+            for (px, py), st in zip(path, psteps):
+                for n_idx, node in enumerate(nodes):
+                    until = collected_until[n_idx]
+                    if until < 0.0 or st < until:
+                        continue
+                    if hypot(px - node.x, py - node.y) <= AGENT_RADIUS + node.radius:
+                        pickups[n_idx].append(float(st))
+                        collected_until[n_idx] = st + node.respawn_steps if node.respawn_steps > 0 else -1.0
+            self._food_collection_steps = tuple(tuple(times) for times in pickups)
+        active = []
+        for node, times in zip(nodes, self._food_collection_steps):
+            index = bisect_right(times, step) - 1
+            active.append(index < 0 or (node.respawn_steps > 0 and step >= times[index] + node.respawn_steps))
+        return tuple(active)
 
     def _frame_data(self):
         """Compute interpolated state, full split-channel ray readings, food mask, and live brain activations."""
@@ -563,7 +571,7 @@ class SpecimenInspector:
                 if self._ancestor_btn.width > 0 and self._ancestor_btn.collidepoint(pos):
                     fam = getattr(self.result, "family_name", "")
                     if fam:
-                        self.family_view = FamilyView(ancestor_family_name(fam, self.population_results), self.population_results, self.summaries, include_branches=True)
+                        self.family_view = FamilyView(self._ancestor_name, self.population_results, self.summaries, include_branches=True)
                     return False
                 for link_rect, parent_res in self._parent_links:
                     if link_rect.collidepoint(pos):
@@ -1089,7 +1097,7 @@ class SpecimenInspector:
         card_x = right.x + 12
         card_w = right.width - 24
         y = right.y + 12
-        ancestor = ancestor_family_name(family_name, self.population_results) if not is_baseline else ""
+        ancestor = self._ancestor_name if not is_baseline else ""
         is_branched = bool(ancestor and ancestor != family_name)
         parents = self.result.parent_codes or ()
         card_h = 114 + (32 if parents else 22)

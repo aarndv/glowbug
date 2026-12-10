@@ -13,7 +13,7 @@ from .simulation import (
     AGENT_SPEED, EPISODE_LIMIT, Episode, FuelConfig, MIN_AGENT_SPEED,
     Outcome, SENSOR_RANGE, Scenario, SensorConfig,
 )
-from .maps import MapDefinition, default_map
+from .maps import MapDefinition, default_map, validate_map
 from .fitness import FITNESS_VERSION, score_episode
 from .families import branch_family, founder_family, similar_detectors, specimen_name
 from .goal import GOAL_LABEL
@@ -757,6 +757,23 @@ class TrainingRun:
             self._budget_condition.notify_all()
             return self.config.generation_limit
 
+    @property
+    def can_change_map(self) -> bool:
+        with self._budget_condition:
+            return (self.running and not self._stop_event.is_set()
+                    and not self._dirty_candidates
+                    and (self._at_selection_gate or self._at_generation_gate)
+                    and ((self._budget_done and self._population_generation >= self.config.generation_limit)
+                         or (self.god_mode and not self._automatic and self._manual_steps <= 0)))
+
+    def change_map(self, definition: MapDefinition) -> None:
+        """Change the next evaluation's map while the worker is waiting."""
+        validate_map(definition)
+        with self._budget_condition:
+            if not self.can_change_map:
+                raise ValueError("Wait for the generation budget to finish or pause generations in God mode before applying a map")
+            self.config = replace(self.config, map_definition=definition)
+
     def update_live_config(
         self,
         *,
@@ -899,6 +916,7 @@ class TrainingRun:
         self._events.put(("started", self.config))
         self._configure_backend()
         first_generation = True
+        evaluated_map = self.config.map_definition
         while not self._stop_event.is_set():
             gen_t0 = perf_counter()
             with self._budget_condition:
@@ -916,6 +934,10 @@ class TrainingRun:
                 family = list(self._families)
                 parents = list(self._parents)
                 codenames = list(self._codenames)
+            if self.config.map_definition != evaluated_map:
+                evaluated_map = self.config.map_definition
+                best_ever_fitness = float("-inf")
+                stagnant_generations = 0
             def completed(result):
                 nonlocal episodes_completed
                 episodes_completed += 1
@@ -990,7 +1012,8 @@ class TrainingRun:
                 for candidate in dirty:
                     result = self._evaluate(self._population[candidate - 1], generation, candidate,
                                             self._families[candidate - 1], self._codenames[candidate - 1],
-                                            self._parents[candidate - 1])
+                                            self._parents[candidate - 1],
+                                            config=replace(self.config, map_definition=generation_results[candidate - 1].map_definition))
                     if result is None:
                         break
                     generation_results[candidate - 1] = result
@@ -1128,13 +1151,14 @@ class TrainingRun:
         )
         return PolicyGenome(weights, angles, "recurrent", ray_lengths)
 
-    def _evaluate(self, genome: PolicyGenome | tuple[float, ...], generation: int, candidate: int, family_name: str | None = None, codename: str | None = None, parent_codes: tuple[str, ...] = ()) -> EpisodeResult | None:
+    def _evaluate(self, genome: PolicyGenome | tuple[float, ...], generation: int, candidate: int, family_name: str | None = None, codename: str | None = None, parent_codes: tuple[str, ...] = (), *, config: TrainingConfig | None = None) -> EpisodeResult | None:
+        config = self.config if config is None else config
         if not isinstance(genome, PolicyGenome):
             genome = PolicyGenome(tuple(genome), tuple(i*2*pi/12 for i in range(12)))
         family_name = family_name or founder_family(candidate, random.Random(self.config.seed ^ candidate ^ 0x5EEDC0DE))
         codename = codename or specimen_name(family_name, generation, candidate, parent_codes)
-        policy = ReactivePolicy(genome, self.config.sensor_config)
-        return evaluate_policy(self.config, policy, genome, generation, candidate,
+        policy = ReactivePolicy(genome, config.sensor_config)
+        return evaluate_policy(config, policy, genome, generation, candidate,
                                family_name, codename, parent_codes, self._stop_event)
 
     @staticmethod

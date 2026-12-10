@@ -100,6 +100,8 @@ Click **`...`** on any specimen card (or open **Review gen**) to inspect an agen
 ### Map Editor & Built-In Courses
 Draw rectangles, circles, triangles, diamonds, or freehand polygons, place **Start**, **Goal**, **Waypoints**, and **Food/Energy nodes** (`+35` fuel), run **Auto route** for clearance-aware pathing, and save/load portable JSON courses. Choose from **15 built-in courses** using **Maps → Built-in**, including *Default course*, *Honeycomb Hive*, *Hourglass Choke*, and *Asteroid Belt*.
 
+When a run finishes its generation budget, you can edit the map, select a built-in course, or load JSON in **Maps**, then click **Use map** without stopping the run. **Add + Resume** continues the existing population on the new course. You can also apply maps while generations are paused in God mode. Completed generations keep their original maps for replay and saved run records; map changes apply to subsequent evaluations.
+
 Six themed courses add new places to explore, each with colored obstacles, food, and a scripted route:
 
 | Course | Navigation challenge |
@@ -170,6 +172,8 @@ Then select **`GPU`** under **Run settings → Evolution → CPU/GPU** (or pick 
 ---
 
 ## Keyboard Controls & Shortcuts
+
+In **Family Tree**, use **Search family** (`Ctrl+F`) and **At gen** (type a generation and press `Enter`) to narrow **All**, **Active**, or **Wins**. **Wins** shows winning families; enable **Ancestors** to include their lineage context. **Clear** removes the search and generation filters. Use `Home` / `End`, `PgUp` / `PgDn`, or click the scrollbar to move through families; `Shift` + mouse wheel pans across generations. Selecting an offscreen family brings its origin into view.
 
 | Context | Key(s) | Action |
 | :--- | :--- | :--- |
