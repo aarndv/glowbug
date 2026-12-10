@@ -2,7 +2,7 @@
 
 **An interactive desktop neuroevolution lab where evolving ray-sensing agents navigate obstacles, manage coupled energy budgets, forage for fuel nodes, and specialize across families — with every sensor ray, neural weight, and fitness component visible in real time.**
 
-![Glowbug Population Map with Diagnostic Overlays](docs/images/population_overlays.png)
+![Glowbug Live Population Evolution](docs/images/population_evolution.gif)
 
 ---
 
@@ -91,7 +91,7 @@ Earlier evolutionary setups often suffer from two classic pathologies: *kamikaze
 ### Live Population Playback & 1-Click Cryofreezing
 Watch every agent in a generation navigate in real time with sensitivity-colored rays, diagnostic overlays (`Zones`, `Deaths`, `Corridor`), and 1-click **Cryofreeze** (`❄` icon) right on every roster card, Generation Review card, Family View card, and Specimen Inspector header.
 
-![Glowbug Live Population Evolution](docs/images/population_evolution.gif)
+![Glowbug Population Map with Diagnostic Overlays](docs/images/population_overlays.png)
 
 ### Specimen Museum, Hall of Fame & Cryo Vault
 Open the **Museum** tab to explore your **Hall of Fame** (tracking global **Peak Fitness**, **Fastest Finisher**, **Minimalist Finisher**, **Gauntlet Champion**, and **Per-Map Course Records**) and manage your persistent **Cryo Vault** (`cryo-vault.json`, plus portable `.glowcryo.json` / `.glowspec.json` Import & Export). Select any individual specimen, multi-selected lineup, or saved family squad and click **Stage for Run** to thaw them directly into Generation 1 of any future unrelated run (`Fill: +Random` or `Fill: +Mutated`) while preserving their exact genome, family name, and deterministic color.
