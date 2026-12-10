@@ -775,10 +775,9 @@ class RunRecordsView:
         small = fonts["small"]
         num = fonts["number_sm"]
         app._text(surface, title, (rect.x + 10, rect.y + 6), small, TEXT)
-        plot = pygame.Rect(rect.x + 44, rect.y + 26, max(20, rect.width - 56), max(20, rect.height - 44))
-
         all_gens = [g for g, _ in series_a] + [g for g, _ in series_b]
         if not all_gens:
+            plot = pygame.Rect(rect.x + 44, rect.y + 26, max(20, rect.width - 56), max(20, rect.height - 44))
             app._center_text(surface, "No data", plot, small, MUTED)
             return
         min_g, max_g = min(all_gens), max(all_gens)
@@ -789,11 +788,19 @@ class RunRecordsView:
         else:
             maximum = app._chart_maximum(v for _, v in (*series_a, *series_b))
 
+        ticks = [
+            (frac, f"{frac:.0%}" if is_percent else app._format_axis_value(maximum * frac))
+            for frac in (0.0, 0.5, 1.0)
+        ]
+        max_lw = max(num.size(lbl)[0] for _, lbl in ticks)
+        left_pad = max(44, max_lw + 16)
+        right_pad = 12
+        plot = pygame.Rect(rect.x + left_pad, rect.y + 26, max(20, rect.width - left_pad - right_pad), max(20, rect.height - 44))
+
         label_h = num.get_height()
-        for frac in (0.0, 0.5, 1.0):
+        for frac, lbl in ticks:
             gy = round(plot.bottom - 1 - (plot.height - 1) * frac)
             pygame.draw.line(surface, EDGE, (plot.x, gy), (plot.right, gy), 1)
-            lbl = f"{frac:.0%}" if is_percent else f"{maximum * frac:.3g}"
             lw = num.size(lbl)[0]
             ly = max(plot.y, min(plot.bottom - label_h, gy - label_h // 2))
             app._text(surface, lbl, (plot.x - 6 - lw, ly), num, MUTED)
