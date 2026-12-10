@@ -79,14 +79,25 @@ def _open_rect(layout, state, surface_size=None):
     return rect
 
 
+def _blocking_overlay(state) -> bool:
+    return bool(
+        state.fuel_settings_open
+        or state.seed_save_open
+        or state.seed_dropdown_open
+        or getattr(state, "preset_dropdown_open", False)
+        or getattr(state, "family_tree", None) is not None
+        or getattr(state, "graph_explorer", None) is not None
+        or getattr(state, "app_settings", None) is not None
+    )
+
+
 def draw_library_controls(surface, layout, fonts, mouse, state, *, focus=None):
     from .app import _text, _get_scrim, _fitted_text, _draw_tooltip, _discard_tooltips
 
     surface_size = surface.get_size()
     rects = _rects(layout, surface_size)
-    # Inspectors already have a full-window header; keep their controls unobscured.
-    blocking_overlay = state.fuel_settings_open or state.seed_save_open or state.seed_dropdown_open
-    if _inspector(state) is None and not blocking_overlay:
+    # Inspectors and full-screen/modal overlays already have their own headers; keep them unobscured.
+    if _inspector(state) is None and not _blocking_overlay(state):
         open_rect = _open_rect(layout, state, surface_size)
         open_hover = open_rect.collidepoint(mouse)
         theme.draw_button(
@@ -201,6 +212,8 @@ def handle_library_event(event, layout, state, *, comparison_active=False):
     rects = _rects(layout)
     opened = getattr(state, "library_open", False)
     if not opened:
+        if _blocking_overlay(state):
+            return False
         if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
                 and _inspector(state) is None and state.generation_review is None
                 and rects["import_direct"].collidepoint(event.pos)):

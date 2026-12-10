@@ -399,7 +399,11 @@ def draw_dashboard(surface, rect, fonts, mouse, state, focus=None):
     cached = getattr(state, "_dashboard_cache", None)
     now = perf_counter()
     must_resize = cached is None or cached[0][0] != rect.size or cached[0][1] != run_token
-    state_changed = cached is not None and (cached[0][-1] != visibility or cached[0][-2] != can_explore)
+    state_changed = cached is not None and (
+        cached[0][-1] != visibility
+        or cached[0][-2] != can_explore
+        or cached[0][3:5] != token[3:5]
+    )
     if must_resize or state_changed or (token != cached[0] and now - cached[1] >= REFRESH_SECONDS):
         layer = cached[2] if (cached is not None and cached[2].get_size() == rect.size) else pygame.Surface(rect.size)
         layer.fill(theme.SURFACE)

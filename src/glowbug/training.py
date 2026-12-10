@@ -757,6 +757,29 @@ class TrainingRun:
             self._budget_condition.notify_all()
             return self.config.generation_limit
 
+    def update_live_config(
+        self,
+        *,
+        kill_percentage: float | None = None,
+        protect_top: int | None = None,
+        mutation_percentage: float | None = None,
+        adaptive_mutation: bool | None = None,
+    ) -> TrainingConfig:
+        """Safely update next-generation selection/mutation settings while running."""
+        changes: dict[str, object] = {}
+        if kill_percentage is not None:
+            changes["kill_percentage"] = float(kill_percentage)
+        if protect_top is not None:
+            changes["protect_top"] = int(protect_top)
+        if mutation_percentage is not None:
+            changes["mutation_percentage"] = float(mutation_percentage)
+        if adaptive_mutation is not None:
+            changes["adaptive_mutation"] = bool(adaptive_mutation)
+        with self._budget_condition:
+            if changes:
+                self.config = replace(self.config, **changes)
+            return self.config
+
     def set_god_mode(self, enabled: bool) -> None:
         with self._budget_condition:
             self.god_mode = bool(enabled)
@@ -853,10 +876,16 @@ class TrainingRun:
             family = [item.family_name for item in saved]
             parents = [tuple(item.parent_codes) for item in saved]
             codenames = [item.codename for item in saved]
+            used_families: set[str] = set(family)
         else:
             population = [self._new_genome(population_rng, self.config.sensor_config, self.config.brain_type)
                           for _ in range(self.config.population_size)]
-            family = [founder_family(index, name_rng) for index in range(1, len(population) + 1)]
+            used_families = set()
+            family: list[str] = []
+            for index in range(1, len(population) + 1):
+                fam = founder_family(index, name_rng, used=used_families)
+                used_families.add(fam)
+                family.append(fam)
             parents = [() for _ in population]
             generation = 1
             codenames = [specimen_name(family[i], generation, i + 1, parents[i]) for i in range(len(population))]
@@ -979,7 +1008,8 @@ class TrainingRun:
                 if self._stop_event.is_set():
                     break
                 survivors = self._apply_manual_selection(generation_results, survivors, generation)
-                self._publish_selection()
+                if self.god_mode:
+                    self._publish_selection()
                 self._events.put(("budget_extended", self.config.generation_limit))
             immigrants = (min(max(1, len(generation_results) // 12), max(0, len(generation_results) - len(survivors)))
                           if (self.config.adaptive_mutation and stagnant_generations >= 5 and success_rate < 0.15) else 0)
@@ -987,6 +1017,7 @@ class TrainingRun:
                 generation_results, variation_rng, name_rng, self.config.kill_percentage,
                 self.config.sensor_config, generation + 1, effective_mutation,
                 survivors, family_anchors, immigrants=immigrants, brain_type=self.config.brain_type,
+                used_families=used_families,
             )
             generation += 1
             codenames = [specimen_name(family[i], generation, i + 1, parents[i]) for i in range(len(population))]
@@ -1157,7 +1188,7 @@ class TrainingRun:
         return TrainingRun._breed_named(results, rng, random.Random(0), kill_percentage, config, results[0].generation + 1, mutation_percentage, survivor_candidates)[0]
 
     @staticmethod
-    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0, survivor_candidates: tuple[int, ...] | None = None, family_anchors=None, *, immigrants: int = 0, brain_type: str = "linear") -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
+    def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0, survivor_candidates: tuple[int, ...] | None = None, family_anchors=None, *, immigrants: int = 0, brain_type: str = "linear", used_families: set[str] | None = None) -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
         ranked = sorted(results, key=lambda r: (-r.fitness, r.candidate))
         if survivor_candidates is None:
             survivor_candidates = select_survivors(ranked, kill_percentage, 0, random.Random(0))
@@ -1176,6 +1207,10 @@ class TrainingRun:
         anchors = family_anchors if family_anchors is not None else {}
         for specimen in results:
             anchors.setdefault(specimen.family_name, specimen.genome.ray_angles)
+        used_names = used_families if used_families is not None else anchors
+        if used_families is not None:
+            for specimen in results:
+                used_families.add(specimen.family_name)
 
         def pick_from(pool: list[EpisodeResult], exclude: EpisodeResult | None = None) -> EpisodeResult:
             candidates = [r for r in pool if r is not exclude] if (exclude is not None and len(pool) > 1) else pool
@@ -1205,15 +1240,23 @@ class TrainingRun:
             child = _crossbreed(a.genome, b.genome, rng, sensor_config, mutation_percentage, same_family=same_family)
             family = a.family_name
             if not similar_detectors(child.ray_angles, anchors[family]):
-                family = branch_family(family, next_generation, len(genomes) + 1)
+                family = branch_family(family, next_generation, len(genomes) + 1, name_rng=name_rng, used=used_names)
                 anchors[family] = child.ray_angles
+                if used_families is not None:
+                    used_families.add(family)
             genomes.append(child); families.append(family)
             parents.append(tuple(dict.fromkeys((a.codename, b.codename))))
         while len(genomes) < len(results):
             fresh = TrainingRun._new_genome(rng, sensor_config, brain_type)
-            fam = founder_family(next_generation * 1000 + len(genomes) + 1, name_rng)
+            fam = founder_family(next_generation * 1000 + len(genomes) + 1, name_rng, used=used_names)
             anchors[fam] = fresh.ray_angles
+            if used_families is not None:
+                used_families.add(fam)
             genomes.append(fresh); families.append(fam); parents.append(())
+        if family_anchors is not None:
+            active_families = set(families)
+            for obsolete in [name for name in family_anchors if name not in active_families]:
+                del family_anchors[obsolete]
         return genomes, families, parents
 
 

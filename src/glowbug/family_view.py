@@ -10,9 +10,67 @@ from .simulation import Outcome
 from . import icons, theme
 
 
-def ancestor_family_name(family_name: str) -> str:
-    """Return the root founder family name before any branch suffix."""
-    return str(family_name).partition(" / ")[0].strip() or str(family_name)
+def _trace_root_family(specimen, by_code: dict[str, object]) -> str:
+    cur = specimen
+    visited: set[str] = set()
+    while cur is not None:
+        code = getattr(cur, "codename", "")
+        if code:
+            if code in visited:
+                break
+            visited.add(code)
+        parents = getattr(cur, "parent_codes", None)
+        if not parents:
+            break
+        parent = by_code.get(parents[0])
+        if parent is None:
+            break
+        cur = parent
+    root_name = str(getattr(cur, "family_name", ""))
+    if " / " in root_name:
+        return root_name.partition(" / ")[0].strip() or root_name
+    return root_name
+
+
+def _build_ancestor_map(population_results: dict[int, list]) -> dict[str, str]:
+    by_code: dict[str, object] = {}
+    earliest_by_family: dict[str, object] = {}
+    for gen in sorted(population_results):
+        for result in population_results[gen]:
+            code = getattr(result, "codename", "")
+            if code:
+                by_code[code] = result
+            fam = str(getattr(result, "family_name", ""))
+            if fam and fam not in earliest_by_family:
+                earliest_by_family[fam] = result
+    ancestor_map: dict[str, str] = {}
+    for fam, spec in earliest_by_family.items():
+        if " / " in fam:
+            ancestor_map[fam] = fam.partition(" / ")[0].strip() or fam
+        else:
+            ancestor_map[fam] = _trace_root_family(spec, by_code) or fam
+    return ancestor_map
+
+
+def ancestor_family_name(family_name: str, population_results: dict[int, list] | None = None) -> str:
+    """Return the root founder family name, tracing parent links when population history is available."""
+    text = str(family_name)
+    if " / " in text:
+        return text.partition(" / ")[0].strip() or text
+    if not population_results:
+        return text
+    by_code: dict[str, object] = {}
+    earliest = None
+    for gen in sorted(population_results):
+        for result in population_results[gen]:
+            code = getattr(result, "codename", "")
+            if code:
+                by_code[code] = result
+            if earliest is None and str(getattr(result, "family_name", "")) == text:
+                earliest = result
+    if earliest is None:
+        return text
+    return _trace_root_family(earliest, by_code) or text
 
 
 class FamilyView:
@@ -27,15 +85,23 @@ class FamilyView:
         include_branches: bool = False,
     ) -> None:
         self.family_name = str(family_name)
-        self.ancestor_name = ancestor_family_name(self.family_name)
         self.include_branches = bool(include_branches)
         self.population_results = population_results or {}
+        self._ancestor_by_family = _build_ancestor_map(self.population_results) if self.population_results else {}
+        self.ancestor_name = (
+            self._ancestor_by_family.get(self.family_name)
+            or ancestor_family_name(self.family_name, self.population_results)
+        )
+        self._has_branches = any(
+            anc == self.ancestor_name and fam != self.ancestor_name
+            for fam, anc in self._ancestor_by_family.items()
+        )
         self.summaries = list(summaries or ())
         self._summary_by_gen = {item.generation: item for item in self.summaries}
         self.sort_mode = "fitness"  # "fitness" or "generation"
         self.scroll = 0
         self._max_scroll = 0
-        self._card_height = 96
+        self._card_height = 124
         self._gap = 10
         self._cards: list[tuple[pygame.Rect, object]] = []
         self._back_rect = pygame.Rect(0, 0, 0, 0)
@@ -44,12 +110,19 @@ class FamilyView:
         self._best_rect = pygame.Rect(0, 0, 0, 0)
         self._worst_rect = pygame.Rect(0, 0, 0, 0)
         self._grid_rect = pygame.Rect(0, 0, 0, 0)
+        self.search = ""
+        self.search_active = False
+        self._search_rect = pygame.Rect(0, 0, 0, 0)
         self.selected_specimen = None
         self._rebuild_members()
 
     def _matches(self, result) -> bool:
         if self.include_branches:
-            return ancestor_family_name(result.family_name) == self.ancestor_name
+            fam = str(result.family_name)
+            anc = self._ancestor_by_family.get(fam)
+            if anc is None:
+                anc = ancestor_family_name(fam, self.population_results)
+            return anc == self.ancestor_name
         return result.family_name == self.family_name
 
     def _rebuild_members(self) -> None:
@@ -86,7 +159,12 @@ class FamilyView:
         self.scroll = 0
 
     def _ordered_members(self):
-        return self.members_by_fitness if self.sort_mode == "fitness" else self.members_by_gen
+        members = self.members_by_fitness if self.sort_mode == "fitness" else self.members_by_gen
+        query = self.search.strip().casefold()
+        if not query:
+            return members
+        return tuple(r for r in members if query in
+                     f"{r.codename} {r.family_name} G{r.generation:02d}-C{r.candidate:02d} {self._status(r)} {r.outcome.value}".casefold())
 
     def _status(self, result) -> str:
         summary = self._summary_by_gen.get(result.generation)
@@ -98,19 +176,46 @@ class FamilyView:
 
     def _column_count(self) -> int:
         width = self._grid_rect.width
-        return max(1, (width + self._gap) // (168 + self._gap)) if width else 6
+        return max(1, (width + self._gap) // (252 + self._gap)) if width else 4
 
     def handle_event(self, event: pygame.event.Event) -> bool:
         """Handle input; return True when the FamilyView should close."""
         self.selected_specimen = None
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
+                if self.search_active or self.search:
+                    self.search_active = False
+                    self.search = ""
+                    self.scroll = 0
+                    return False
                 return True
+            if self.search_active:
+                if event.key == pygame.K_BACKSPACE:
+                    self.search = self.search[:-1]
+                elif event.key == pygame.K_RETURN:
+                    self.search_active = False
+                elif getattr(event, "unicode", "").isprintable():
+                    self.search += event.unicode
+                self.scroll = 0
+                return False
+            if event.key == pygame.K_HOME:
+                self.scroll = 0
+            elif event.key == pygame.K_END:
+                self.scroll = self._max_scroll
+            elif event.key in (pygame.K_PAGEDOWN, pygame.K_PAGEUP):
+                self.scroll = max(0, min(self._max_scroll, self.scroll + self._grid_rect.height * (1 if event.key == pygame.K_PAGEDOWN else -1)))
         elif event.type == pygame.MOUSEWHEEL:
             if self._grid_rect.collidepoint(pygame.mouse.get_pos()):
                 self.scroll = max(0, min(self._max_scroll, self.scroll - event.y * (self._card_height + self._gap)))
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             pos = event.pos
+            self.search_active = self._search_rect.collidepoint(pos)
+            if self.search_active:
+                return False
+            if self._max_scroll and self._grid_rect.collidepoint(pos) and pos[0] >= self._grid_rect.right - 12:
+                fraction = (pos[1] - self._grid_rect.y) / max(1, self._grid_rect.height)
+                self.scroll = round(self._max_scroll * fraction)
+                return False
             if self._back_rect.collidepoint(pos):
                 return True
             if self._sort_rect.collidepoint(pos):
@@ -147,7 +252,7 @@ class FamilyView:
         btn_y = rect.y + 18
         self._back_rect = pygame.Rect(rect.right - 24 - 92, btn_y, 92, theme.CONTROL_HEIGHT)
         self._sort_rect = pygame.Rect(self._back_rect.x - 8 - 138, btn_y, 138, theme.CONTROL_HEIGHT)
-        if self.family_name != self.ancestor_name or self.include_branches:
+        if self.family_name != self.ancestor_name or self.include_branches or self._has_branches:
             self._scope_rect = pygame.Rect(self._sort_rect.x - 8 - 108, btn_y, 108, theme.CONTROL_HEIGHT)
         else:
             self._scope_rect = pygame.Rect(0, 0, 0, 0)
@@ -297,10 +402,19 @@ class FamilyView:
 
         # Member grid header & scrollable list
         grid_top = spot_y + spot_h + 16
-        app._text(surface, f"All members ({self.count}) · click any specimen to inspect", (rect.x + 24, grid_top), fonts["small"], theme.MUTED)
-        self._grid_rect = pygame.Rect(rect.x + 24, grid_top + 22, rect.width - 48, max(80, rect.bottom - 20 - (grid_top + 22)))
-
         ordered = self._ordered_members()
+        self._search_rect = pygame.Rect(rect.right - 304, grid_top - 4, 280, 28)
+        theme.draw_panel(surface, self._search_rect, fill=theme.BG, radius=theme.RADIUS_CONTROL,
+                         border=theme.AMBER if self.search_active else theme.EDGE_LIGHT)
+        search_text = self.search + ("|" if self.search_active else "") if self.search or self.search_active else "Search name, family, outcome, status"
+        app._text(surface, app._fitted_text(search_text, fonts["small"], self._search_rect.width - 20),
+                  (self._search_rect.x + 10, self._search_rect.y + 6), fonts["small"], theme.TEXT if self.search else theme.MUTED)
+        label = f"Members {len(ordered)} / {self.count} - Click to inspect"
+        app._text(surface, app._fitted_text(label, fonts["small"], self._search_rect.x - rect.x - 40), (rect.x + 24, grid_top + 2), fonts["small"], theme.SECONDARY)
+        self._grid_rect = pygame.Rect(rect.x + 24, grid_top + 32, rect.width - 48, max(40, rect.bottom - 44 - (grid_top + 32)))
+        app._text(surface, "Scroll or PgUp / PgDn - Home / End - Click scroll track to jump", (rect.x + 24, rect.bottom - 30), fonts["micro"], theme.MUTED)
+        if not ordered:
+            app._center_text(surface, "No matching specimens" if self.search else "No specimens recorded", self._grid_rect, fonts["body"], theme.SECONDARY)
         cols = self._column_count()
         rows = (len(ordered) + cols - 1) // cols
         content_height = rows * (self._card_height + self._gap) - (self._gap if rows else 0)
@@ -324,6 +438,8 @@ class FamilyView:
             if not card.colliderect(self._grid_rect):
                 continue
             hov = card.collidepoint(mouse)
+            if hov:
+                app._draw_tooltip(surface, f"{result.codename} / {result.family_name} / G{result.generation}-C{result.candidate}", card, fonts)
             is_best = result is self.best
             is_worst = result is self.worst and self.count > 1
             m_color = family_color(result.family_name)
@@ -338,12 +454,13 @@ class FamilyView:
 
             theme.aa_circle(surface, m_color, (card.x + 14, card.y + 15), 3)
             app._text(surface, f"G{result.generation:02d}-C{result.candidate:02d}", (card.x + 23, card.y + 8), fonts["number_sm"], theme.TEXT)
-            app._text(surface, f"{result.fitness:.2f} fit", (card.x + 10, card.y + 29), fonts["number"], theme.AMBER if is_best else theme.TEXT)
+            app._text(surface, app._fitted_text(result.codename, fonts["body"], card.width - 20), (card.x + 10, card.y + 30), fonts["body"], theme.TEXT)
+            app._text(surface, f"{result.fitness:.2f} fit", (card.x + 10, card.y + 54), fonts["number"], theme.AMBER if is_best else theme.TEXT)
             out_col = theme.GREEN if result.outcome is Outcome.SUCCESS else (theme.CORAL if result.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL) else theme.SECONDARY)
-            app._text(surface, app._fitted_text(f"{result.outcome.value.title()} · {len(result.genome.ray_angles)}r", fonts["small"], card.width - 20), (card.x + 10, card.y + 51), fonts["small"], out_col)
+            app._text(surface, app._fitted_text(f"{result.outcome.value.title()} · {len(result.genome.ray_angles)}r", fonts["small"], card.width - 20), (card.x + 10, card.y + 78), fonts["small"], out_col)
             status = self._status(result)
             st_col = theme.GREEN if status == "Protected" else (theme.AMBER if status == "Retained" else (theme.CORAL if status == "Evicted" else theme.MUTED))
-            status_y = card.y + 72
+            status_y = card.y + 100
             app._text(surface, status, (card.x + 10, status_y), fonts["micro"], st_col)
             if self.include_branches and result.family_name != self.ancestor_name:
                 status_w = fonts["micro"].size(status)[0]

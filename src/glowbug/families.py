@@ -1,6 +1,7 @@
 """Stable, readable identity helpers and continuous gradient themes for specimen families."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from functools import lru_cache
 import hashlib
 import random
@@ -9,10 +10,56 @@ from math import pi, sqrt
 
 
 _FOUNDER_WORDS = (
+    # Original 16
     "Copper", "Cinder", "Velvet", "Amber", "Silver", "Willow", "Moss", "Saffron",
     "Marble", "Indigo", "Bramble", "Cobalt", "Clover", "Ember", "Juniper", "Pearl",
+    # Minerals, gems, and metals
+    "Garnet", "Ochre", "Lapis", "Onyx", "Quartz", "Beryl", "Opal", "Topaz",
+    "Jasper", "Pyrite", "Slate", "Flint", "Pewter", "Bronze", "Gilded", "Mica",
+    "Agate", "Basalt", "Brass", "Chalk", "Chrome", "Citrine", "Gilt", "Granite",
+    "Iron", "Jade", "Jet", "Loam", "Marl", "Nickel", "Pumice", "Ruby",
+    "Rust", "Shale", "Spinel", "Steel", "Sulfur", "Talc", "Zinc", "Zircon",
+    # Botanical and natural
+    "Cedar", "Alder", "Rowan", "Briar", "Thistle", "Sorrel", "Lichen", "Fern",
+    "Hazel", "Linden", "Yarrow", "Laurel", "Myrtle", "Nettle", "Tansy", "Balsam",
+    "Fennel", "Sedge", "Birch", "Aspen",
+    "Acorn", "Anise", "Aster", "Beech", "Bracken", "Burdock", "Camphor", "Catkin",
+    "Crocus", "Cypress", "Elder", "Elm", "Flax", "Gorse", "Hawthorn", "Heather",
+    "Hemlock", "Holly", "Ivy", "Kelp", "Larch", "Lotus", "Lupine", "Mallow",
+    "Maple", "Oak", "Olive", "Orchid", "Pine", "Poppy", "Reed", "Sage",
+    "Spruce", "Sumac", "Thyme", "Yew",
+    # Light, color, weather, and terrain
+    "Vesper", "Solstice", "Dusk", "Dawn", "Crimson", "Russet", "Teal", "Coral",
+    "Ivory", "Sable", "Umber", "Cerise", "Lumen", "Prism", "Zephyr", "Frost",
+    "Mist", "Tide", "Rime", "Glint", "Cairn", "Sunlit", "Starlit", "Ash",
+    "Aura", "Azure", "Blaze", "Breeze", "Brine", "Cirrus", "Comet", "Crag",
+    "Cyan", "Dew", "Drift", "Dune", "Eclipse", "Fen", "Fjord", "Flare",
+    "Gale", "Glade", "Gleam", "Haze", "Heath", "Luster", "Mauve", "Meadow",
+    "Moor", "Nacre", "Nimbus", "Nocturne", "Nova", "Scarlet", "Sepia", "Sheen",
+    "Squall", "Tarn", "Tawny", "Twilight", "Vale", "Verdant", "Wisp", "Zenith",
 )
-_INSECTS = ("Moth", "Beetle", "Skipper", "Firefly", "Katydid", "Dragonfly", "Weevil", "Cicada")
+_INSECTS = (
+    # Original 8
+    "Moth", "Beetle", "Skipper", "Firefly", "Katydid", "Dragonfly", "Weevil", "Cicada",
+    # Expanded arthropods and winged creatures
+    "Scarab", "Lacewing", "Mantis", "Cricket", "Mayfly", "Damselfly", "Hornet", "Sawfly",
+    "Stonefly", "Hoverfly", "Caddisfly", "Strider", "Swallowtail", "Monarch", "Fritillary",
+    "Hairstreak", "Sphinx", "Locust", "Wasp", "Glowworm", "Weaver", "Longhorn", "Darter",
+    "Hawker", "Skimmer", "Chafer", "Bumble", "Midge",
+    # Butterflies and moths
+    "Admiral", "Apollo", "Burnet", "Clearwing", "Footman", "Geometer", "Looper", "Luna",
+    "Morpho", "Owlet", "Ringlet", "Satyr", "Silkmoth", "Underwing", "Viceroy",
+    # Beetles and true bugs
+    "Borer", "Carabid", "Darkling", "Earwig", "Harlequin", "Ladybird", "Leafhopper",
+    "Planthopper", "Rove", "Shieldbug", "Stag", "Treehopper", "Whirligig",
+    # Winged, nocturnal, and woodland arthropods
+    "Antlion", "Backswimmer", "Centipede", "Cranefly", "Dobsonfly", "Drone", "Gnat",
+    "Grasshopper", "Harvestman", "Ichneumon", "Lanternfly", "Leafcutter", "Millipede",
+    "Orbweaver", "Pillbug", "Robberfly", "Scorpionfly", "Silverfish", "Snakefly",
+    "Spittlebug", "Springtail", "Walkingstick",
+)
+_TOTAL_BASE_PAIRS = len(_FOUNDER_WORDS) * len(_INSECTS)
+_ROMAN_NUMERALS = ("II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII")
 _GOLDEN_RATIO = 0.618033988749895
 
 
@@ -165,12 +212,90 @@ def family_palette_swatches(name: str, steps: int = 32) -> tuple[tuple[int, int,
     return tuple(sample_palette_gradient(name, i / (steps - 1)) for i in range(steps))
 
 
-def founder_family(index: int, name_rng: random.Random) -> str:
-    """Return a unique, stable 1-based founder family name for this run."""
+def _roman_numeral(n: int) -> str:
+    if 2 <= n <= len(_ROMAN_NUMERALS) + 1:
+        return _ROMAN_NUMERALS[n - 2]
+    parts: list[str] = []
+    remaining = max(1, int(n))
+    for value, symbol in (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ):
+        while remaining >= value:
+            parts.append(symbol)
+            remaining -= value
+    return "".join(parts)
+
+
+def _pick_unique_name(
+    rng: random.Random,
+    used: set[str] | Iterable[str] | None = None,
+    *,
+    avoid_word: str | None = None,
+    avoid_insect: str | None = None,
+) -> str:
+    words = tuple(w for w in _FOUNDER_WORDS if w != avoid_word) if avoid_word else _FOUNDER_WORDS
+    insects = tuple(i for i in _INSECTS if i != avoid_insect) if avoid_insect else _INSECTS
+    if not words:
+        words = _FOUNDER_WORDS
+    if not insects:
+        insects = _INSECTS
+
+    if used is None:
+        return f"{rng.choice(words)} {rng.choice(insects)}"
+
+    used_lookup = used if isinstance(used, (set, frozenset, dict)) else set(used)
+
+    if len(used_lookup) < _TOTAL_BASE_PAIRS:
+        # Fast path: random sampling preferring both a distinct modifier and species.
+        for _ in range(64):
+            cand = f"{rng.choice(words)} {rng.choice(insects)}"
+            if cand not in used_lookup:
+                return cand
+
+        # Single deterministic scan when the base pool is nearly saturated,
+        # visiting preferred (non-avoided) pairs first before any avoided ones.
+        w_offset = rng.randrange(len(words))
+        i_offset = rng.randrange(len(insects))
+        ordered_words = [words[(w_offset + wi) % len(words)] for wi in range(len(words))]
+        if avoid_word and len(words) < len(_FOUNDER_WORDS):
+            ordered_words.append(avoid_word)
+        ordered_insects = [insects[(i_offset + ii) % len(insects)] for ii in range(len(insects))]
+        if avoid_insect and len(insects) < len(_INSECTS):
+            ordered_insects.append(avoid_insect)
+        for w in ordered_words:
+            for ins in ordered_insects:
+                cand = f"{w} {ins}"
+                if cand not in used_lookup:
+                    return cand
+
+    # O(1) expected-time Roman numeral fallback once the base pair pool is exhausted.
+    tier = max(2, len(used_lookup) // _TOTAL_BASE_PAIRS + 1)
+    for _ in range(32):
+        base = f"{rng.choice(words)} {rng.choice(insects)}"
+        cand = f"{base} {_roman_numeral(tier)}"
+        if cand not in used_lookup:
+            return cand
+    base = f"{rng.choice(words)} {rng.choice(insects)}"
+    n = tier + 1
+    while True:
+        cand = f"{base} {_roman_numeral(n)}"
+        if cand not in used_lookup:
+            return cand
+        n += 1
+
+
+def founder_family(
+    index: int,
+    name_rng: random.Random,
+    *,
+    used: set[str] | Iterable[str] | None = None,
+) -> str:
+    """Return a clean, unique 1-based founder family name for this run."""
     if index < 1:
         raise ValueError("founder index must be 1-based")
-    base = f"{name_rng.choice(_FOUNDER_WORDS)} {name_rng.choice(_INSECTS)}"
-    return f"{base} {index:02d}"
+    return _pick_unique_name(name_rng, used)
 
 
 _PARENT_RE = re.compile(r"\bG(\d+)-(\d+)")
@@ -179,7 +304,7 @@ _MAX_ANGLE_DIFF = pi / 12.0
 _RMS_ANGLE_LIMIT_SQ = (pi / 22.5) ** 2
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=16384)
 def _parent_branch(first_parent: str) -> str:
     parent = _PARENT_RE.search(first_parent)
     return f" / P{parent[1]}-{parent[2]}" if parent else ""
@@ -232,19 +357,44 @@ def similar_detectors(angles, reference):
     return False
 
 
-def branch_family(family, generation, candidate):
-    return f"{family.partition(' / ')[0]} / R{generation}.{candidate:02d}"
+def branch_family(
+    family: str,
+    generation: int,
+    candidate: int,
+    *,
+    name_rng: random.Random | None = None,
+    used: set[str] | Iterable[str] | None = None,
+) -> str:
+    """Coin a distinct binomial family name when a lineage diverges morphologically."""
+    if name_rng is None:
+        seed_bytes = hashlib.blake2b(
+            f"{family}|{generation}|{candidate}".encode("utf-8"),
+            digest_size=8,
+        ).digest()
+        name_rng = random.Random(int.from_bytes(seed_bytes, "big"))
+    base = str(family).partition(" / ")[0].strip()
+    parts = base.split()
+    avoid_word = parts[0] if parts else None
+    avoid_insect = parts[1] if len(parts) >= 2 else None
+    return _pick_unique_name(name_rng, used, avoid_word=avoid_word, avoid_insect=avoid_insect)
 
 
-def short_family_name(family):
-    base, separator, branch = family.partition(" / ")
+def short_family_name(family: str) -> str:
+    text = str(family).strip()
+    base, separator, branch = text.partition(" / ")
     words = base.split()
     if separator:
-        return f"{''.join(w[0] for w in words[:-1])}{words[-1]}/{branch}"
-    return f"{words[0][0]}. {words[-2]} {words[-1]}" if len(words) > 2 and words[-1].isdigit() else family
+        return f"{''.join(w[0] for w in words[:-1])}{words[-1]}/{branch}" if len(words) >= 2 else f"{base}/{branch}"
+    if len(words) > 2 and words[-1].isdigit():
+        return f"{words[0][0]}. {words[-2]} {words[-1]}"
+    if len(text) <= 14 or len(words) < 2:
+        return text
+    if len(words) >= 3:
+        return f"{words[0][0]}. {' '.join(words[1:])}"
+    return f"{words[0][0]}. {words[1]}"
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16384)
 def _family_color_cached(palette_name: str, text: str) -> tuple[int, int, int]:
     founder = re.search(r" (\d+)$", text)
     if founder:

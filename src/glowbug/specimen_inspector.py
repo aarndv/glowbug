@@ -563,7 +563,7 @@ class SpecimenInspector:
                 if self._ancestor_btn.width > 0 and self._ancestor_btn.collidepoint(pos):
                     fam = getattr(self.result, "family_name", "")
                     if fam:
-                        self.family_view = FamilyView(ancestor_family_name(fam), self.population_results, self.summaries, include_branches=True)
+                        self.family_view = FamilyView(ancestor_family_name(fam, self.population_results), self.population_results, self.summaries, include_branches=True)
                     return False
                 for link_rect, parent_res in self._parent_links:
                     if link_rect.collidepoint(pos):
@@ -1089,7 +1089,7 @@ class SpecimenInspector:
         card_x = right.x + 12
         card_w = right.width - 24
         y = right.y + 12
-        ancestor = ancestor_family_name(family_name) if not is_baseline else ""
+        ancestor = ancestor_family_name(family_name, self.population_results) if not is_baseline else ""
         is_branched = bool(ancestor and ancestor != family_name)
         parents = self.result.parent_codes or ()
         card_h = 114 + (32 if parents else 22)

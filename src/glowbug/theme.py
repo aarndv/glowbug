@@ -378,28 +378,33 @@ def draw_input(
     editing: bool = False,
     hover: bool = False,
     focus: bool = False,
+    enabled: bool = True,
     placeholder: str = "",
     error: bool = False,
     radius: int = RADIUS_CONTROL,
     padding_x: int = 10,
 ) -> None:
     """Unified flat text/number input field."""
-    fill = BG if editing else (SURFACE if hover else BG)
-    if error:
-        border = CORAL
-    elif editing or focus:
-        border = AMBER
-    elif hover:
-        border = EDGE_LIGHT
-    else:
+    if not enabled:
+        fill = SURFACE
         border = EDGE
+    else:
+        fill = BG if editing else (SURFACE if hover else BG)
+        if error:
+            border = CORAL
+        elif editing or focus:
+            border = AMBER
+        elif hover:
+            border = EDGE_LIGHT
+        else:
+            border = EDGE
 
     pygame.draw.rect(surface, fill, rect, border_radius=radius)
     pygame.draw.rect(surface, border, rect, width=1, border_radius=radius)
 
-    display = value if (value or editing) else placeholder
-    ink = TEXT if (value or editing) else QUIET
-    shown = f"{display}|" if editing else display
+    display = value if (value or (editing and enabled)) else placeholder
+    ink = QUIET if not enabled else (TEXT if (value or editing) else QUIET)
+    shown = f"{display}|" if (editing and enabled) else display
     img = font.render(shown, True, ink)
     clip = rect.inflate(-padding_x * 2, -4)
     old_clip = surface.get_clip()

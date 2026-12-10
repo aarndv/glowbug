@@ -18,8 +18,6 @@ class FamilyHistory:
         self._cache_key = None
         self._image = None
         self._last_rebuild = 0.0
-        self._color_cache_palette = None
-        self._color_cache = {}
         self._hover_visible = []
 
     def update(self, population_results, summaries):
@@ -51,16 +49,9 @@ class FamilyHistory:
         index = bisect_left(names, name)
         return prefix[index], prefix[index + 1] if index < len(names) and names[index] == name else prefix[index]
 
-    def _color_for(self, name: str) -> tuple[int, int, int]:
-        palette = active_family_palette()
-        if palette != self._color_cache_palette:
-            self._color_cache.clear()
-            self._color_cache_palette = palette
-        color = self._color_cache.get(name)
-        if color is None:
-            color = family_color(name)
-            self._color_cache[name] = color
-        return color
+    @staticmethod
+    def _color_for(name: str) -> tuple[int, int, int]:
+        return family_color(name)
 
     def draw(self, surface, rect, fonts, mouse, max_generations: int = 0, *, refresh_interval=0.15):
         from . import app

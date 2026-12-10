@@ -6,9 +6,19 @@ with consistent crisp 1.5-2px geometry and zero 3D shading.
 
 from __future__ import annotations
 
+import math
+
 import pygame
 
 from .theme import aa_circle, aa_line, aa_poly
+
+_STAR_OFFSETS: tuple[tuple[int, int], ...] = tuple(
+    (
+        round((6.2 if i % 2 == 0 else 2.6) * math.cos(math.radians(-90 + i * 36))),
+        round((6.2 if i % 2 == 0 else 2.6) * math.sin(math.radians(-90 + i * 36))),
+    )
+    for i in range(10)
+)
 
 
 def _thick_line(
@@ -106,9 +116,25 @@ def draw_icon(
     elif name == "chevron_down":
         _thick_line(surface, color, (cx - 4, cy - 2), (cx, cy + 2), 2)
         _thick_line(surface, color, (cx, cy + 2), (cx + 4, cy - 2), 2)
+    elif name == "earliest":
+        pygame.draw.rect(surface, color, pygame.Rect(cx - 5, cy - 5, 2, 10), border_radius=1)
+        aa_poly(surface, color, [(cx + 5, cy - 5), (cx - 2, cy), (cx + 5, cy + 5)])
     elif name == "latest":
         aa_poly(surface, color, [(cx - 5, cy - 5), (cx + 2, cy), (cx - 5, cy + 5)])
         pygame.draw.rect(surface, color, pygame.Rect(cx + 3, cy - 5, 2, 10), border_radius=1)
+    elif name == "star":
+        aa_poly(surface, color, [(cx + dx, cy + dy) for dx, dy in _STAR_OFFSETS])
+    elif name == "star_outline":
+        pygame.draw.aalines(surface, color, True, [(cx + dx, cy + dy) for dx, dy in _STAR_OFFSETS])
+    elif name == "tree":
+        # Phylogenetic tree / lineage branching icon
+        pygame.draw.line(surface, color, (cx - 5, cy - 4), (cx - 5, cy + 4), 2)
+        pygame.draw.line(surface, color, (cx - 5, cy - 4), (cx + 3, cy - 4), 1)
+        pygame.draw.line(surface, color, (cx - 5, cy), (cx + 1, cy), 1)
+        pygame.draw.line(surface, color, (cx - 5, cy + 4), (cx + 3, cy + 4), 1)
+        aa_circle(surface, color, (cx + 4, cy - 4), 2)
+        aa_circle(surface, color, (cx + 2, cy), 2)
+        aa_circle(surface, color, (cx + 4, cy + 4), 2)
     elif name == "follow":
         pygame.draw.line(surface, color, (cx - 5, cy - 3), (cx + 3, cy - 3), 2)
         aa_poly(surface, color, [(cx + 2, cy - 6), (cx + 6, cy - 3), (cx + 2, cy)])

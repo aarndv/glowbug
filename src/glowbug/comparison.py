@@ -76,7 +76,12 @@ class ComparisonRun:
         action_rng = random.Random(baseline_seed(config.seed))
         population = [TrainingRun._new_genome(population_rng, config.sensor_config, config.brain_type)
                       for _ in range(config.population_size)]
-        families = [founder_family(index, name_rng) for index in range(1, config.population_size + 1)]
+        used_families: set[str] = set()
+        families: list[str] = []
+        for index in range(1, config.population_size + 1):
+            fam = founder_family(index, name_rng, used=used_families)
+            used_families.add(fam)
+            families.append(fam)
         family_anchors = dict(zip(families, (genome.ray_angles for genome in population)))
         parents: list[tuple[str, ...]] = [() for _ in population]
         evaluator = TrainingRun(config)
