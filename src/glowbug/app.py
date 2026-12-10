@@ -3605,6 +3605,24 @@ def _chart_maximum(values):
     return ceil(padded / scale * 2.0) / 2.0 * scale
 
 
+def _format_axis_value(value: float) -> str:
+    """Format a chart axis tick value in plain decimal notation (never scientific)."""
+    if not isfinite(value) or abs(value) < 1e-9:
+        return "0"
+    mag = abs(value)
+    if mag >= 100.0:
+        return f"{round(value)}"
+    if mag >= 10.0:
+        formatted = f"{value:.1f}"
+    elif mag >= 0.01:
+        formatted = f"{value:.2f}"
+    else:
+        formatted = f"{value:.4f}"
+    if "." in formatted:
+        formatted = formatted.rstrip("0").rstrip(".")
+    return "0" if formatted in ("", "-0") else formatted
+
+
 _chart_surface_cache: dict[str, tuple[tuple, pygame.Surface]] = {}
 
 
@@ -3662,7 +3680,7 @@ def _draw_generation_fuel(surface, rect, fonts, summaries, *, revision=0) -> Non
     surface.blit(layer, plot.topleft)
     for fraction in (0, 0.5, 1):
         y = round(plot.bottom - plot.height * fraction)
-        _text(surface, f"{maximum * fraction:.3g}", (rect.x + 8, y - 7), fonts["number_sm"], MUTED)
+        _text(surface, _format_axis_value(maximum * fraction), (rect.x + 8, y - 7), fonts["number_sm"], MUTED)
     _text(surface, str(summaries[0].generation), (plot.x, plot.bottom + 4), fonts["number_sm"], MUTED)
     end_label = str(summaries[-1].generation)
     _text(surface, end_label, (plot.right - fonts["number_sm"].size(end_label)[0], plot.bottom + 4), fonts["number_sm"], MUTED)

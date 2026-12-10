@@ -163,17 +163,21 @@ def _fitness(surface, rect, fonts, summaries):
     for x, label, color in ((20, "Best", theme.AMBER), (100, "Median", theme.GREEN)):
         pygame.draw.line(surface, color, (rect.x + x, swatch_y), (rect.x + x + 12, swatch_y), 2)
         app._text(surface, label, (rect.x + x + 18, rect.y + 34), small, theme.SECONDARY)
-    plot = pygame.Rect(rect.x + 52, rect.y + 56, rect.width - 72, max(24, rect.height - 80))
+    num_font = fonts["number_sm"]
     if not summaries:
+        plot = pygame.Rect(rect.x + 52, rect.y + 56, rect.width - 72, max(24, rect.height - 80))
         app._center_text(surface, "Waiting for a complete generation", plot, small, theme.MUTED)
         return
     maximum = app._chart_maximum(v for s in summaries for v in (s.best_fitness, s.median_fitness))
-    num_font = fonts["number_sm"]
+    ticks = [(fraction, app._format_axis_value(maximum * fraction)) for fraction in (0, 0.5, 1)]
+    max_lw = max(num_font.size(lbl)[0] for _, lbl in ticks)
+    left_pad = max(52, max_lw + 20)
+    right_pad = 20
+    plot = pygame.Rect(rect.x + left_pad, rect.y + 56, max(24, rect.width - left_pad - right_pad), max(24, rect.height - 80))
     label_h = num_font.get_height()
-    for fraction in (0, 0.5, 1):
+    for fraction, lbl in ticks:
         y = round(plot.bottom - 1 - (plot.height - 1) * fraction)
         pygame.draw.line(surface, theme.EDGE, (plot.x, y), (plot.right, y))
-        lbl = f"{maximum * fraction:.3g}"
         lw = num_font.size(lbl)[0]
         ly = max(plot.y, min(plot.bottom - label_h, y - label_h // 2))
         app._text(surface, lbl, (plot.x - 8 - lw, ly), num_font, theme.MUTED)
@@ -698,46 +702,30 @@ class GraphExplorer:
         # Main plot area
         plot_top = tab_y + track_h + 12
         plot_h = max(80, detail_rect.y - 30 - plot_top)
-        plot = pygame.Rect(panel.x + 68, plot_top, panel.width - 90, plot_h)
+        series_spec = self._line_series_spec(visible) if visible else None
+        left_pad = 68
+        if series_spec is not None:
+            series, is_percent = series_spec
+            num_font = fonts["number_sm"]
+            maximum = 1.0 if is_percent else app._chart_maximum(
+                getattr(s, f, 0.0) for s in visible for _, f, _ in series
+            )
+            max_lw = max(
+                num_font.size(f"{frac:.0%}" if is_percent else app._format_axis_value(maximum * frac))[0]
+                for frac in (0.0, 0.25, 0.5, 0.75, 1.0)
+            )
+            left_pad = max(68, max_lw + 24)
+        plot = pygame.Rect(panel.x + left_pad, plot_top, max(40, panel.width - left_pad - 22), plot_h)
         self._plot_rect = plot
         theme.draw_panel(surface, plot, fill=theme.BG, radius=theme.RADIUS_CARD, border=theme.EDGE)
 
         hovered_idx = None
         if visible:
-            if self.graph == "fitness":
-                self._draw_line_series(
-                    surface, plot, fonts, visible,
-                    (("Best", "best_fitness", theme.AMBER), ("Median", "median_fitness", theme.GREEN)),
-                    is_percent=False,
-                )
-            elif self.graph == "outcomes":
-                self._draw_line_series(
-                    surface, plot, fonts, visible,
-                    (("Goal reached", "success_count", theme.GREEN),
-                     ("Collisions", "collision_count", theme.CORAL),
-                     ("Out of fuel", "out_of_fuel_count", theme.AMBER),
-                     ("Timeouts", "timeout_count", theme.BLUE)),
-                    is_percent=False,
-                )
-            elif self.graph == "progress":
-                self._draw_line_series(
-                    surface, plot, fonts, visible,
-                    (("Peak progress", "best_goal_progress", theme.AMBER),
-                     ("Median progress", "median_goal_progress", theme.GREEN)),
-                    is_percent=True,
-                )
+            if series_spec is not None:
+                series, is_percent = series_spec
+                self._draw_line_series(surface, plot, fonts, visible, series, is_percent=is_percent)
             elif self.graph == "families":
                 self._draw_families_zoomed(surface, plot, fonts, state.family_history, lo, hi, mouse)
-            elif self.graph == "fuel":
-                fuel_series = [
-                    ("Avg Spent", "mean_fuel_consumed", theme.AMBER),
-                    ("Avg Regained", "mean_fuel_recharged", theme.GREEN),
-                    ("Avg Remaining", "mean_fuel_remaining", theme.BLUE),
-                    ("Avg Detector", "mean_detector_fuel_consumed", theme.CORAL),
-                ]
-                if any(getattr(s, "mean_food_fuel_gained", 0.0) > 0.0 for s in visible):
-                    fuel_series.append(("Avg Food Fuel", "mean_food_fuel_gained", FOOD_COLOR))
-                self._draw_line_series(surface, plot, fonts, visible, tuple(fuel_series), is_percent=False)
             elif self.graph == "dynamics":
                 self._draw_dynamics_series(surface, plot, fonts, visible)
 
@@ -792,6 +780,38 @@ class GraphExplorer:
             app._text(surface, app._fitted_text(hint_bottom, small, max_text_w), (detail_rect.x + 12, y_hint), small, theme.MUTED)
         surface.set_clip(old_clip)
 
+    def _line_series_spec(self, visible):
+        if self.graph == "fitness":
+            return (
+                (("Best", "best_fitness", theme.AMBER), ("Median", "median_fitness", theme.GREEN)),
+                False,
+            )
+        if self.graph == "outcomes":
+            return (
+                (("Goal reached", "success_count", theme.GREEN),
+                 ("Collisions", "collision_count", theme.CORAL),
+                 ("Out of fuel", "out_of_fuel_count", theme.AMBER),
+                 ("Timeouts", "timeout_count", theme.BLUE)),
+                False,
+            )
+        if self.graph == "progress":
+            return (
+                (("Peak progress", "best_goal_progress", theme.AMBER),
+                 ("Median progress", "median_goal_progress", theme.GREEN)),
+                True,
+            )
+        if self.graph == "fuel":
+            fuel_series = [
+                ("Avg Spent", "mean_fuel_consumed", theme.AMBER),
+                ("Avg Regained", "mean_fuel_recharged", theme.GREEN),
+                ("Avg Remaining", "mean_fuel_remaining", theme.BLUE),
+                ("Avg Detector", "mean_detector_fuel_consumed", theme.CORAL),
+            ]
+            if any(getattr(s, "mean_food_fuel_gained", 0.0) > 0.0 for s in visible):
+                fuel_series.append(("Avg Food Fuel", "mean_food_fuel_gained", FOOD_COLOR))
+            return (tuple(fuel_series), False)
+        return None
+
     def _draw_line_series(self, surface, plot, fonts, visible, series, *, is_percent: bool):
         from . import app
 
@@ -804,7 +824,7 @@ class GraphExplorer:
         for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
             y = round(plot.bottom - 1 - (plot.height - 1) * frac)
             pygame.draw.line(surface, theme.EDGE, (plot.x + 1, y), (plot.right - 1, y), 1)
-            lbl = f"{frac:.0%}" if is_percent else f"{maximum * frac:.3g}"
+            lbl = f"{frac:.0%}" if is_percent else app._format_axis_value(maximum * frac)
             lw = num_font.size(lbl)[0]
             ly = max(plot.y, min(plot.bottom - label_h, y - label_h // 2))
             app._text(surface, lbl, (plot.x - 8 - lw, ly), num_font, theme.MUTED)
