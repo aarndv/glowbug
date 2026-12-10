@@ -119,6 +119,29 @@ def blend(
     )
 
 
+def sensitivity_ray_color(
+    sensitivity: float,
+    *,
+    hit: bool = False,
+) -> tuple[int, int, int]:
+    """Map normalized ray weight sensitivity [0, 1] to a distinct heatmap color.
+
+    Cool slate-blue (low weight) -> cyan-teal -> warm amber -> hot coral-red (dominant).
+    """
+    s = max(0.0, min(1.0, float(sensitivity)))
+    c_low = (78, 120, 210)
+    c_mid1 = (48, 206, 214)
+    c_mid2 = (248, 194, 62)
+    c_high = (255, 88, 96)
+    if s < 0.35:
+        base = blend(c_low, c_mid1, s / 0.35)
+    elif s < 0.70:
+        base = blend(c_mid1, c_mid2, (s - 0.35) / 0.35)
+    else:
+        base = blend(c_mid2, c_high, (s - 0.70) / 0.30)
+    return blend(COURSE, base, 0.96 if hit else 0.64)
+
+
 # ---------------------------------------------------------------------------
 # Flat Structural & Interactive Primitives
 # ---------------------------------------------------------------------------

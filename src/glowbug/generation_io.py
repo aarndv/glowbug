@@ -13,7 +13,7 @@ import tempfile
 from typing import Any
 
 from .run_records import _config_dict, _config_from_dict
-from .training import EpisodeResult, PolicyGenome, TrainingConfig, TrainingRun
+from .training import BRAIN_TYPES, EpisodeResult, PolicyGenome, TrainingConfig, TrainingRun, is_valid_weight_count
 
 SCHEMA_VERSION = 1
 MAX_FILE_BYTES = 16 * 1024 * 1024
@@ -60,8 +60,10 @@ def _name(value: Any, label: str) -> str:
 def _genome(genome: Any, config: TrainingConfig) -> PolicyGenome:
     if not isinstance(genome, PolicyGenome):
         raise ValueError("genome must be a PolicyGenome")
+    if genome.brain_type not in BRAIN_TYPES:
+        raise ValueError(f"unsupported brain_type: {genome.brain_type}")
     n = len(genome.ray_angles)
-    if not config.sensor_config.min_rays <= n <= config.sensor_config.max_rays or len(genome.weights) != 2*n+2:
+    if not config.sensor_config.min_rays <= n <= config.sensor_config.max_rays or not is_valid_weight_count(len(genome.weights), n, genome.brain_type):
         raise ValueError("genome ray and weight counts do not match detector settings")
     values = (*genome.weights, *genome.ray_angles)
     try:
@@ -71,6 +73,11 @@ def _genome(genome: Any, config: TrainingConfig) -> PolicyGenome:
         raise ValueError("genome values are outside supported bounds") from exc
     if any(abs(x) > 1_000_000 for x in genome.weights) or any(not 0 <= x < 2*math.pi for x in genome.ray_angles):
         raise ValueError("genome values are outside supported bounds")
+    if genome.ray_lengths:
+        if len(genome.ray_lengths) != n:
+            raise ValueError("genome ray_lengths count must match ray_angles")
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x <= 0.0 or x > 2000.0 for x in genome.ray_lengths):
+            raise ValueError("genome ray_lengths values are outside supported bounds")
     return genome
 
 
@@ -104,8 +111,19 @@ def validate_generation(snapshot: GenerationSnapshot) -> GenerationSnapshot:
     return GenerationSnapshot(snapshot.config, snapshot.generation, specimens)
 
 
+def _genome_dict(genome: PolicyGenome) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "weights": list(genome.weights),
+        "ray_angles": list(genome.ray_angles),
+        "brain_type": genome.brain_type,
+    }
+    if genome.ray_lengths:
+        data["ray_lengths"] = list(genome.ray_lengths)
+    return data
+
+
 def _specimen_dict(s: GenerationSpecimen) -> dict[str, Any]:
-    return {"candidate": s.candidate, "genome": {"weights": list(s.genome.weights), "ray_angles": list(s.genome.ray_angles)},
+    return {"candidate": s.candidate, "genome": _genome_dict(s.genome),
             "family_name": s.family_name, "codename": s.codename, "parent_codes": list(s.parent_codes)}
 
 
@@ -114,11 +132,17 @@ def _specimen_from_dict(data: Any, config: TrainingConfig) -> GenerationSpecimen
     if not isinstance(data, dict) or set(data) != fields:
         raise ValueError("invalid specimen fields")
     raw = data["genome"]
-    if not isinstance(raw, dict) or set(raw) != {"weights", "ray_angles"} or not isinstance(raw["weights"], list) or not isinstance(raw["ray_angles"], list):
+    if (not isinstance(raw, dict) or not {"weights", "ray_angles"} <= set(raw)
+            or set(raw) - {"weights", "ray_angles", "brain_type", "ray_lengths"}
+            or not isinstance(raw["weights"], list) or not isinstance(raw["ray_angles"], list)):
         raise ValueError("invalid genome fields")
+    raw_lengths = raw.get("ray_lengths", [])
+    if not isinstance(raw_lengths, list):
+        raise ValueError("invalid genome ray_lengths")
     if not isinstance(data["parent_codes"], list):
         raise ValueError("parent_codes must be an array")
-    genome = PolicyGenome(tuple(raw["weights"]), tuple(raw["ray_angles"]))
+    brain_type = raw.get("brain_type", "linear")
+    genome = PolicyGenome(tuple(raw["weights"]), tuple(raw["ray_angles"]), brain_type, tuple(raw_lengths))
     return _validate_specimen(GenerationSpecimen(data["candidate"], genome, data["family_name"], data["codename"], tuple(data["parent_codes"])), config)
 
 
@@ -147,7 +171,7 @@ def specimen_to_dict(specimen: Specimen) -> dict[str, Any]:
     config = TrainingConfig(0, 1, 1, sensor_config=SensorConfig(min_rays=1, max_rays=32))
     checked = _validate_specimen(specimen, config)
     return {"format": "glowbug-specimen", "schema_version": SCHEMA_VERSION,
-            "specimen": {"genome": {"weights": list(checked.genome.weights), "ray_angles": list(checked.genome.ray_angles)},
+            "specimen": {"genome": _genome_dict(checked.genome),
                          "family_name": checked.family_name, "codename": checked.codename,
                          "parent_codes": list(checked.parent_codes)}}
 

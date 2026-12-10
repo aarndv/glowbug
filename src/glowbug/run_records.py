@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 from .maps import map_from_dict, map_to_dict, validate_map
 from .simulation import FuelConfig, Outcome, SensorConfig
-from .training import ALGORITHM_VERSION, EpisodeResult, PolicyGenome, TrainingConfig
+from .training import ALGORITHM_VERSION, BRAIN_TYPES, EpisodeResult, PolicyGenome, TrainingConfig, is_valid_weight_count
 
 SCHEMA_VERSION = 3
 COURSE_VERSION = 1
@@ -47,9 +47,13 @@ def _integer(value: Any, where: str, minimum: int = 0) -> int:
 
 
 def _settings(fuel, sensor):
-    if not isinstance(fuel, dict) or set(fuel) != set(FuelConfig.__dataclass_fields__):
+    fuel_fields = set(FuelConfig.__dataclass_fields__)
+    optional_fuel = {"recharge_at_walls", "basal_cost_per_second", "speed_drag_exponent"}
+    if not isinstance(fuel, dict) or (fuel_fields - set(fuel)) - optional_fuel or set(fuel) - fuel_fields:
         raise ValueError("invalid fuel settings fields")
-    if not isinstance(sensor, dict) or set(sensor) != set(SensorConfig.__dataclass_fields__):
+    sensor_fields = set(SensorConfig.__dataclass_fields__)
+    optional_sensor = {"randomize_ray_lengths", "ray_length_jitter_pct"}
+    if not isinstance(sensor, dict) or (sensor_fields - set(sensor)) - optional_sensor or set(sensor) - sensor_fields:
         raise ValueError("invalid detector settings fields")
     for key, value in fuel.items():
         if key != "recharge_at_walls":
@@ -57,6 +61,9 @@ def _settings(fuel, sensor):
     for key, value in sensor.items():
         if key in ("min_rays", "max_rays"):
             _integer(value, key, 1)
+        elif key == "randomize_ray_lengths":
+            if not isinstance(value, bool):
+                raise ValueError("randomize_ray_lengths must be a boolean")
         else:
             _finite(value, key)
     return FuelConfig(**fuel), SensorConfig(**sensor)
@@ -70,6 +77,10 @@ def _config_dict(config: TrainingConfig) -> dict[str, Any]:
         "protect_top": getattr(config, "protect_top", 0),
         "evaluation_backend": getattr(config, "evaluation_backend", "cpu"),
         "goal_platform_enabled": config.goal_platform_enabled,
+        "brain_type": getattr(config, "brain_type", "linear"),
+        "geodesic_shaping": getattr(config, "geodesic_shaping", False),
+        "adaptive_mutation": getattr(config, "adaptive_mutation", False),
+        "spawn_jitter_deg": getattr(config, "spawn_jitter_deg", 0.0),
         "fuel_config": {k: getattr(config.fuel_config, k) for k in FuelConfig.__dataclass_fields__},
         "sensor_config": {k: getattr(config.sensor_config, k) for k in SensorConfig.__dataclass_fields__},
         "map_definition": map_to_dict(config.map_definition),
@@ -77,13 +88,14 @@ def _config_dict(config: TrainingConfig) -> dict[str, Any]:
 
 
 def _config_from_dict(data: Any, config_version: int = CONFIG_VERSION) -> TrainingConfig:
-    expected = {"seed", "population_size", "generation_limit", "step_limit", "kill_percentage",
+    required = {"seed", "population_size", "generation_limit", "step_limit", "kill_percentage",
                 "mutation_percentage", "evaluation_backend", "fuel_config", "sensor_config", "map_definition"}
+    optional = {"brain_type", "geodesic_shaping", "adaptive_mutation", "spawn_jitter_deg"}
     if config_version >= 2:
-        expected.add("protect_top")
+        required.add("protect_top")
     if config_version >= 3:
-        expected.add("goal_platform_enabled")
-    if not isinstance(data, dict) or set(data) != expected:
+        required.add("goal_platform_enabled")
+    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - optional:
         raise ValueError("invalid config fields")
     if not isinstance(data["fuel_config"], dict) or not isinstance(data["sensor_config"], dict):
         raise ValueError("config fuel and sensor settings must be objects")
@@ -103,16 +115,28 @@ def _config_from_dict(data: Any, config_version: int = CONFIG_VERSION) -> Traini
         if "protect_top" in TrainingConfig.__dataclass_fields__:
             kwargs["protect_top"] = _integer(data.get("protect_top", 0), "protect_top")
         kwargs["goal_platform_enabled"] = data.get("goal_platform_enabled", False)
+        kwargs["brain_type"] = data.get("brain_type", "linear")
+        kwargs["geodesic_shaping"] = data.get("geodesic_shaping", False)
+        kwargs["adaptive_mutation"] = data.get("adaptive_mutation", False)
+        kwargs["spawn_jitter_deg"] = _finite(data.get("spawn_jitter_deg", 0.0), "spawn_jitter_deg")
         return TrainingConfig(**kwargs)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid training config: {exc}") from exc
 
 
 def _result_dict(r: EpisodeResult) -> dict[str, Any]:
+    genome_dict: dict[str, Any] = {
+        "weights": list(r.genome.weights),
+        "ray_angles": list(r.genome.ray_angles),
+        "brain_type": r.genome.brain_type,
+    }
+    if r.genome.ray_lengths:
+        genome_dict["ray_lengths"] = list(r.genome.ray_lengths)
     return {
         "seed": r.seed, "generation": r.generation, "candidate": r.candidate,
         "outcome": r.outcome.value, "steps": r.steps, "progress_score": r.progress_score,
-        "fitness": r.fitness, "genome": {"weights": list(r.genome.weights), "ray_angles": list(r.genome.ray_angles)},
+        "fitness": r.fitness,
+        "genome": genome_dict,
         "path": [list(p) for p in r.path], "path_steps": list(r.path_steps),
         "path_headings": list(r.path_headings), "path_fuel": list(r.path_fuel),
         "fuel_remaining": r.fuel_remaining, "fuel_consumed": r.fuel_consumed,
@@ -129,6 +153,12 @@ def _result_dict(r: EpisodeResult) -> dict[str, Any]:
         "family_color": _family_color(r.family_name),
         "goal_platform_enabled": r.goal_platform_enabled,
         "peak_goal_overlap": r.peak_goal_overlap,
+        "peak_goal_progress": getattr(r, "peak_goal_progress", 0.0),
+        "geodesic_shaping": getattr(r, "geodesic_shaping", False),
+        "food_collected_count": getattr(r, "food_collected_count", 0),
+        "food_unique_count": getattr(r, "food_unique_count", 0),
+        "food_fuel_gained": getattr(r, "food_fuel_gained", 0.0),
+        "spawn_jitter_deg": getattr(r, "spawn_jitter_deg", 0.0),
     }
 
 
@@ -153,9 +183,13 @@ def _result_from_dict(d: Any) -> EpisodeResult:
               "fuel_recharged", "fuel_config", "map_definition", "sensor_config", "detector_fuel_consumed",
               "family_name", "codename", "parent_codes", "step_limit", "baseline_action_seed",
               "fitness_version", "evaluation_backend", "action_trace", "family_color"}
-    if not isinstance(d, dict) or not fields <= set(d) or set(d) - fields - {"goal_platform_enabled", "peak_goal_overlap"}:
+    optional_fields = {
+        "goal_platform_enabled", "peak_goal_overlap", "peak_goal_progress", "geodesic_shaping",
+        "food_collected_count", "food_unique_count", "food_fuel_gained", "spawn_jitter_deg",
+    }
+    if not isinstance(d, dict) or not fields <= set(d) or set(d) - fields - optional_fields:
         raise ValueError("invalid episode result fields")
-    if d.get("fitness_version") in ("ray-goal-overlap-v6", "ray-goal-priority-v7") and not {"goal_platform_enabled", "peak_goal_overlap"} <= set(d):
+    if d.get("fitness_version") in ("ray-goal-overlap-v6", "ray-goal-priority-v7", "ray-forage-survival-v8") and not {"goal_platform_enabled", "peak_goal_overlap"} <= set(d):
         raise ValueError("platform episodes require recorded platform settings and overlap")
     enabled = d.get("goal_platform_enabled", False)
     if not isinstance(enabled, bool):
@@ -175,12 +209,21 @@ def _result_from_dict(d: Any) -> EpisodeResult:
         if outcome is Outcome.RUNNING:
             raise ValueError("saved result cannot still be running")
         g = d["genome"]
-        if not isinstance(g, dict) or set(g) != {"weights", "ray_angles"}:
+        if not isinstance(g, dict) or not {"weights", "ray_angles"} <= set(g) or set(g) - {"weights", "ray_angles", "brain_type", "ray_lengths"}:
             raise ValueError("invalid genome")
+        brain_type = g.get("brain_type", "linear")
+        if brain_type not in BRAIN_TYPES:
+            raise ValueError("unsupported genome brain_type")
         weights = tuple(_finite(v, "genome weight") for v in g["weights"])
         angles = tuple(_finite(v, "ray angle") for v in g["ray_angles"])
-        if not 1 <= len(angles) <= 32 or len(weights) != 2 * len(angles) + 2:
+        if not 1 <= len(angles) <= 32 or not is_valid_weight_count(len(weights), len(angles), brain_type):
             raise ValueError("invalid genome dimensions")
+        raw_lengths = g.get("ray_lengths", ())
+        if not isinstance(raw_lengths, (list, tuple)):
+            raise ValueError("invalid genome ray_lengths")
+        ray_lengths = tuple(_finite(v, "ray length") for v in raw_lengths)
+        if ray_lengths and (len(ray_lengths) != len(angles) or any(v <= 0.0 or v > 2000.0 for v in ray_lengths)):
+            raise ValueError("invalid genome ray_lengths dimensions or bounds")
         path = tuple(tuple(_finite(v, "path coordinate") for v in p) for p in d["path"])
         if not path or any(len(p) != 2 or not (0 <= p[0] <= 900 and 0 <= p[1] <= 650) for p in path):
             raise ValueError("invalid path")
@@ -230,13 +273,19 @@ def _result_from_dict(d: Any) -> EpisodeResult:
             seed=_integer(d["seed"], "seed"), generation=_integer(d["generation"], "generation", 1),
             candidate=_integer(d["candidate"], "candidate", 1), outcome=outcome, steps=steps,
             progress_score=_integer(d["progress_score"], "progress_score"), fitness=_finite(d["fitness"], "fitness"),
-            genome=PolicyGenome(weights, angles), path=path, path_steps=ps, path_headings=ph, path_fuel=pf,
+            genome=PolicyGenome(weights, angles, brain_type, ray_lengths), path=path, path_steps=ps, path_headings=ph, path_fuel=pf,
             fuel_remaining=fuel_values[0], fuel_consumed=fuel_values[1],
             fuel_recharged=fuel_values[2], fuel_config=fuel,
             map_definition=map_def, sensor_config=sensor,
             detector_fuel_consumed=fuel_values[3],
             family_name=d["family_name"], codename=d["codename"], parent_codes=tuple(parents), step_limit=_integer(d["step_limit"], "step_limit", 1),
-            baseline_action_seed=seed, goal_platform_enabled=enabled, peak_goal_overlap=peak_overlap)
+            baseline_action_seed=seed, goal_platform_enabled=enabled, peak_goal_overlap=peak_overlap,
+            peak_goal_progress=_finite(d.get("peak_goal_progress", 0.0), "peak_goal_progress"),
+            geodesic_shaping=bool(d.get("geodesic_shaping", False)),
+            food_collected_count=_integer(d.get("food_collected_count", 0), "food_collected_count"),
+            food_unique_count=_integer(d.get("food_unique_count", 0), "food_unique_count"),
+            food_fuel_gained=_finite(d.get("food_fuel_gained", 0.0), "food_fuel_gained"),
+            spawn_jitter_deg=_finite(d.get("spawn_jitter_deg", 0.0), "spawn_jitter_deg"))
         result_fields = EpisodeResult.__dataclass_fields__
         if "fitness_version" in result_fields: kwargs["fitness_version"] = d["fitness_version"]
         if "evaluation_backend" in result_fields: kwargs["evaluation_backend"] = d["evaluation_backend"]
@@ -425,7 +474,27 @@ def verify_episode(result: EpisodeResult) -> None:
     if not isinstance(result, EpisodeResult): raise ValueError("result must be EpisodeResult")
     ep = _replay(result)
     from .fitness import score_episode
-    expected_fitness = score_episode(ep, version=result.fitness_version, geodesic_shaping=getattr(result, "geodesic_shaping", False))
+    geodesic_shaping = getattr(result, "geodesic_shaping", False)
+    jitter_deg = float(getattr(result, "spawn_jitter_deg", 0.0))
+    if jitter_deg > 0.0 and not result.action_trace:
+        from .simulation import Episode, Scenario
+        from .training import policy_for_result
+        jitter_rad = math.radians(jitter_deg)
+        f0 = score_episode(ep, version=result.fitness_version, geodesic_shaping=geodesic_shaping)
+        scores = [f0]
+        for h_off in (jitter_rad, -jitter_rad):
+            pol = policy_for_result(result)
+            trial = Episode(Scenario.SCRIPTED, policy=pol, fuel_config=result.fuel_config,
+                            map_definition=result.map_definition, sensor_config=result.sensor_config,
+                            step_limit=result.step_limit, heading_offset=h_off)
+            for _ in range(result.step_limit + 1):
+                if trial.terminal:
+                    break
+                trial.step()
+            scores.append(score_episode(trial, version=result.fitness_version, geodesic_shaping=geodesic_shaping))
+        expected_fitness = 0.7 * (sum(scores) / 3.0) + 0.3 * min(scores)
+    else:
+        expected_fitness = score_episode(ep, version=result.fitness_version, geodesic_shaping=geodesic_shaping)
     if ep.outcome is not result.outcome or ep.steps != result.steps or ep.score != result.progress_score or not math.isclose(expected_fitness, result.fitness, abs_tol=1e-8):
         raise ValueError("episode replay does not match saved outcome, steps, score, or fitness")
     if not math.isclose(ep.peak_goal_overlap, result.peak_goal_overlap, abs_tol=1e-7):

@@ -45,6 +45,7 @@ class RunRecordTests(unittest.TestCase):
             save_run_record(record, path)
             loaded = load_run_record(path)
             self.assertEqual(loaded.config.protect_top, 1)
+            self.assertEqual(record_to_dict(loaded)["fitness_version"], "ray-forage-survival-v8")
             self.assertEqual(record_to_dict(loaded), record_to_dict(record))
             verify_episode(loaded.results["evolved"][0])
 
@@ -55,13 +56,19 @@ class RunRecordTests(unittest.TestCase):
             winner = evaluate_policy(legacy_config, ReactivePolicy(genome, legacy_config.sensor_config), genome,
                                      1, 1, "Test family", "Legacy winner")
             self.assertIs(winner.outcome, Outcome.SUCCESS)
-            original_score = 2000.0 + (legacy_config.step_limit - winner.steps) / legacy_config.step_limit * 1000.0
-            for version in ("ray-only-route-progress-v4", "ray-only-exploration-v5", "ray-goal-overlap-v6"):
-                old = replace(winner, fitness_version=version, fitness=original_score)
+            speed_frac = (legacy_config.step_limit - winner.steps) / legacy_config.step_limit
+            legacy_scores = (
+                ("ray-only-route-progress-v4", 2000.0 + speed_frac * 1000.0),
+                ("ray-only-exploration-v5", 2000.0 + speed_frac * 1000.0),
+                ("ray-goal-overlap-v6", 2000.0 + speed_frac * 1000.0),
+                ("ray-goal-priority-v7", 5000.0 + speed_frac * 2000.0),
+            )
+            for version, expected_score in legacy_scores:
+                old = replace(winner, fitness_version=version, fitness=expected_score)
                 legacy_path = Path(tmp) / "legacy.json"
                 save_run_record(make_record("Legacy scoring", "training", legacy_config, {"evolved": (old,)}), legacy_path)
                 restored = load_run_record(legacy_path).results["evolved"][0]
-                self.assertEqual(restored.fitness, original_score)
+                self.assertEqual(restored.fitness, expected_score)
                 verify_episode(restored)
 
             saved = json.loads(path.read_text(encoding="utf-8"))

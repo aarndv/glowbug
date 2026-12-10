@@ -17,6 +17,43 @@ DEFAULT_GRAPH_MAX_GENERATIONS = 100
 class UserSettings:
     family_palette: str = "Observable 10"
     graph_max_generations: int = DEFAULT_GRAPH_MAX_GENERATIONS
+    favorite_presets: tuple[str, ...] = ()
+
+
+def _normalize_favorites(values: object) -> tuple[str, ...]:
+    if not isinstance(values, (list, tuple)):
+        return ()
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+    return tuple(result)
+
+
+def toggle_favorite_preset(settings: UserSettings, name: str) -> UserSettings:
+    """Return updated UserSettings with `name` added to or removed from favorite_presets."""
+    cleaned = name.strip() if isinstance(name, str) else ""
+    if not cleaned:
+        return settings
+    target = cleaned.casefold()
+    current = _normalize_favorites(settings.favorite_presets)
+    if any(item.casefold() == target for item in current):
+        updated = tuple(item for item in current if item.casefold() != target)
+    else:
+        updated = (*current, cleaned)
+    return UserSettings(
+        family_palette=settings.family_palette,
+        graph_max_generations=settings.graph_max_generations,
+        favorite_presets=updated,
+    )
 
 
 def default_user_settings_path() -> Path:
@@ -41,18 +78,21 @@ def load_user_settings(path: str | Path | None = None) -> UserSettings:
     max_gens = data.get("graph_max_generations", DEFAULT_GRAPH_MAX_GENERATIONS)
     if isinstance(max_gens, bool) or not isinstance(max_gens, int) or max_gens < 0:
         max_gens = DEFAULT_GRAPH_MAX_GENERATIONS
-    return UserSettings(family_palette=palette, graph_max_generations=max_gens)
+    favorites = _normalize_favorites(data.get("favorite_presets", ()))
+    return UserSettings(family_palette=palette, graph_max_generations=max_gens, favorite_presets=favorites)
 
 
 def save_user_settings(settings: UserSettings, path: str | Path | None = None) -> UserSettings:
     palette = settings.family_palette if settings.family_palette in family_palette_names() else "Observable 10"
     max_gens = max(0, int(settings.graph_max_generations))
-    saved = UserSettings(family_palette=palette, graph_max_generations=max_gens)
+    favorites = _normalize_favorites(settings.favorite_presets)
+    saved = UserSettings(family_palette=palette, graph_max_generations=max_gens, favorite_presets=favorites)
     destination = Path(path) if path is not None else default_user_settings_path()
     data = {
         "version": 1,
         "family_palette": saved.family_palette,
         "graph_max_generations": saved.graph_max_generations,
+        "favorite_presets": list(saved.favorite_presets),
     }
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary: str | None = None

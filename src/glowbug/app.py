@@ -13,21 +13,24 @@ import pygame
 import pygame.freetype
 import pygame.gfxdraw
 
-from .geometry import Vec2, Circle, shape_vertices, shape_clearance
-from .maps import MapDefinition, default_map
+from .geometry import Vec2, Circle, RayResult, _ray_shape_distance, shape_vertices, shape_clearance
+from .maps import MapDefinition, default_map, geodesic_field
 from .editor import MapEditor
 from .seeds import SavedSeed, default_seed_path, load_seeds, save_seed, random_seed
 from .specimen_inspector import SpecimenInspector
 from .presets import RunPreset, builtin_presets, default_preset_path, load_presets, save_preset
 from .simulation import (
     AGENT_RADIUS,
+    AGENT_SPEED,
     ARENA_HEIGHT,
     ARENA_WIDTH,
     CHARGE_RANGE,
     FIXED_STEP,
+    FOOD_LABEL,
     FuelConfig,
     MAX_CHARGE_PER_SECOND,
     MAX_FUEL,
+    MIN_AGENT_SPEED,
     SENSOR_COUNT,
     SENSOR_RANGE,
     SensorConfig,
@@ -69,7 +72,13 @@ from .training_dashboard import (
     draw_dashboard,
     graph_at as _dashboard_graph_at,
 )
-from .user_settings import DEFAULT_GRAPH_MAX_GENERATIONS, UserSettings, load_user_settings, save_user_settings
+from .user_settings import (
+    DEFAULT_GRAPH_MAX_GENERATIONS,
+    UserSettings,
+    load_user_settings,
+    save_user_settings,
+    toggle_favorite_preset,
+)
 from .theme import (
     ACTIVE,
     AMBER,
@@ -89,6 +98,7 @@ from .theme import (
     GREEN,
     GREEN_DARK,
     HEADER_HEIGHT,
+    sensitivity_ray_color,
     HIGHLIGHT,
     HOVER,
     ICON_BTN_SIZE,
@@ -123,11 +133,59 @@ from .branding import apply_window_icon, draw_logo_mark
 
 INITIAL_SIZE = (1440, 900)
 PLAYBACK_SPEEDS = (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
+FOOD_COLOR = (64, 212, 168)
+SPAWN_JITTER_STEPS = (0.0, 15.0, 30.0, 45.0)
+TRAIL_FILTERS = (
+    ("all", "All"),
+    ("parents", "Parents"),
+    ("successes", "Successes"),
+    ("family", "Family"),
+)
+
+
+class ManualPolicy:
+    """Lightweight keyboard-driven policy for test-driving physics in the Course tab."""
+
+    goal_platform_enabled = True
+
+    def __init__(self, sensor_config: SensorConfig | None = None) -> None:
+        self.steering = 0.0
+        self.speed = 100.0
+        self.sensor_config = sensor_config if sensor_config is not None else SensorConfig()
+
+    def update_keys(self, keys) -> None:
+        steer = 0.0
+        if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+            steer -= 1.0
+        if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+            steer += 1.0
+        self.steering = steer
+        if keys[pygame.K_w] or keys[pygame.K_UP]:
+            self.speed = min(AGENT_SPEED, self.speed + 8.0)
+        elif keys[pygame.K_s] or keys[pygame.K_DOWN]:
+            self.speed = max(MIN_AGENT_SPEED, self.speed - 8.0)
+        else:
+            cruise = 100.0
+            if abs(self.speed - cruise) <= 4.0:
+                self.speed = cruise
+            elif self.speed > cruise:
+                self.speed -= 4.0
+            else:
+                self.speed += 4.0
+
+    def act(self, readings) -> tuple[float, float]:
+        return (self.steering, self.speed)
+
+    def reset(self) -> None:
+        self.steering = 0.0
+        self.speed = 100.0
+
+
 FUEL_FIELDS = {
     "start_amount": ("Starting fuel", "Fuel available when each specimen spawns"),
     "capacity": ("Fuel capacity", "Maximum fuel a specimen can hold"),
     "movement_cost": ("Movement cost / px", "Fuel spent per pixel travelled"),
-    "recharge_multiplier": ("Recharge multiplier", "1× = up to 30 fuel per second near an obstacle"),
+    "recharge_multiplier": ("Recharge multiplier", f"1× = up to {MAX_CHARGE_PER_SECOND:g} fuel per second near an obstacle"),
     "charge_range": ("Charging range / px", "Clearance from the specimen edge to an obstacle"),
 }
 
@@ -139,6 +197,10 @@ DETECTOR_FIELDS = {
     "min_rays": ("Minimum detectors", "Smallest allowed layout (1-32)"),
     "max_rays": ("Maximum detectors", "Largest allowed layout (1-32)"),
     "fuel_per_ray_second": ("Fuel / detector / second", "Extra sensing cost, even when stationary"),
+    "ray_length_jitter_pct": ("Ray length ±%", "Per-ray length variation when randomized (0-80%)"),
+}
+DETECTOR_TOGGLES = {
+    "randomize_ray_lengths": ("Randomize ray lengths", "Give each detector its own evolvable length around base range"),
 }
 SETTINGS_SECTIONS = {
     "Evolution": {
@@ -148,7 +210,14 @@ SETTINGS_SECTIONS = {
         "step_limit": ("Step limit", "Maximum simulation steps per specimen"),
     },
     "Fuel": {**FUEL_FIELDS, **FUEL_TOGGLES},
-    "Detectors": DETECTOR_FIELDS,
+    "Detectors": {
+        "ray_length": DETECTOR_FIELDS["ray_length"],
+        "min_rays": DETECTOR_FIELDS["min_rays"],
+        "max_rays": DETECTOR_FIELDS["max_rays"],
+        "fuel_per_ray_second": DETECTOR_FIELDS["fuel_per_ray_second"],
+        "randomize_ray_lengths": DETECTOR_TOGGLES["randomize_ray_lengths"],
+        "ray_length_jitter_pct": DETECTOR_FIELDS["ray_length_jitter_pct"],
+    },
     "Themes": {},
     "Presets": {},
 }
@@ -162,11 +231,12 @@ RUN_FIELDS = {
 
 
 def _fuel_settings_rects(layout, state=None):
-    panel = pygame.Rect(0, 0, 680, 624)
+    panel_h = min(656, max(610, layout.content_rect.height - 10))
+    panel = pygame.Rect(0, 0, 700, panel_h)
     panel.center = layout.content_rect.center
-    rects = {"panel": panel, "fuel_close": pygame.Rect(panel.right - 128, panel.bottom - 52, 104, 34)}
+    rects = {"panel": panel, "fuel_close": pygame.Rect(panel.right - 128, panel.bottom - 50, 104, 34)}
     section = state.settings_section if state is not None else "Evolution"
-    track = pygame.Rect(panel.x + 24, panel.y + 82, panel.width - 48, 36)
+    track = pygame.Rect(panel.x + 24, panel.y + 80, panel.width - 48, 36)
     rects["section_track"] = track
     pad = 3
     inner_w = track.width - pad * 2
@@ -177,26 +247,29 @@ def _fuel_settings_rects(layout, state=None):
         w = (track.right - pad - x) if index == n_tabs - 1 else tab_w
         rects["section_" + label] = pygame.Rect(x, track.y + pad, w, track.height - pad * 2)
     if section == "Evolution":
-        pitch, row_h, top_y = 50, CONTROL_HEIGHT, panel.y + 134
+        pitch, row_h, top_y = 42, 30, panel.y + 132
         for index, key in enumerate(SETTINGS_SECTIONS[section]):
             rects[key] = pygame.Rect(panel.right - 168, top_y + index * pitch, 144, row_h)
         base_idx = len(SETTINGS_SECTIONS[section])
-        for offset, extra_key in enumerate(("evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation")):
+        for offset, extra_key in enumerate(("evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation", "spawn_jitter_deg")):
             rects[extra_key] = pygame.Rect(panel.right - 168, top_y + (base_idx + offset) * pitch, 144, row_h)
-    else:
+    elif section in ("Fuel", "Detectors"):
+        pitch = 52
         for index, key in enumerate(SETTINGS_SECTIONS[section]):
-            rects[key] = pygame.Rect(panel.right - 168, panel.y + 140 + index * 60, 144, CONTROL_HEIGHT)
+            rects[key] = pygame.Rect(panel.right - 168, panel.y + 136 + index * pitch, 144, CONTROL_HEIGHT)
+    if section in ("Evolution", "Fuel", "Detectors"):
+        rects["derived_readout"] = pygame.Rect(panel.x + 24, panel.bottom - 130, panel.width - 48, 52)
     if section == "Themes":
         names = family_palette_names()
         scroll = max(0, min(getattr(state, "theme_scroll", 0), max(0, len(names) - 6))) if state is not None else 0
         for row, name in enumerate(names[scroll:scroll + 6]):
-            rects[f"theme_{name}"] = pygame.Rect(panel.x + 24, panel.y + 138 + row * 54, panel.width - 56, 48)
-        rects["graph_max_generations"] = pygame.Rect(panel.right - 168, panel.y + 482, 144, CONTROL_HEIGHT)
+            rects[f"theme_{name}"] = pygame.Rect(panel.x + 24, panel.y + 136 + row * 54, panel.width - 56, 48)
+        rects["graph_max_generations"] = pygame.Rect(panel.right - 168, panel.y + 478, 144, CONTROL_HEIGHT)
     if section == "Presets":
-        rects["preset_name"] = pygame.Rect(panel.x + 24, panel.y + 156, 444, CONTROL_HEIGHT)
-        rects["preset_save"] = pygame.Rect(panel.right - 196, panel.y + 156, 172, CONTROL_HEIGHT)
-        rects["preset_list"] = pygame.Rect(panel.x + 24, panel.y + 224, panel.width - 48, 130)
-        rects["builtin_preset_list"] = pygame.Rect(panel.x + 24, panel.y + 368, panel.width - 48, 166)
+        rects["preset_name"] = pygame.Rect(panel.x + 24, panel.y + 154, 464, CONTROL_HEIGHT)
+        rects["preset_save"] = pygame.Rect(panel.right - 196, panel.y + 154, 172, CONTROL_HEIGHT)
+        rects["preset_list"] = pygame.Rect(panel.x + 24, panel.y + 222, panel.width - 48, 130)
+        rects["builtin_preset_list"] = pygame.Rect(panel.x + 24, panel.y + 366, panel.width - 48, max(140, panel.bottom - 76 - (panel.y + 366)))
     return rects
 
 NAV_ITEMS = (
@@ -326,8 +399,8 @@ class TrainingViewState:
     editing_seed: bool = False
     editing_field: str | None = None
     field_text: str = ""
-    population_size: int = 16
-    generation_limit: int = 8
+    population_size: int = 48
+    generation_limit: int = 25
     extension_amount: int = 1
     extension_text: str = "1"
     god_mode: bool = False
@@ -355,13 +428,13 @@ class TrainingViewState:
     selected_candidate: int = 1
     all_specimens: bool = True
     fuel_settings_open: bool = False
-    fuel_config: FuelConfig = FuelConfig()
+    fuel_config: FuelConfig = field(default_factory=FuelConfig)
     map_definition: MapDefinition = field(default_factory=default_map)
-    kill_percentage: float = 95.0
-    protect_top: int = 0
+    kill_percentage: float = 80.0
+    protect_top: int = 4
     mutation_percentage: float = DEFAULT_MUTATION_PERCENTAGE
     step_limit: int = 900
-    sensor_config: SensorConfig = SensorConfig()
+    sensor_config: SensorConfig = field(default_factory=SensorConfig)
     settings_section: str = "Evolution"
     fuel_input_error: str | None = None
     field_replace: bool = False
@@ -379,21 +452,43 @@ class TrainingViewState:
     preset_name_replace: bool = False
     preset_scroll: int = 0
     builtin_preset_scroll: int = 0
+    preset_dropdown_open: bool = False
+    preset_dropdown_scroll: int = 0
+    preset_dropdown_cursor: int = 0
+    active_preset_name: str = ""
     theme_scroll: int = 0
     preset_message: str = ""
     evaluation_backend: str = "cpu"
     brain_type: str = "mlp"
     geodesic_shaping: bool = True
     adaptive_mutation: bool = True
+    spawn_jitter_deg: float = 0.0
+    trail_filter: str = "all"
+    overlay_zones: bool = False
+    overlay_deaths: bool = False
+    overlay_corridor: bool = False
     backend_status: str = ""
     family_history: FamilyHistory = field(default_factory=FamilyHistory)
     summary_revision: int = 0
     outcome_chart: OutcomeChart = field(default_factory=OutcomeChart)
     graph_max_generations: int = DEFAULT_GRAPH_MAX_GENERATIONS
+    favorite_presets: tuple[str, ...] = ()
     dashboard_visibility: dict[str, bool] = field(default_factory=lambda: {
         "fitness": True, "outcomes": True, "families": True, "progress": True,
     })
     graph_explorer: GraphExplorer | None = None
+
+    @property
+    def focused_candidate_id(self) -> int | None:
+        return None if self.all_specimens else self.selected_candidate
+
+    @focused_candidate_id.setter
+    def focused_candidate_id(self, value: int | None) -> None:
+        if value is None:
+            self.all_specimens = True
+        else:
+            self.selected_candidate = int(value)
+            self.all_specimens = False
 
     def __post_init__(self) -> None:
         if not self.seed_text:
@@ -404,6 +499,7 @@ class TrainingViewState:
             self.population_results = {}
         prefs = load_user_settings()
         self.graph_max_generations = prefs.graph_max_generations
+        self.favorite_presets = prefs.favorite_presets
         set_family_palette(prefs.family_palette)
 
 
@@ -582,17 +678,18 @@ def _mode_track_rect(layout: Layout) -> pygame.Rect:
     return pygame.Rect(panel.x + 16, panel.y + 148, panel.width - 32, 36)
 
 
-def _mode_rects(layout: Layout) -> dict[Scenario, pygame.Rect]:
+def _mode_rects(layout: Layout) -> dict[Scenario | str, pygame.Rect]:
     track = _mode_track_rect(layout)
     pad = 3
     inner_w = track.width - pad * 2
-    count = len(Scenario)
+    modes: tuple[Scenario | str, ...] = (*Scenario, "manual")
+    count = len(modes)
     item_w = inner_w // count
-    rects: dict[Scenario, pygame.Rect] = {}
-    for index, scenario in enumerate(Scenario):
+    rects: dict[Scenario | str, pygame.Rect] = {}
+    for index, mode in enumerate(modes):
         x = track.x + pad + index * item_w
         w = (track.right - pad - x) if index == count - 1 else item_w
-        rects[scenario] = pygame.Rect(x, track.y + pad, w, track.height - pad * 2)
+        rects[mode] = pygame.Rect(x, track.y + pad, w, track.height - pad * 2)
     return rects
 
 
@@ -627,11 +724,12 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
             return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), *(f"theme_{name}" for name in family_palette_names()), "graph_max_generations", "fuel_close"))
         if training_state.settings_section == "Presets":
             return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), "preset_name", "preset_save", *(f"preset_load_{index}" for index in range(training_state.preset_scroll, min(len(training_state.saved_presets), training_state.preset_scroll + 5))), "fuel_close"))
-        extra = ("evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation") if training_state.settings_section == "Evolution" else ()
+        extra = ("evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation", "spawn_jitter_deg") if training_state.settings_section == "Evolution" else ()
         return tuple(("training", key) for key in (*("section_" + name for name in SETTINGS_SECTIONS), *SETTINGS_SECTIONS[training_state.settings_section], *extra, "fuel_close"))
     items = [("nav", key) for key, _ in NAV_ITEMS]
     if page == "course":
         items.extend(("scenario", scenario.value) for scenario in Scenario)
+        items.append(("scenario", "manual"))
         items.extend(("playback", key) for key in ("pause", "step"))
         items.append(("restart", "restart"))
         items.extend(("playback", key) for key in ("slower", "speed", "faster"))
@@ -649,6 +747,7 @@ def _focus_items(page: str, training_state: TrainingViewState | None = None) -> 
                     "generations",
                     "start",
                     "fuel_settings",
+                    "quick_preset",
                 )
             )
         if training_state.best_episode is not None:
@@ -692,6 +791,8 @@ def _training_rects(layout: Layout) -> dict[str, pygame.Rect]:
     seg_track = pygame.Rect(seg_x, y2, seg_w, h)
     pad = 2
     half_w = (seg_w - pad * 2) // 2
+    preset_x = left + 862
+    preset_w = min(220, max(136, content.right - 28 - preset_x))
     return {
         "seed": pygame.Rect(left, y1, 128, h),
         "seed_random": pygame.Rect(left + 132, y1, ICON_BTN_SIZE, h),
@@ -703,6 +804,7 @@ def _training_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "stop": pygame.Rect(left + 592, y1, 96, h),
         "replay": pygame.Rect(left + 696, y1, 116, h),
         "fuel_settings": pygame.Rect(left + 820, y1, ICON_BTN_SIZE, h),
+        "quick_preset": pygame.Rect(preset_x, y1, preset_w, h),
         "extension": pygame.Rect(left + 54, y2, 64, h),
         "extend": pygame.Rect(left + 124, y2, 112, h),
         "god_mode": pygame.Rect(left + 260, y2, 112, h),
@@ -898,6 +1000,141 @@ def _handle_seed_overlay_event(event, layout, state):
     return False
 
 
+def _is_favorite_preset(state: TrainingViewState, name: str) -> bool:
+    target = name.strip().casefold()
+    return bool(target) and any(item.casefold() == target for item in state.favorite_presets)
+
+
+def _toggle_favorite_preset(state: TrainingViewState, name: str) -> None:
+    current = UserSettings(
+        family_palette=active_family_palette(),
+        graph_max_generations=state.graph_max_generations,
+        favorite_presets=state.favorite_presets,
+    )
+    updated = toggle_favorite_preset(current, name)
+    state.favorite_presets = updated.favorite_presets
+    try:
+        save_user_settings(updated)
+    except OSError:
+        pass
+
+
+def _preset_star_rect(row_rect: pygame.Rect) -> pygame.Rect:
+    return pygame.Rect(row_rect.right - 28, row_rect.centery - 13, 26, 26)
+
+
+def _draw_preset_star(surface: pygame.Surface, star_rect: pygame.Rect, fonts, favorited: bool, hovered: bool) -> None:
+    if hovered:
+        pygame.draw.rect(surface, RAISED, star_rect, border_radius=RADIUS_BADGE)
+    glyph = "★" if favorited else "☆"
+    color = AMBER if favorited else (SECONDARY if hovered else MUTED)
+    _center_text(surface, glyph, star_rect, fonts["body"], color)
+
+
+def _quick_preset_items(state: TrainingViewState) -> list[tuple[str, RunPreset]]:
+    items: list[tuple[str, RunPreset]] = [("Saved", preset) for preset in state.saved_presets]
+    items.extend(("Built-in", preset) for preset in builtin_presets())
+    items.sort(key=lambda item: (0 if _is_favorite_preset(state, item[1].name) else 1))
+    return items
+
+
+def _preset_dropdown_rows(layout: Layout, state: TrainingViewState) -> list[tuple[int, pygame.Rect]]:
+    items = _quick_preset_items(state)
+    visible = 10
+    state.preset_dropdown_scroll = max(0, min(state.preset_dropdown_scroll, max(0, len(items) - visible)))
+    anchor = _training_rects(layout)["quick_preset"]
+    width = 376
+    drop_x = min(anchor.x, layout.content_rect.right - 20 - width)
+    return [
+        (index, pygame.Rect(drop_x + 4, anchor.bottom + 8 + row * 32, width - 8, 30))
+        for row, index in enumerate(range(state.preset_dropdown_scroll, min(len(items), state.preset_dropdown_scroll + visible)))
+    ]
+
+
+def _draw_preset_dropdown(surface, layout, fonts, mouse, state: TrainingViewState) -> None:
+    if not state.preset_dropdown_open:
+        return
+    items = _quick_preset_items(state)
+    rows = _preset_dropdown_rows(layout, state)
+    if not rows:
+        return
+    anchor = _training_rects(layout)["quick_preset"]
+    width = 376
+    drop_x = min(anchor.x, layout.content_rect.right - 20 - width)
+    container = pygame.Rect(drop_x, anchor.bottom + 4, width, len(rows) * 32 + 12)
+    _panel(surface, container, fill=SURFACE, radius=RADIUS_CARD, border=EDGE_LIGHT)
+    brain_short = {"linear": "Lin", "mlp": "MLP", "recurrent": "Rec"}
+    for index, rect in rows:
+        kind, preset = items[index]
+        star_rect = _preset_star_rect(rect)
+        star_hover = star_rect.collidepoint(mouse)
+        hovering = rect.collidepoint(mouse) or state.preset_dropdown_cursor == index
+        is_active = state.active_preset_name == preset.name
+        is_fav = _is_favorite_preset(state, preset.name)
+        if hovering:
+            pygame.draw.rect(surface, HOVER, rect, border_radius=RADIUS_BADGE)
+        elif is_active:
+            pygame.draw.rect(surface, RAISED, rect, border_radius=RADIUS_BADGE)
+        tag = f"{brain_short.get(preset.brain_type, preset.brain_type)} · P{preset.population_size}"
+        if preset.spawn_jitter_deg > 0:
+            tag += f" · ±{preset.spawn_jitter_deg:g}°"
+        tag_w = fonts["number_sm"].size(tag)[0]
+        tag_x = star_rect.x - tag_w - 8
+        prefix = "• " if kind == "Saved" else ""
+        name_max_w = max(80, tag_x - (rect.x + 10) - 8)
+        _text(
+            surface,
+            _fitted_text(prefix + preset.name, fonts["small"], name_max_w),
+            (rect.x + 10, rect.centery - fonts["small"].get_height() // 2),
+            fonts["small"],
+            AMBER if is_active else (TEXT if hovering else SECONDARY),
+        )
+        _text(
+            surface,
+            tag,
+            (tag_x, rect.centery - fonts["number_sm"].get_height() // 2),
+            fonts["number_sm"],
+            MUTED,
+        )
+        _draw_preset_star(surface, star_rect, fonts, is_fav, star_hover)
+    if len(items) > 10:
+        draw_scrollbar(surface, pygame.Rect(container.right - 6, container.y + 6, 4, container.height - 12), state.preset_dropdown_scroll, 10, len(items))
+
+
+def _handle_preset_dropdown_event(event, layout, state: TrainingViewState) -> bool:
+    if event.type in (pygame.QUIT, pygame.VIDEORESIZE) or not state.preset_dropdown_open:
+        return False
+    items = _quick_preset_items(state)
+    if event.type == pygame.KEYDOWN:
+        if event.key in (pygame.K_DOWN, pygame.K_UP) and items:
+            delta = 1 if event.key == pygame.K_DOWN else -1
+            state.preset_dropdown_cursor = max(0, min(len(items) - 1, state.preset_dropdown_cursor + delta))
+            state.preset_dropdown_scroll = max(0, min(state.preset_dropdown_scroll, state.preset_dropdown_cursor))
+            if state.preset_dropdown_cursor >= state.preset_dropdown_scroll + 10:
+                state.preset_dropdown_scroll = state.preset_dropdown_cursor - 9
+        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and items:
+            _apply_run_preset(state, items[state.preset_dropdown_cursor][1])
+            state.preset_dropdown_open = False
+        elif event.key in (pygame.K_ESCAPE, pygame.K_TAB):
+            state.preset_dropdown_open = False
+        return True
+    if event.type == pygame.MOUSEWHEEL:
+        state.preset_dropdown_scroll = max(0, min(max(0, len(items) - 10), state.preset_dropdown_scroll - event.y))
+        return True
+    if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+        for index, rect in _preset_dropdown_rows(layout, state):
+            if _preset_star_rect(rect).collidepoint(event.pos):
+                _toggle_favorite_preset(state, items[index][1].name)
+                return True
+            if rect.collidepoint(event.pos):
+                _apply_run_preset(state, items[index][1])
+                state.preset_dropdown_open = False
+                return True
+        state.preset_dropdown_open = False
+        return _training_rects(layout)["quick_preset"].collidepoint(event.pos)
+    return False
+
+
 def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
     content = layout.content_rect
     body_y = content.y + _TRAINING_WORKSPACE_Y
@@ -915,8 +1152,25 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
     counter_width = min(196, max(132, map_panel.width // 4))
     next_x = gen_x + btn + 4 + counter_width + 4
     # Playback icon toolbar grouped cleanly: [prev | play | restart | next]  [slower | speed | faster]  [all]
-    tb_y = map_panel.y + 48
+    tb_y = map_panel.y + 46
     tb_x = map_panel.x + 16
+    # Trail filter & diagnostic overlay pill strip
+    strip_y = map_panel.y + 82
+    pill_h = 24
+    fx = map_panel.x + 64
+    filter_widths = (("filter_all", 36), ("filter_parents", 62), ("filter_successes", 74), ("filter_family", 54))
+    filter_rects: dict[str, pygame.Rect] = {}
+    for key, pw in filter_widths:
+        filter_rects[key] = pygame.Rect(fx, strip_y, pw, pill_h)
+        fx += pw + 4
+    # Right-aligned overlay toggles: Zones | Deaths | Corridor
+    overlay_widths = (("overlay_corridor", 68), ("overlay_deaths", 58), ("overlay_zones", 54))
+    ox = map_panel.right - 16
+    overlay_rects: dict[str, pygame.Rect] = {}
+    for key, pw in overlay_widths:
+        ox -= pw
+        overlay_rects[key] = pygame.Rect(ox, strip_y, pw, pill_h)
+        ox -= 4
     return {
         "map": map_panel,
         "roster": roster,
@@ -932,6 +1186,8 @@ def _population_view_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "slower": pygame.Rect(tb_x + (btn + 4) * 4 + 12, tb_y, btn, btn),
         "faster": pygame.Rect(tb_x + (btn + 4) * 5 + 64, tb_y, btn, btn),
         "all_specimens": pygame.Rect(tb_x + (btn + 4) * 6 + 76, tb_y, 96, btn),
+        **filter_rects,
+        **overlay_rects,
         "review_generation": pygame.Rect(roster.right - 120, roster.y + 68, 104, 28),
         "family_bar": pygame.Rect(roster.x + 16, roster.y + 102, roster.width - 32, 12),
         "view": _training_rects(layout)["view"],
@@ -1059,6 +1315,35 @@ def _draw_map_shape(surface, shape, point, scale, color=OBSTACLE):
         pygame.draw.polygon(surface, color, [point(vertex) for vertex in shape_vertices(shape)])
 
 
+def _draw_food_nodes(
+    surface: pygame.Surface,
+    food_nodes,
+    point,
+    scale: float,
+    active_mask: tuple[bool, ...] | None = None,
+) -> None:
+    if not food_nodes:
+        return
+    for idx, node in enumerate(food_nodes):
+        center = point((node.x, node.y))
+        r = max(4, round(node.radius * scale))
+        is_active = True if active_mask is None or idx >= len(active_mask) else active_mask[idx]
+        if is_active:
+            aura_r = r + max(3, round(5 * scale))
+            aura = pygame.Surface((aura_r * 2 + 2, aura_r * 2 + 2), pygame.SRCALPHA)
+            pygame.draw.circle(aura, (*FOOD_COLOR, 42), (aura_r + 1, aura_r + 1), aura_r)
+            surface.blit(aura, (center[0] - aura_r - 1, center[1] - aura_r - 1))
+            _aa_circle(surface, _blend(COURSE, FOOD_COLOR, 0.45), center, r)
+            pygame.draw.circle(surface, FOOD_COLOR, center, r, max(1, round(2 * scale)))
+            core_r = max(2, round(r * 0.48))
+            _aa_circle(surface, FOOD_COLOR, center, core_r)
+            _aa_circle(surface, _blend(FOOD_COLOR, TEXT, 0.55), center, max(1, core_r - 1))
+        else:
+            dim = _blend(COURSE, FOOD_COLOR, 0.30)
+            pygame.draw.circle(surface, dim, center, r, 1)
+            pygame.draw.circle(surface, dim, center, max(1, round(2 * scale)))
+
+
 def _draw_course(
     surface: pygame.Surface,
     episode: Episode,
@@ -1086,6 +1371,8 @@ def _draw_course(
         color = colors[index] if index < len(colors) and colors[index] else OBSTACLE
         _draw_map_shape(surface, obstacle, layout.point, layout.world_scale, color)
 
+    _draw_food_nodes(surface, episode.map_definition.food_nodes, layout.point, layout.world_scale, episode.food_active_mask)
+
     start_point = layout.point(episode.path[0])
     goal_point = layout.point(episode.waypoints[-1] if episode.waypoints else episode.map_definition.waypoints[-1])
     pygame.draw.circle(surface, SECONDARY, start_point, max(4, round(6 * layout.world_scale)), 2)
@@ -1102,7 +1389,14 @@ def _draw_course(
     position = layout.point(episode.position)
     for reading in episode.sensors():
         end = layout.point(reading.result.end)
-        ray_color = GREEN if reading.result.hit_label == GOAL_LABEL else AMBER if reading.result.hit else RAY_MISS
+        if reading.hit_kind == "food" or reading.result.hit_label == FOOD_LABEL:
+            ray_color = FOOD_COLOR
+        elif reading.result.hit_label == GOAL_LABEL:
+            ray_color = GREEN
+        elif reading.result.hit:
+            ray_color = AMBER
+        else:
+            ray_color = RAY_MISS
         if reading.result.hit:
             pygame.draw.line(surface, ray_color, position, end, 2)
             _aa_circle(surface, ray_color, end, max(2, round(3 * layout.world_scale)))
@@ -1139,7 +1433,11 @@ def _draw_course(
     # Goal
     _aa_circle(surface, GREEN, (x + 5, mid_y), 4)
     x += 14
-    _text(surface, "Goal", (x, legend_y), fonts["small"], SECONDARY)
+    x += _text(surface, "Goal", (x, legend_y), fonts["small"], SECONDARY).width + 20
+    if episode.map_definition.food_nodes:
+        _aa_circle(surface, FOOD_COLOR, (x + 5, mid_y), 4)
+        x += 14
+        _text(surface, "Energy", (x, legend_y), fonts["small"], SECONDARY)
 
 
 def _outcome(outcome: Outcome) -> tuple[str, tuple[int, int, int]]:
@@ -1153,7 +1451,7 @@ def _outcome(outcome: Outcome) -> tuple[str, tuple[int, int, int]]:
 def _draw_mode_buttons(
     surface: pygame.Surface,
     layout: Layout,
-    selected: Scenario | None,
+    selected: Scenario | str | None,
     fonts: dict[str, pygame.font.Font],
     mouse: tuple[int, int],
     focus: tuple[str, str] | None,
@@ -1161,16 +1459,18 @@ def _draw_mode_buttons(
     track = _mode_track_rect(layout)
     draw_segmented_track(surface, track, radius=RADIUS_CARD)
     dimmed = selected is None
-    labels = {
+    labels: dict[Scenario | str, tuple[str, str]] = {
         Scenario.SCRIPTED: ("Route", "1"),
-        Scenario.COLLISION: ("Collision", "2"),
-        Scenario.TIMEOUT: ("Timeout", "3"),
+        Scenario.COLLISION: ("Hit", "2"),
+        Scenario.TIMEOUT: ("Wait", "3"),
+        "manual": ("Drive", "4"),
     }
-    for scenario, rect in _mode_rects(layout).items():
-        active = selected is not None and scenario is selected
+    for mode, rect in _mode_rects(layout).items():
+        active = selected is not None and mode == selected
         hovering = rect.collidepoint(mouse)
-        focused = focus == ("scenario", scenario.value)
-        label, shortcut = labels[scenario]
+        mode_key = mode.value if isinstance(mode, Scenario) else mode
+        focused = focus == ("scenario", mode_key)
+        label, shortcut = labels[mode]
         if active:
             pygame.draw.rect(surface, RAISED, rect, border_radius=RADIUS_CONTROL)
             pygame.draw.rect(surface, EDGE_LIGHT, rect, width=1, border_radius=RADIUS_CONTROL)
@@ -1182,11 +1482,11 @@ def _draw_mode_buttons(
         key_ink = AMBER if active else (SECONDARY if hovering else QUIET)
         lbl_img = fonts["small"].render(label, True, text_ink)
         key_img = fonts["micro"].render(shortcut, True, key_ink)
-        key_box_w = key_img.get_width() + 8
-        total_w = lbl_img.get_width() + 6 + key_box_w
+        key_box_w = key_img.get_width() + 6
+        total_w = lbl_img.get_width() + 4 + key_box_w
         sx = rect.centerx - total_w // 2
         surface.blit(lbl_img, (sx, rect.centery - lbl_img.get_height() // 2))
-        key_rect = pygame.Rect(sx + lbl_img.get_width() + 6, rect.centery - 8, key_box_w, 16)
+        key_rect = pygame.Rect(sx + lbl_img.get_width() + 4, rect.centery - 8, key_box_w, 16)
         pygame.draw.rect(surface, BG if active else SURFACE, key_rect, border_radius=RADIUS_BADGE)
         pygame.draw.rect(surface, EDGE_LIGHT if active else EDGE, key_rect, width=1, border_radius=RADIUS_BADGE)
         surface.blit(key_img, key_img.get_rect(center=key_rect.center))
@@ -1320,14 +1620,23 @@ def _draw_inspector(
     right = panel.right - 16
     inner_w = right - left
 
-    is_training_replay = episode.policy is not None
+    is_manual_drive = isinstance(episode.policy, ManualPolicy)
+    is_training_replay = episode.policy is not None and not is_manual_drive
     is_random_baseline = is_training_replay and (
         getattr(episode.policy, "baseline_action_seed", None) is not None
         or type(episode.policy).__name__ == "RandomMovementPolicy"
     )
-    title = ("Random baseline" if is_random_baseline else "Evolved policy") if is_training_replay else "Episode"
+    title = (
+        "Manual Drive"
+        if is_manual_drive
+        else ("Random baseline" if is_random_baseline else "Evolved policy")
+        if is_training_replay
+        else "Episode"
+    )
     subtitle = (
-        f"Generation {episode.policy_generation} · Seed {episode.policy_seed}"
+        "Interactive physics sandbox"
+        if is_manual_drive
+        else f"Generation {episode.policy_generation} · Seed {episode.policy_seed}"
         if is_training_replay
         else episode.scenario.value.replace("_", " ").title()
     )
@@ -1351,10 +1660,17 @@ def _draw_inspector(
     pygame.draw.line(surface, EDGE, (left, y), (right, y), 1)
     y += 10
     _text(surface, "Scenario", (left, y), fonts["section"])
-    _draw_mode_buttons(surface, layout, None if is_training_replay else episode.scenario, fonts, mouse, focus)
+    selected_mode: Scenario | str | None = "manual" if is_manual_drive else (None if is_training_replay else episode.scenario)
+    _draw_mode_buttons(surface, layout, selected_mode, fonts, mouse, focus)
 
     y = _mode_track_rect(layout).bottom + 8
-    if is_random_baseline:
+    note1_color = TEXT
+    if is_manual_drive:
+        note1 = "WASD / Arrows to steer & throttle · R to restart"
+        note1_color = AMBER
+        note2 = f"Speed {episode.current_speed:.0f} px/s · Food collected {episode.food_collected_count}"
+        note2_color = FOOD_COLOR if episode.food_collected_count > 0 else SECONDARY
+    elif is_random_baseline:
         note1 = "Random actions; rays do not steer movement."
         note2 = "Score is route progress, not training fitness."
         note2_color = SECONDARY
@@ -1378,7 +1694,7 @@ def _draw_inspector(
         note1 = "Stationary demo waits until its step limit."
         note2 = "Score stays at zero; it is not training fitness."
         note2_color = SECONDARY
-    _text(surface, note1, (left, y), fonts["small"], TEXT, max_width=inner_w)
+    _text(surface, note1, (left, y), fonts["small"], note1_color, max_width=inner_w)
     y += 17
     _text(surface, note2, (left, y), fonts["small"], note2_color, max_width=inner_w)
 
@@ -1425,8 +1741,15 @@ def _draw_inspector(
         _text(surface, f"R{index + 1:02d}", (x, ry), fonts["number_sm"], MUTED)
         if reading.result.hit:
             value = f"{reading.result.distance:4.0f} px"
-            state_lbl = "hit"
-            state_color = AMBER
+            if reading.hit_kind == "food" or reading.result.hit_label == FOOD_LABEL:
+                state_lbl = "food"
+                state_color = FOOD_COLOR
+            elif reading.result.hit_label == GOAL_LABEL:
+                state_lbl = "goal"
+                state_color = GREEN
+            else:
+                state_lbl = "hit"
+                state_color = AMBER
         else:
             value = "—"
             state_lbl = "clear"
@@ -1709,6 +2032,7 @@ def _start_training(state: TrainingViewState) -> None:
             brain_type=state.brain_type,
             geodesic_shaping=state.geodesic_shaping,
             adaptive_mutation=state.adaptive_mutation,
+            spawn_jitter_deg=state.spawn_jitter_deg,
         )
     )
     state.run.set_god_mode(state.god_mode)
@@ -1789,7 +2113,13 @@ def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
                 _chart_surface_cache.clear()
                 state.family_history._cache_key = None
                 try:
-                    save_user_settings(UserSettings(family_palette=active_family_palette(), graph_max_generations=value))
+                    save_user_settings(
+                        UserSettings(
+                            family_palette=active_family_palette(),
+                            graph_max_generations=value,
+                            favorite_presets=state.favorite_presets,
+                        )
+                    )
                 except OSError:
                     pass
             elif field == "population":
@@ -1849,6 +2179,86 @@ def _begin_training_field(state: TrainingViewState, field: str) -> None:
     pygame.key.start_text_input()
 
 
+def _live_numeric(state: TrainingViewState, key: str, default: float) -> float:
+    if state.editing_field == key and state.field_text.strip():
+        try:
+            val = float(state.field_text)
+            if isfinite(val) and val >= 0.0:
+                return val
+        except ValueError:
+            pass
+    return float(default)
+
+
+def _draw_derived_settings_readout(surface, rect: pygame.Rect, fonts, state: TrainingViewState) -> None:
+    pygame.draw.rect(surface, BG, rect, border_radius=RADIUS_CONTROL)
+    pygame.draw.rect(surface, EDGE, rect, width=1, border_radius=RADIUS_CONTROL)
+    max_w = rect.width - 24
+    line1_y = rect.y + 8
+    line2_y = rect.y + 28
+    section = state.settings_section
+    if section == "Evolution":
+        pop = max(1, int(round(_live_numeric(state, "population", state.population_size))))
+        kill_pct = max(0.0, min(100.0, _live_numeric(state, "kill_percentage", state.kill_percentage)))
+        protect = max(0, int(round(_live_numeric(state, "protect_top", state.protect_top))))
+        steps = max(1, int(round(_live_numeric(state, "step_limit", state.step_limit))))
+        purge = min(max(0, pop - 1), round(pop * kill_pct / 100.0))
+        survivors = max(1, pop - purge)
+        elites = min(protect, survivors)
+        weighted = max(0, survivors - elites)
+        trials = 3 if state.spawn_jitter_deg > 0 else 1
+        dur_s = steps * FIXED_STEP
+        max_dist = steps * AGENT_SPEED * FIXED_STEP
+        line1 = f"Selection: {survivors} survivors ({elites} elite + {weighted} weighted) · {trials}× trials ({pop * trials} ep/gen)"
+        line2 = f"Episode horizon: {dur_s:.1f} s ({steps} steps) · Max travel {max_dist:.0f} px @ {AGENT_SPEED:g} px/s"
+    elif section == "Fuel":
+        fc = state.fuel_config
+        start = _live_numeric(state, "start_amount", fc.start_amount)
+        move_cost = _live_numeric(state, "movement_cost", fc.movement_cost)
+        rech_mult = _live_numeric(state, "recharge_multiplier", fc.recharge_multiplier)
+        charge_rng = max(0.1, _live_numeric(state, "charge_range", fc.charge_range))
+        basal = fc.basal_cost_per_second
+        drag_exp = fc.speed_drag_exponent
+
+        def _range_label(speed: float) -> str:
+            drag = 1.0 if drag_exp == 0.0 else (0.55 + 0.85 * ((speed / AGENT_SPEED) ** drag_exp))
+            burn_s = speed * move_cost * drag + basal
+            if burn_s <= 1e-9:
+                return "∞ px"
+            return f"{start / burn_s * speed:.0f} px"
+
+        cruise_lbl = _range_label(90.0)
+        sprint_lbl = _range_label(AGENT_SPEED)
+        max_charge = MAX_CHARGE_PER_SECOND * rech_mult
+        skim_src = "obstacles + walls" if fc.recharge_at_walls else "obstacles only"
+        line1 = f"Unassisted range: Cruise (90 px/s) {cruise_lbl} · Sprint ({AGENT_SPEED:g} px/s) {sprint_lbl}"
+        line2 = f"Max skim recharge: +{max_charge:.1f} fuel/s within {charge_rng:g} px ({skim_src}) · Basal {basal:g}/s"
+    else:
+        sc = state.sensor_config
+        ray_len = max(1.0, _live_numeric(state, "ray_length", sc.ray_length))
+        min_r = max(1, int(round(_live_numeric(state, "min_rays", sc.min_rays))))
+        max_r = max(min_r, int(round(_live_numeric(state, "max_rays", sc.max_rays))))
+        cost_r = _live_numeric(state, "fuel_per_ray_second", sc.fuel_per_ray_second)
+        jitter_pct = max(0.0, min(80.0, _live_numeric(state, "ray_length_jitter_pct", sc.ray_length_jitter_pct)))
+        dur_s = max(1, state.step_limit) * FIXED_STEP
+        min_drain = min_r * cost_r
+        max_drain = max_r * cost_r
+        min_ep = min_drain * dur_s
+        max_ep = max_drain * dur_s
+        cap = max(1e-6, state.fuel_config.capacity)
+        if sc.randomize_ray_lengths:
+            frac = jitter_pct / 100.0
+            lo_len = max(12.0, ray_len * (1.0 - frac))
+            hi_len = max(lo_len, ray_len * (1.0 + frac))
+            line1 = f"Idle drain: {min_drain:.2f}–{max_drain:.2f} fuel/s ({min_r}–{max_r} rays) · Length: {lo_len:.0f}–{hi_len:.0f} px"
+        else:
+            line1 = f"Idle detector drain: {min_drain:.2f}–{max_drain:.2f} fuel/s ({min_r}–{max_r} rays @ {cost_r:g}/s)"
+        line2 = f"Episode sensor cost ({dur_s:.1f} s): {min_ep:.1f}–{max_ep:.1f} fuel ({min_ep / cap:.0%}–{max_ep / cap:.0%} of tank)"
+
+    _text(surface, _fitted_text(line1, fonts["number_sm"], max_w), (rect.x + 12, line1_y), fonts["number_sm"], AMBER)
+    _text(surface, _fitted_text(line2, fonts["small"], max_w), (rect.x + 12, line2_y), fonts["small"], SECONDARY)
+
+
 def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
     surface.blit(_get_scrim(surface.get_size(), 185), (0, 0))
     rects = _fuel_settings_rects(layout, state)
@@ -1875,7 +2285,7 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
             draw_icon_fn=_draw_icon,
         )
 
-    pygame.draw.line(surface, EDGE, (panel.x + 24, panel.y + 126), (panel.right - 24, panel.y + 126), 1)
+    pygame.draw.line(surface, EDGE, (panel.x + 24, panel.y + 124), (panel.right - 24, panel.y + 124), 1)
     if state.settings_section == "Themes":
         _draw_theme_settings(surface, layout, fonts, mouse, focus, state)
         _draw_control_button(surface, rects["fuel_close"], "Done", fonts, mouse, focus, "fuel_close", primary=True)
@@ -1884,12 +2294,17 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
         _draw_run_presets(surface, layout, fonts, mouse, focus, state)
         _draw_control_button(surface, rects["fuel_close"], "Done", fonts, mouse, focus, "fuel_close", primary=True)
         return
+    help_dy = 17 if state.settings_section == "Evolution" else 20
     for key, (label, help_text) in SETTINGS_SECTIONS[state.settings_section].items():
         rect = rects[key]
-        _text(surface, label, (panel.x + 24, rect.y), fonts["body"])
-        _text(surface, _fitted_text(help_text, fonts["small"], rect.x - panel.x - 40), (panel.x + 24, rect.y + 20), fonts["small"], MUTED)
+        _text(surface, label, (panel.x + 24, rect.y - 1), fonts["body"])
+        _text(surface, _fitted_text(help_text, fonts["small"], rect.x - panel.x - 40), (panel.x + 24, rect.y + help_dy), fonts["small"], MUTED)
         if key == "recharge_at_walls":
             enabled = state.fuel_config.recharge_at_walls
+            _draw_control_button(surface, rect, "On" if enabled else "Off", fonts, mouse, focus, key, active=enabled)
+            continue
+        if key == "randomize_ray_lengths":
+            enabled = state.sensor_config.randomize_ray_lengths
             _draw_control_button(surface, rect, "On" if enabled else "Off", fonts, mouse, focus, key, active=enabled)
             continue
         editing = state.editing_field == key
@@ -1913,6 +2328,7 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
         )
     if state.settings_section == "Evolution":
         brain_labels = {"linear": "Linear", "mlp": "MLP (8)", "recurrent": "Recurrent (6)"}
+        jitter_label = "Off (0°)" if state.spawn_jitter_deg <= 0 else f"±{state.spawn_jitter_deg:g}° (3×)"
         extra_rows = (
             ("evaluation_backend", "Evaluation backend", "GPU uses OpenCL when available; otherwise falls back to CPU",
              state.evaluation_backend.upper(), state.evaluation_backend == "gpu"),
@@ -1922,22 +2338,29 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
              "On" if state.geodesic_shaping else "Off", state.geodesic_shaping),
             ("adaptive_mutation", "Adaptive mutation", "Boosts mutation + immigrants when stagnant; anneals on wins",
              "On" if state.adaptive_mutation else "Off", state.adaptive_mutation),
+            ("spawn_jitter_deg", "Spawn jitter (°)", "Evaluates 3 heading offsets (0°, ±θ) to prevent open-loop memorization",
+             jitter_label, state.spawn_jitter_deg > 0),
         )
         for key, label, help_text, btn_label, is_active in extra_rows:
             rect = rects[key]
-            _text(surface, label, (panel.x + 24, rect.y), fonts["body"])
-            _text(surface, _fitted_text(help_text, fonts["small"], rect.x - panel.x - 40), (panel.x + 24, rect.y + 19), fonts["small"], MUTED)
+            _text(surface, label, (panel.x + 24, rect.y - 1), fonts["body"])
+            _text(surface, _fitted_text(help_text, fonts["small"], rect.x - panel.x - 40), (panel.x + 24, rect.y + 17), fonts["small"], MUTED)
             _draw_control_button(surface, rect, btn_label, fonts, mouse, focus, key, active=is_active)
-    pygame.draw.line(surface, EDGE, (panel.x + 24, panel.bottom - 72), (panel.right - 24, panel.bottom - 72), 1)
+    if "derived_readout" in rects:
+        _draw_derived_settings_readout(surface, rects["derived_readout"], fonts, state)
+    pygame.draw.line(surface, EDGE, (panel.x + 24, panel.bottom - 68), (panel.right - 24, panel.bottom - 68), 1)
     if state.fuel_input_error:
-        _text(surface, _fitted_text(state.fuel_input_error, fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], CORAL)
+        _text(surface, _fitted_text(state.fuel_input_error, fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 42), fonts["small"], CORAL)
     else:
         hint = (
-            "Detector counts and angles evolve; ray length is a run setting" if state.settings_section == "Detectors"
+            "Detector counts, angles, and per-ray lengths evolve"
+            if (state.settings_section == "Detectors" and state.sensor_config.randomize_ray_lengths)
+            else "Detector counts and angles evolve; enable randomization for per-ray lengths"
+            if state.settings_section == "Detectors"
             else "Protection is based on fitness; parent selection stays weighted-random" if state.settings_section == "Evolution"
             else "Lowering capacity also caps starting fuel"
         )
-        _text(surface, _fitted_text(hint, fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], MUTED)
+        _text(surface, _fitted_text(hint, fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 42), fonts["small"], MUTED)
     _draw_control_button(surface, rects["fuel_close"], "Done", fonts, mouse, focus, "fuel_close", primary=True)
 
 
@@ -1962,10 +2385,12 @@ def _save_run_preset(state):
             brain_type=state.brain_type,
             geodesic_shaping=state.geodesic_shaping,
             adaptive_mutation=state.adaptive_mutation,
+            spawn_jitter_deg=state.spawn_jitter_deg,
             saved_at=date.today().isoformat(),
         )
         save_preset(preset)
         _reload_run_presets(state)
+        state.active_preset_name = state.preset_name.strip()
         state.preset_message = f"Saved {state.preset_name.strip()}"
     except (OSError, ValueError) as error:
         state.preset_message = f"Could not save preset: {error}"
@@ -1976,7 +2401,7 @@ def _save_run_preset(state):
 def _apply_run_preset(state, preset):
     if _training_active(state):
         return
-    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "protect_top", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation"):
+    for name in ("population_size", "generation_limit", "step_limit", "kill_percentage", "protect_top", "mutation_percentage", "fuel_config", "sensor_config", "evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation", "spawn_jitter_deg"):
         setattr(state, name, getattr(preset, name))
     state.seed_mode = "random" if preset.seed_mode == "random" else "manual"
     state.seed = random_seed() if state.seed_mode == "random" else preset.seed
@@ -1984,17 +2409,27 @@ def _apply_run_preset(state, preset):
     state.seed_used = False
     state.seed_label = "Random each run" if state.seed_mode == "random" else f"Preset: {preset.name}"
     state.preset_name = preset.name
+    state.active_preset_name = preset.name
     state.preset_message = f"Loaded {preset.name}"
 
 
+def _ordered_saved_presets(state: TrainingViewState) -> list[RunPreset]:
+    return sorted(state.saved_presets, key=lambda preset: (0 if _is_favorite_preset(state, preset.name) else 1))
+
+
+def _ordered_builtin_presets(state: TrainingViewState) -> list[RunPreset]:
+    return sorted(builtin_presets(), key=lambda preset: (0 if _is_favorite_preset(state, preset.name) else 1))
+
+
 def _load_run_preset(state, index):
-    if not 0 <= index < len(state.saved_presets):
+    ordered = _ordered_saved_presets(state)
+    if not 0 <= index < len(ordered):
         return
-    _apply_run_preset(state, state.saved_presets[index])
+    _apply_run_preset(state, ordered[index])
 
 
 def _load_builtin_preset(state, index):
-    built_ins = builtin_presets()
+    built_ins = _ordered_builtin_presets(state)
     if not 0 <= index < len(built_ins):
         return
     _apply_run_preset(state, built_ins[index])
@@ -2012,7 +2447,7 @@ def _run_preset_rows(layout, state):
 
 
 def _builtin_preset_rows(layout, state):
-    built_ins = builtin_presets()
+    built_ins = _ordered_builtin_presets(state)
     visible_count = 4
     state.builtin_preset_scroll = max(0, min(state.builtin_preset_scroll, max(0, len(built_ins) - visible_count)))
     area = _fuel_settings_rects(layout, state)["builtin_preset_list"]
@@ -2055,11 +2490,19 @@ def _handle_run_preset_event(event, layout, state):
     if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
         state.editing_preset_name = False
         pygame.key.stop_text_input()
+        saved_ordered = _ordered_saved_presets(state)
         for index, rect in _run_preset_rows(layout, state):
+            if _preset_star_rect(rect).collidepoint(event.pos):
+                _toggle_favorite_preset(state, saved_ordered[index].name)
+                return True
             if rect.collidepoint(event.pos):
                 _load_run_preset(state, index)
                 return True
+        builtin_ordered = _ordered_builtin_presets(state)
         for index, rect in _builtin_preset_rows(layout, state):
+            if _preset_star_rect(rect).collidepoint(event.pos):
+                _toggle_favorite_preset(state, builtin_ordered[index].name)
+                return True
             if rect.collidepoint(event.pos):
                 _load_builtin_preset(state, index)
                 return True
@@ -2090,13 +2533,16 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
     header_rect = pygame.Rect(area.x + 1, area.y + 1, area.width - 2, 27)
     pygame.draw.rect(surface, RAISED, header_rect, border_top_left_radius=RADIUS_CARD - 1, border_top_right_radius=RADIUS_CARD - 1)
     pygame.draw.line(surface, EDGE, (area.x + 1, area.y + 28), (area.right - 1, area.y + 28), 1)
-    date_col_x = area.right - 226
-    action_col_x = area.right - 96
+    date_col_x = area.right - 252
+    action_col_x = area.right - 118
     _text(surface, "Saved presets", (area.x + 16, area.y + 6), fonts["micro"], MUTED)
     _text(surface, "Saved", (date_col_x, area.y + 6), fonts["micro"], MUTED)
     _text(surface, "Action", (action_col_x, area.y + 6), fonts["micro"], MUTED)
+    saved_ordered = _ordered_saved_presets(state)
     for index, rect in _run_preset_rows(layout, state):
-        preset = state.saved_presets[index]
+        preset = saved_ordered[index]
+        star_rect = _preset_star_rect(rect)
+        star_hover = star_rect.collidepoint(mouse)
         hovered = rect.collidepoint(mouse) or focus == ("training", f"preset_load_{index}")
         if hovered:
             pygame.draw.rect(surface, HOVER, rect, border_radius=RADIUS_CONTROL)
@@ -2104,9 +2550,10 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
         _text(surface, _fitted_text(preset.name, fonts["body"], name_max_w), (rect.x + 10, rect.y + 6), fonts["body"], TEXT)
         saved_label = preset.saved_at or "—"
         _text(surface, _fitted_text(saved_label, fonts["number_sm"], action_col_x - date_col_x - 12), (date_col_x, rect.y + 8), fonts["number_sm"], SECONDARY)
-        _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if hovered else SECONDARY)
-    draw_scrollbar(surface, pygame.Rect(area.right - 7, area.y + 32, 4, area.height - 38), state.preset_scroll, 3, len(state.saved_presets))
-    if not state.saved_presets:
+        _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if (hovered and not star_hover) else SECONDARY)
+        _draw_preset_star(surface, star_rect, fonts, _is_favorite_preset(state, preset.name), star_hover)
+    draw_scrollbar(surface, pygame.Rect(area.right - 7, area.y + 32, 4, area.height - 38), state.preset_scroll, 3, len(saved_ordered))
+    if not saved_ordered:
         empty_area = pygame.Rect(area.x, area.y + 28, area.width, area.height - 28)
         _center_text(surface, "No saved presets yet — save current settings above", empty_area, fonts["small"], MUTED)
 
@@ -2117,8 +2564,8 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
     b_header = pygame.Rect(b_area.x + 1, b_area.y + 1, b_area.width - 2, 27)
     pygame.draw.rect(surface, RAISED, b_header, border_top_left_radius=RADIUS_CARD - 1, border_top_right_radius=RADIUS_CARD - 1)
     pygame.draw.line(surface, EDGE, (b_area.x + 1, b_area.y + 28), (b_area.right - 1, b_area.y + 28), 1)
-    built_ins = builtin_presets()
-    profile_col_x = b_area.right - 266
+    built_ins = _ordered_builtin_presets(state)
+    profile_col_x = b_area.right - 292
     _text(surface, f"Built-in presets ({len(built_ins)})", (b_area.x + 16, b_area.y + 6), fonts["micro"], AMBER)
     _text(surface, "Profile", (profile_col_x, b_area.y + 6), fonts["micro"], MUTED)
     _text(surface, "Action", (action_col_x, b_area.y + 6), fonts["micro"], MUTED)
@@ -2126,6 +2573,8 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
     hovered_builtin_desc = ""
     for index, rect in _builtin_preset_rows(layout, state):
         preset = built_ins[index]
+        star_rect = _preset_star_rect(rect)
+        star_hover = star_rect.collidepoint(mouse)
         hovered = rect.collidepoint(mouse)
         if hovered:
             pygame.draw.rect(surface, HOVER, rect, border_radius=RADIUS_CONTROL)
@@ -2135,11 +2584,12 @@ def _draw_run_presets(surface, layout, fonts, mouse, focus, state):
         _text(surface, _fitted_text(preset.name, fonts["body"], name_max_w), (rect.x + 10, rect.y + 6), fonts["body"], TEXT)
         profile = f"{brain_short.get(preset.brain_type, preset.brain_type)} · P{preset.population_size} · G{preset.generation_limit} · {preset.evaluation_backend.upper()}"
         _text(surface, _fitted_text(profile, fonts["number_sm"], action_col_x - profile_col_x - 12), (profile_col_x, rect.y + 8), fonts["number_sm"], SECONDARY)
-        _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if hovered else SECONDARY)
+        _text(surface, "Load", (action_col_x, rect.y + 7), fonts["small"], AMBER if (hovered and not star_hover) else SECONDARY)
+        _draw_preset_star(surface, star_rect, fonts, _is_favorite_preset(state, preset.name), star_hover)
     draw_scrollbar(surface, pygame.Rect(b_area.right - 7, b_area.y + 32, 4, b_area.height - 38), state.builtin_preset_scroll, 4, len(built_ins))
 
     pygame.draw.line(surface, EDGE, (panel.x + 24, panel.bottom - 72), (panel.right - 24, panel.bottom - 72), 1)
-    status_text = hovered_builtin_desc or state.preset_message or "Hover a built-in preset to inspect · click to load · scroll lists for more"
+    status_text = hovered_builtin_desc or state.preset_message or "Hover a built-in preset to inspect · click to load · star to pin favorites"
     status_color = TEXT if hovered_builtin_desc else SECONDARY
     _text(surface, _fitted_text(status_text, fonts["small"], panel.width - 170), (panel.x + 24, panel.bottom - 44), fonts["small"], status_color)
 
@@ -2271,6 +2721,9 @@ def _draw_control_button(
 
 _population_trail_cache = {}
 _population_map_bg_cache = {}
+_corridor_overlay_cache = {}
+_zones_overlay_cache = {}
+_deaths_overlay_cache = {}
 _focused_rays_cache = {}
 _gen_meta_cache: dict[int, tuple[tuple, int, dict[str, int]]] = {}
 _FULL_TRACE_WINDOW = 20
@@ -2338,11 +2791,152 @@ def _summary_for_generation(state: TrainingViewState, generation: int):
     return next((item for item in summaries if item.generation == generation), None)
 
 
-def _draw_population_trails(surface, rect, population, selected, step, ox, oy, scale):
+def _get_corridor_overlay(definition: MapDefinition, rect_size: tuple[int, int], lox: int, loy: int, scale: float) -> pygame.Surface:
+    key = (id(definition), rect_size)
+    cached = _corridor_overlay_cache.get(key)
+    if cached is not None and cached[0] == definition:
+        return cached[1]
+    if len(_corridor_overlay_cache) > 4:
+        _corridor_overlay_cache.clear()
+    surf = pygame.Surface(rect_size, pygame.SRCALPHA)
+    dist, cols, rows, cell_size, start_dist = geodesic_field(definition)
+    if cols > 0 and rows > 0 and start_dist > 1e-6:
+        grid = pygame.Surface((cols, rows), pygame.SRCALPHA)
+        norm = max(start_dist, 1.0)
+        for r in range(rows):
+            base = r * cols
+            for c in range(cols):
+                d = dist[base + c]
+                if d >= 1e8:
+                    continue
+                p = max(0.0, min(1.0, 1.0 - d / norm))
+                if p < 0.5:
+                    t = p * 2.0
+                    red = round(42 + (46 - 42) * t)
+                    grn = round(84 + (168 - 84) * t)
+                    blu = round(148 + (152 - 148) * t)
+                    alp = round(50 + 18 * t)
+                else:
+                    t = (p - 0.5) * 2.0
+                    red = round(46 + (120 - 46) * t)
+                    grn = round(168 + (226 - 168) * t)
+                    blu = round(152 + (116 - 152) * t)
+                    alp = round(68 + 24 * t)
+                grid.set_at((c, r), (red, grn, blu, alp))
+        bounds = definition.course.bounds
+        dest = pygame.Rect(
+            round(lox + bounds.left * scale),
+            round(loy + bounds.top * scale),
+            max(1, round(bounds.width * scale)),
+            max(1, round(bounds.height * scale)),
+        )
+        scaled = pygame.transform.smoothscale(grid, dest.size)
+        surf.blit(scaled, dest.topleft)
+    _corridor_overlay_cache[key] = (definition, surf)
+    return surf
+
+
+def _get_zones_overlay(definition: MapDefinition, fuel_config: FuelConfig, rect_size: tuple[int, int], lox: int, loy: int, scale: float) -> pygame.Surface:
+    key = (id(definition), rect_size, fuel_config.charge_range, fuel_config.recharge_at_walls, fuel_config.recharge_multiplier)
+    cached = _zones_overlay_cache.get(key)
+    if cached is not None and cached[0] == definition:
+        return cached[1]
+    if len(_zones_overlay_cache) > 4:
+        _zones_overlay_cache.clear()
+    surf = pygame.Surface(rect_size, pygame.SRCALPHA)
+    bounds = definition.course.bounds
+    if fuel_config.recharge_multiplier > 0.0 and fuel_config.charge_range > 0.0:
+        step_px = 10.0
+        cols = max(1, int(ceil(bounds.width / step_px)))
+        rows = max(1, int(ceil(bounds.height / step_px)))
+        grid = pygame.Surface((cols, rows), pygame.SRCALPHA)
+        obstacles = definition.course.obstacles
+        charge_range = fuel_config.charge_range
+        at_walls = fuel_config.recharge_at_walls
+        for r in range(rows):
+            py = bounds.top + (r + 0.5) * step_px
+            for c in range(cols):
+                px = bounds.left + (c + 0.5) * step_px
+                gap = min((shape_clearance((px, py), obs) - AGENT_RADIUS for _, obs in obstacles), default=float("inf"))
+                if at_walls:
+                    wall_gap = min(px - bounds.left, bounds.right - px, py - bounds.top, bounds.bottom - py) - AGENT_RADIUS
+                    gap = min(gap, wall_gap)
+                if 0.0 < gap < charge_range:
+                    intensity = 1.0 - gap / charge_range
+                    alpha = max(12, min(78, round(16 + 62 * intensity)))
+                    grid.set_at((c, r), (64, 198, 146, alpha))
+        dest = pygame.Rect(
+            round(lox + bounds.left * scale),
+            round(loy + bounds.top * scale),
+            max(1, round(bounds.width * scale)),
+            max(1, round(bounds.height * scale)),
+        )
+        surf.blit(pygame.transform.smoothscale(grid, dest.size), dest.topleft)
+    for node in definition.food_nodes:
+        cx = round(lox + node.x * scale)
+        cy = round(loy + node.y * scale)
+        pickup_r = max(5, round((node.radius + AGENT_RADIUS) * scale))
+        pygame.draw.circle(surf, (*FOOD_COLOR, 48), (cx, cy), pickup_r)
+        pygame.draw.circle(surf, (*FOOD_COLOR, 145), (cx, cy), pickup_r, 1)
+    _zones_overlay_cache[key] = (definition, surf)
+    return surf
+
+
+def _get_deaths_overlay(definition: MapDefinition, population: list[EpisodeResult], rect_size: tuple[int, int], lox: int, loy: int, scale: float) -> pygame.Surface:
+    gen_id = population[0].generation if population else 0
+    key = (id(definition), rect_size, gen_id, len(population))
+    cached = _deaths_overlay_cache.get(key)
+    if cached is not None:
+        return cached
+    if len(_deaths_overlay_cache) > 4:
+        _deaths_overlay_cache.clear()
+    surf = pygame.Surface(rect_size, pygame.SRCALPHA)
+    outer_r = max(7, round(18 * scale))
+    inner_r = max(4, round(8 * scale))
+    for specimen in population:
+        if not specimen.path or specimen.outcome not in (Outcome.COLLISION, Outcome.OUT_OF_FUEL):
+            continue
+        px, py = specimen.path[-1]
+        cx, cy = round(lox + px * scale), round(loy + py * scale)
+        base_col = CORAL if specimen.outcome is Outcome.COLLISION else AMBER
+        dot = pygame.Surface((outer_r * 2 + 2, outer_r * 2 + 2), pygame.SRCALPHA)
+        pygame.draw.circle(dot, (*base_col, 34), (outer_r + 1, outer_r + 1), outer_r)
+        pygame.draw.circle(dot, (*base_col, 68), (outer_r + 1, outer_r + 1), inner_r)
+        surf.blit(dot, (cx - outer_r - 1, cy - outer_r - 1))
+    _deaths_overlay_cache[key] = surf
+    return surf
+
+
+def _food_active_mask_for_specimen(specimen: EpisodeResult, last_index: int) -> tuple[bool, ...]:
+    nodes = specimen.map_definition.food_nodes
+    if not nodes:
+        return ()
+    cooldowns = [0] * len(nodes)
+    path = specimen.path
+    steps = specimen.path_steps
+    prev_step = steps[0] if steps else 0
+    limit = min(last_index, len(path) - 1)
+    for i in range(limit + 1):
+        cur_step = steps[i] if i < len(steps) else prev_step
+        dt = max(0, cur_step - prev_step)
+        prev_step = cur_step
+        if dt > 0:
+            for idx, cd in enumerate(cooldowns):
+                if cd > 0:
+                    cooldowns[idx] = max(0, cd - dt)
+        px, py = path[i]
+        for idx, node in enumerate(nodes):
+            if cooldowns[idx] == 0 and hypot(px - node.x, py - node.y) <= AGENT_RADIUS + node.radius:
+                cooldowns[idx] = node.respawn_steps if node.respawn_steps > 0 else -1
+    return tuple(cd == 0 for cd in cooldowns)
+
+
+def _draw_population_trails(surface, rect, population, selected, step, ox, oy, scale, matching_candidates: set[int] | None = None):
     """Extend the viewed trails on a rect-sized surface without reallocating as specimens stream in."""
     cache = _population_trail_cache
     generation_id = population[0].generation if population else None
-    key = (rect.size, generation_id, selected.candidate if selected else None, active_family_palette())
+    filter_key = frozenset(matching_candidates) if matching_candidates is not None else None
+    key = (rect.size, generation_id, selected.candidate if selected else None, active_family_palette(), filter_key)
     if cache.get("key") != key or step < cache.get("step", 0):
         layer = cache.get("layer")
         if layer is None or layer.get_size() != rect.size:
@@ -2359,6 +2953,9 @@ def _draw_population_trails(surface, rect, population, selected, step, ox, oy, s
     for specimen in population:
         if not specimen.path:
             continue
+        focused = selected is not None and selected.candidate == specimen.candidate
+        if matching_candidates is not None and not focused and specimen.candidate not in matching_candidates:
+            continue
         identity = id(specimen)
         last = _population_path_index(specimen, step)
         points = points_map.get(identity)
@@ -2370,7 +2967,6 @@ def _draw_population_trails(surface, rect, population, selected, step, ox, oy, s
                           for pos in specimen.path[len(points):last + 1])
         previous = indices_map.get(identity, 0)
         if last > previous:
-            focused = selected is not None and selected.candidate == specimen.candidate
             color = family_color(specimen.family_name)
             if selected is not None and not focused:
                 color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * .12) for i in range(3))
@@ -2387,10 +2983,17 @@ def _draw_population_map(
     population: list[EpisodeResult],
     playback_position: float,
     fonts: dict[str, _SmoothFont] | None = None,
+    *,
+    matching_candidates: set[int] | None = None,
+    overlay_zones: bool = False,
+    overlay_deaths: bool = False,
+    overlay_corridor: bool = False,
+    fuel_config: FuelConfig | None = None,
 ) -> None:
     scale = min((rect.width - 20) / ARENA_WIDTH, (rect.height - 20) / ARENA_HEIGHT)
     width, height = round(ARENA_WIDTH * scale), round(ARENA_HEIGHT * scale)
-    ox, oy = rect.x + (rect.width - width) // 2, rect.y + (rect.height - height) // 2
+    lox, loy = (rect.width - width) // 2, (rect.height - height) // 2
+    ox, oy = rect.x + lox, rect.y + loy
     def point(pos):
         return round(ox + pos[0] * scale), round(oy + pos[1] * scale)
     definition = population[0].map_definition if population else default_map()
@@ -2404,7 +3007,6 @@ def _draw_population_map(
         bg_surf = pygame.Surface(rect.size)
         local_rect = pygame.Rect(0, 0, rect.width, rect.height)
         pygame.draw.rect(bg_surf, COURSE, local_rect, border_radius=RADIUS_CONTROL)
-        lox, loy = (rect.width - width) // 2, (rect.height - height) // 2
         def local_point(pos):
             return round(lox + pos[0] * scale), round(loy + pos[1] * scale)
         course = definition.course
@@ -2419,24 +3021,42 @@ def _draw_population_map(
         pygame.draw.circle(bg_surf, AMBER, local_point(definition.waypoints[-1]), 5, 1)
         _population_map_bg_cache[bg_key] = (definition, bg_surf)
     surface.blit(bg_surf, rect.topleft)
+
+    if overlay_corridor:
+        surface.blit(_get_corridor_overlay(definition, rect.size, lox, loy, scale), rect.topleft)
+    if overlay_zones:
+        active_fc = (population[0].fuel_config if population else (fuel_config or FuelConfig()))
+        surface.blit(_get_zones_overlay(definition, active_fc, rect.size, lox, loy, scale), rect.topleft)
+    if overlay_deaths and population:
+        surface.blit(_get_deaths_overlay(definition, population, rect.size, lox, loy, scale), rect.topleft)
+
     if not population:
+        _draw_food_nodes(surface, definition.food_nodes, point, scale)
         empty_font = fonts["small"] if fonts else _font(12.5)
         _center_text(surface, "Evaluated specimens appear here", rect, empty_font, MUTED)
         return
-    _draw_population_trails(surface, rect, population, result, playback_position, ox, oy, scale)
+
+    focused_specimen = next((s for s in population if result is not None and s.candidate == result.candidate), None)
+    food_mask = (
+        _food_active_mask_for_specimen(focused_specimen, _population_path_index(focused_specimen, playback_position))
+        if focused_specimen is not None
+        else None
+    )
+    _draw_food_nodes(surface, definition.food_nodes, point, scale, food_mask)
+
+    _draw_population_trails(surface, rect, population, result, playback_position, ox, oy, scale, matching_candidates)
     radius = max(3, round(AGENT_RADIUS * scale))
     selected_candidate = result.candidate if result is not None else None
-    focused_specimen = None
     for specimen in population:
         if not specimen.path:
             continue
         if selected_candidate is not None and specimen.candidate == selected_candidate:
-            focused_specimen = specimen
             continue
-        dimmed = selected_candidate is not None
+        filtered_out = matching_candidates is not None and specimen.candidate not in matching_candidates
+        dimmed = selected_candidate is not None or filtered_out
         color = family_color(specimen.family_name)
         if dimmed:
-            color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * 0.12) for i in range(3))
+            color = tuple(round(COURSE[i] + (color[i] - COURSE[i]) * 0.14) for i in range(3))
         last_index = _population_path_index(specimen, playback_position)
         position = specimen.path[last_index]
         dead = playback_position >= specimen.steps and specimen.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
@@ -2460,19 +3080,57 @@ def _draw_population_map(
                 _focused_rays_cache.clear()
             heading = specimen.path_headings[last_index]
             goal_pt = specimen.map_definition.waypoints[-1] if specimen.goal_platform_enabled else None
-            rays = tuple(
-                sensed_ray(specimen.map_definition.course, position, heading + ray_index,
-                           specimen.sensor_config.ray_length, goal_pt)
-                for ray_index in specimen.genome.ray_angles
+            active_foods = tuple(
+                Circle(node.x, node.y, node.radius)
+                for idx, node in enumerate(specimen.map_definition.food_nodes)
+                if food_mask is None or idx >= len(food_mask) or food_mask[idx]
             )
+            computed_rays = []
+            eff_lengths = specimen.genome.effective_ray_lengths(specimen.sensor_config.ray_length)
+            for r_idx, ray_angle in enumerate(specimen.genome.ray_angles):
+                ray_len = eff_lengths[r_idx]
+                world_angle = heading + ray_angle
+                ray = sensed_ray(specimen.map_definition.course, position, world_angle, ray_len, goal_pt)
+                if active_foods:
+                    direction = (cos(world_angle), sin(world_angle))
+                    best_d = ray.distance if ray.distance is not None else ray_len
+                    food_d = None
+                    for fc in active_foods:
+                        if hypot(position[0] - fc.cx, position[1] - fc.cy) <= fc.radius:
+                            fd = 0.0
+                        else:
+                            fd = _ray_shape_distance(position, direction, fc)
+                        if fd is not None and fd < best_d and (food_d is None or fd < food_d):
+                            food_d = fd
+                    if food_d is not None:
+                        ray = RayResult(
+                            (position[0] + direction[0] * food_d, position[1] + direction[1] * food_d),
+                            food_d,
+                            FOOD_LABEL,
+                        )
+                computed_rays.append(ray)
+            rays = tuple(computed_rays)
             _focused_rays_cache[ray_key] = rays
         center = point(position)
-        for ray in rays:
+        sensitivities = specimen.genome.ray_sensitivities()
+        for r_idx, ray in enumerate(rays):
             end_pt = point(ray.end)
-            ray_col = GREEN if ray.hit_label == GOAL_LABEL else AMBER if ray.hit else RAY_MISS
-            pygame.draw.line(surface, ray_col, center, end_pt, 2 if ray.hit else 1)
+            s = sensitivities[r_idx] if r_idx < len(sensitivities) else 0.5
+            beam_col = sensitivity_ray_color(s, hit=ray.hit)
+            width = 2 if s >= 0.55 else 1
+            if width >= 2:
+                pygame.draw.line(surface, beam_col, center, end_pt, width)
+            else:
+                _aa_line(surface, beam_col, center, end_pt)
             if ray.hit:
-                pygame.draw.circle(surface, GREEN if ray.hit_label == GOAL_LABEL else AMBER, end_pt, 2)
+                if ray.hit_label == FOOD_LABEL:
+                    dot_col = FOOD_COLOR
+                elif ray.hit_label == GOAL_LABEL:
+                    dot_col = AMBER
+                else:
+                    dot_col = CORAL
+                pygame.draw.circle(surface, BG, end_pt, 4)
+                pygame.draw.circle(surface, dot_col, end_pt, 3)
         pygame.draw.circle(surface, BG, center, radius + 2)
         pygame.draw.circle(surface, color, center, radius)
         if dead:
@@ -2584,6 +3242,52 @@ def _view_results(state):
         state._preview_cache = (key, previews)
     existing = {r.candidate: r for r in results}
     return [existing.get(item.candidate, item) for item in state._preview_cache[1]]
+
+
+def _population_map_rect(layout: Layout) -> pygame.Rect:
+    map_panel = _population_view_rects(layout)["map"]
+    return pygame.Rect(map_panel.x + 16, map_panel.y + 144, map_panel.width - 32, map_panel.height - 158)
+
+
+def _population_map_specimen_at(layout: Layout, position: tuple[int, int], state: TrainingViewState) -> int | None:
+    map_rect = _population_map_rect(layout)
+    if not map_rect.collidepoint(position):
+        return None
+    results = _view_results(state)
+    if not results:
+        return None
+    scale = min((map_rect.width - 20) / ARENA_WIDTH, (map_rect.height - 20) / ARENA_HEIGHT)
+    width, height = round(ARENA_WIDTH * scale), round(ARENA_HEIGHT * scale)
+    ox = map_rect.x + (map_rect.width - width) // 2
+    oy = map_rect.y + (map_rect.height - height) // 2
+    hit_radius = max(10, round(AGENT_RADIUS * scale) + 6)
+    best_cand: int | None = None
+    best_dist = float(hit_radius)
+    for specimen in results:
+        if not specimen.path:
+            continue
+        last_index = _population_path_index(specimen, state.playback_position)
+        pos = specimen.path[last_index]
+        cx = ox + pos[0] * scale
+        cy = oy + pos[1] * scale
+        dist = hypot(position[0] - cx, position[1] - cy)
+        if dist <= best_dist:
+            best_dist = dist
+            best_cand = specimen.candidate
+    return best_cand
+
+
+def _handle_population_map_click(layout: Layout, position: tuple[int, int], state: TrainingViewState) -> bool:
+    if not state.population_view:
+        return False
+    hit_candidate = _population_map_specimen_at(layout, position, state)
+    if hit_candidate is not None:
+        state.focused_candidate_id = hit_candidate
+        return True
+    if state.focused_candidate_id is not None:
+        state.focused_candidate_id = None
+        return True
+    return False
 
 
 def _population_candidate_at(layout: Layout, position: tuple[int, int], state: TrainingViewState) -> int | None:
@@ -2719,7 +3423,46 @@ def _draw_population_workspace(
     _draw_control_button(surface, rects["faster"], "", fonts, mouse, focus, "faster", enabled=state.playback_rate < PLAYBACK_SPEEDS[-1], icon="faster", tooltip="Faster playback")
     _draw_control_button(surface, rects["all_specimens"], "All" if state.all_specimens else "All agents", fonts, mouse, focus, "all_specimens", active=state.all_specimens, icon="grid")
 
-    fuel_strip = pygame.Rect(map_panel.x + 16, map_panel.y + 88, map_panel.width - 32, 30)
+    # Compact Trail Filter & Diagnostic Overlays pill strip
+    strip_y = map_panel.y + 82
+    _text(surface, "Trails", (map_panel.x + 16, strip_y + 4), fonts["micro"], MUTED)
+    for mode_key, label in TRAIL_FILTERS:
+        pill_key = f"filter_{mode_key}"
+        pill_rect = rects[pill_key]
+        _draw_control_button(
+            surface,
+            pill_rect,
+            label,
+            fonts,
+            mouse,
+            focus,
+            pill_key,
+            active=state.trail_filter == mode_key,
+            ghost=state.trail_filter != mode_key,
+        )
+    overlay_defs = (
+        ("overlay_zones", "Zones", state.overlay_zones, "Show obstacle/wall charging zones & food pickup radii"),
+        ("overlay_deaths", "Deaths", state.overlay_deaths, "Show collision (coral) & fuel-out (amber) death heatmap"),
+        ("overlay_corridor", "Corridor", state.overlay_corridor, "Show geodesic corridor-shaping distance gradient"),
+    )
+    ov_label_x = rects["overlay_zones"].x - 58
+    if ov_label_x > rects["filter_family"].right + 8:
+        _text(surface, "Overlays", (ov_label_x, strip_y + 4), fonts["micro"], MUTED)
+    for ov_key, ov_label, ov_active, ov_tip in overlay_defs:
+        _draw_control_button(
+            surface,
+            rects[ov_key],
+            ov_label,
+            fonts,
+            mouse,
+            focus,
+            ov_key,
+            active=ov_active,
+            ghost=not ov_active,
+            tooltip=ov_tip,
+        )
+
+    fuel_strip = pygame.Rect(map_panel.x + 16, map_panel.y + 112, map_panel.width - 32, 26)
     pygame.draw.rect(surface, BG, fuel_strip, border_radius=RADIUS_CONTROL)
     pygame.draw.rect(surface, EDGE, fuel_strip, 1, border_radius=RADIUS_CONTROL)
     if selected:
@@ -2753,8 +3496,32 @@ def _draw_population_workspace(
             MUTED,
         )
 
-    map_rect = pygame.Rect(map_panel.x + 16, map_panel.y + 126, map_panel.width - 32, map_panel.height - 142)
-    _draw_population_map(surface, map_rect, selected, results, state.playback_position, fonts)
+    summary = _summary_for_generation(state, state.view_generation)
+    survivors = set(summary.survivor_candidates) if summary else set()
+    matching_candidates: set[int] | None = None
+    if state.trail_filter == "parents":
+        matching_candidates = survivors
+    elif state.trail_filter == "successes":
+        matching_candidates = {item.candidate for item in results if item.outcome is Outcome.SUCCESS}
+    elif state.trail_filter == "family" and results:
+        anchor_spec = next((item for item in results if item.candidate == state.selected_candidate), results[0])
+        target_fam = anchor_spec.family_name
+        matching_candidates = {item.candidate for item in results if item.family_name == target_fam}
+
+    map_rect = pygame.Rect(map_panel.x + 16, map_panel.y + 144, map_panel.width - 32, map_panel.height - 158)
+    _draw_population_map(
+        surface,
+        map_rect,
+        selected,
+        results,
+        state.playback_position,
+        fonts,
+        matching_candidates=matching_candidates,
+        overlay_zones=state.overlay_zones,
+        overlay_deaths=state.overlay_deaths,
+        overlay_corridor=state.overlay_corridor,
+        fuel_config=state.fuel_config,
+    )
 
     meta_key = (state.view_generation, len(results), id(results[0]) if results else 0, id(results[-1]) if results else 0)
     cached_meta = _gen_meta_cache.get(state.view_generation)
@@ -2951,6 +3718,7 @@ def _draw_training_page(
     _text(surface, "Saved seeds", (control_rects["saved_seeds"].x, label_y), fonts["micro"], MUTED)
     _text(surface, "Population", (control_rects["population"].x, label_y), fonts["micro"], MUTED)
     _text(surface, "Generations", (control_rects["generations"].x, label_y), fonts["micro"], MUTED)
+    _text(surface, "Preset", (control_rects["quick_preset"].x, label_y), fonts["micro"], MUTED)
 
     seed_rect = control_rects["seed"]
     draw_input(
@@ -3036,6 +3804,23 @@ def _draw_training_page(
         icon="replay",
     )
     _draw_control_button(surface, control_rects["fuel_settings"], "", fonts, mouse, focus, "fuel_settings", enabled=not active, icon="settings")
+
+    preset_rect = control_rects["quick_preset"]
+    preset_label = _fitted_text(state.active_preset_name or "Quick preset...", fonts["small"], preset_rect.width - 28)
+    pr_hover = preset_rect.collidepoint(mouse) and not active
+    pr_focus = focus == ("training", "quick_preset")
+    pygame.draw.rect(surface, SURFACE if active else (HOVER if pr_hover else BG), preset_rect, border_radius=RADIUS_CONTROL)
+    pygame.draw.rect(surface, AMBER if state.preset_dropdown_open else (EDGE_LIGHT if pr_hover else EDGE), preset_rect, width=1, border_radius=RADIUS_CONTROL)
+    if pr_focus and not active:
+        draw_focus_ring(surface, preset_rect, radius=RADIUS_CONTROL)
+    _text(
+        surface,
+        preset_label,
+        (preset_rect.x + 10, preset_rect.centery - fonts["small"].get_height() // 2),
+        fonts["small"],
+        QUIET if active else (TEXT if (pr_hover or state.active_preset_name) else SECONDARY),
+    )
+    _draw_icon(surface, "chevron_down", (preset_rect.right - 12, preset_rect.centery), QUIET if active else SECONDARY)
 
     # Row 2: Extend | God mode + manual stepping | View segmented switcher
     ext = control_rects["extension"]
@@ -3225,9 +4010,10 @@ def _draw_frame(
         if training_state.fuel_settings_open:
             _discard_tooltips()
             _draw_fuel_settings(surface, layout, fonts, mouse, focus, training_state)
-        if training_state.seed_save_open or training_state.seed_dropdown_open:
+        if training_state.seed_save_open or training_state.seed_dropdown_open or training_state.preset_dropdown_open:
             _discard_tooltips()
         _draw_seed_overlay(surface, layout, fonts, mouse, focus, training_state)
+        _draw_preset_dropdown(surface, layout, fonts, mouse, training_state)
         if training_state.inspector is not None:
             _discard_tooltips()
             training_state.inspector.draw(surface, fonts, mouse)
@@ -3249,10 +4035,10 @@ def _draw_frame(
         _draw_runs_preview(surface, layout, fonts)
 
 
-def _mode_at(point: tuple[int, int], layout: Layout) -> Scenario | None:
-    for scenario, rect in _mode_rects(layout).items():
+def _mode_at(point: tuple[int, int], layout: Layout) -> Scenario | str | None:
+    for mode, rect in _mode_rects(layout).items():
         if rect.collidepoint(point):
-            return scenario
+            return mode
     return None
 
 
@@ -3366,10 +4152,18 @@ def _run_app() -> None:
             focus = ("training", "seed_save_confirm")
         elif target == "saved_seeds" and not _training_active(training_state):
             _reload_seeds(training_state)
+            training_state.preset_dropdown_open = False
             training_state.seed_dropdown_open = not training_state.seed_dropdown_open
             training_state.seed_dropdown_scroll = 0
             training_state.seed_dropdown_cursor = 0
             focus = ("training", "saved_seeds")
+        elif target == "quick_preset" and not _training_active(training_state):
+            _reload_run_presets(training_state)
+            training_state.seed_dropdown_open = False
+            training_state.preset_dropdown_open = not training_state.preset_dropdown_open
+            training_state.preset_dropdown_scroll = 0
+            training_state.preset_dropdown_cursor = 0
+            focus = ("training", "quick_preset")
         elif target == "seed":
             if _training_active(training_state):
                 return
@@ -3409,7 +4203,13 @@ def _run_app() -> None:
             _population_trail_cache.clear()
             training_state.family_history._cache_key = None
             try:
-                save_user_settings(UserSettings(family_palette=chosen, graph_max_generations=training_state.graph_max_generations))
+                save_user_settings(
+                    UserSettings(
+                        family_palette=chosen,
+                        graph_max_generations=training_state.graph_max_generations,
+                        favorite_presets=training_state.favorite_presets,
+                    )
+                )
             except OSError:
                 pass
             focus = ("training", target)
@@ -3434,6 +4234,13 @@ def _run_app() -> None:
             )
             training_state.fuel_input_error = None
             focus = ("training", target)
+        elif target == "randomize_ray_lengths" and not _training_active(training_state):
+            training_state.sensor_config = replace(
+                training_state.sensor_config,
+                randomize_ray_lengths=not training_state.sensor_config.randomize_ray_lengths,
+            )
+            training_state.fuel_input_error = None
+            focus = ("training", target)
         elif target == "evaluation_backend" and not _training_active(training_state):
             training_state.evaluation_backend = "gpu" if training_state.evaluation_backend == "cpu" else "cpu"
             focus = ("training", target)
@@ -3446,6 +4253,26 @@ def _run_app() -> None:
             focus = ("training", target)
         elif target == "adaptive_mutation" and not _training_active(training_state):
             training_state.adaptive_mutation = not training_state.adaptive_mutation
+            focus = ("training", target)
+        elif target == "spawn_jitter_deg" and not _training_active(training_state):
+            cur = training_state.spawn_jitter_deg
+            next_val = next((v for v in SPAWN_JITTER_STEPS if v > cur + 1e-6), SPAWN_JITTER_STEPS[0])
+            training_state.spawn_jitter_deg = next_val
+            focus = ("training", target)
+        elif target.startswith("filter_"):
+            mode = target.removeprefix("filter_")
+            if mode in ("all", "parents", "successes", "family"):
+                training_state.trail_filter = mode
+                _population_trail_cache.clear()
+                focus = ("training", target)
+        elif target == "overlay_zones":
+            training_state.overlay_zones = not training_state.overlay_zones
+            focus = ("training", target)
+        elif target == "overlay_deaths":
+            training_state.overlay_deaths = not training_state.overlay_deaths
+            focus = ("training", target)
+        elif target == "overlay_corridor":
+            training_state.overlay_corridor = not training_state.overlay_corridor
             focus = ("training", target)
         elif target in ("population", "generations", "graph_max_generations", *RUN_FIELDS):
             _begin_training_field(training_state, target)
@@ -3590,6 +4417,10 @@ def _run_app() -> None:
                         step_limit=training_state.step_limit,
                         mutation_percentage=training_state.mutation_percentage,
                         evaluation_backend=training_state.evaluation_backend,
+                        brain_type=training_state.brain_type,
+                        geodesic_shaping=training_state.geodesic_shaping,
+                        adaptive_mutation=training_state.adaptive_mutation,
+                        spawn_jitter_deg=training_state.spawn_jitter_deg,
                     )
                     comparison_state.start(config)
                 except (TypeError, ValueError) as error:
@@ -3644,7 +4475,10 @@ def _run_app() -> None:
                     continue
             if page == "runs" and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 header_click = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[1] < HEADER_HEIGHT
-                global_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_TAB, pygame.K_ESCAPE)
+                global_key = event.type == pygame.KEYDOWN and (
+                    event.key == pygame.K_TAB
+                    or (event.key == pygame.K_ESCAPE and not getattr(runs_view, "compare_ab_open", False))
+                )
                 activation_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
                 if not header_click and not global_key and not activation_key:
                     action = runs_view.handle_event(event, layout)
@@ -3663,6 +4497,8 @@ def _run_app() -> None:
             if page == "training" and training_state.generation_review is not None and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 if training_state.generation_review.handle_event(event, layout):
                     training_state.generation_review = None
+                continue
+            if page == "training" and _handle_preset_dropdown_event(event, layout, training_state):
                 continue
             if page == "training" and _handle_seed_overlay_event(event, layout, training_state):
                 continue
@@ -3754,7 +4590,18 @@ def _run_app() -> None:
                             paused = True
                         accumulator = 0.0
                     elif kind == "scenario":
-                        episode = Episode(Scenario(target), map_definition=training_state.map_definition if Scenario(target) is Scenario.SCRIPTED else None)
+                        if target == "manual":
+                            episode = Episode(
+                                Scenario.SCRIPTED,
+                                policy=ManualPolicy(training_state.sensor_config),
+                                fuel_config=training_state.fuel_config,
+                                map_definition=training_state.map_definition,
+                                sensor_config=training_state.sensor_config,
+                                step_limit=training_state.step_limit,
+                                goal_platform_enabled=True,
+                            )
+                        else:
+                            episode = Episode(Scenario(target), map_definition=training_state.map_definition if Scenario(target) is Scenario.SCRIPTED else None)
                         page = "course"
                         paused = False
                         accumulator = 0.0
@@ -3802,13 +4649,24 @@ def _run_app() -> None:
                     speed_index = max(0, min(len(PLAYBACK_SPEEDS) - 1, speed_index + delta))
                     accumulator = 0.0
                     focus = ("playback", "speed")
-                elif page == "course" and event.key in (pygame.K_1, pygame.K_2, pygame.K_3):
-                    selected = {
-                        pygame.K_1: Scenario.SCRIPTED,
-                        pygame.K_2: Scenario.COLLISION,
-                        pygame.K_3: Scenario.TIMEOUT,
-                    }[event.key]
-                    episode = Episode(selected, map_definition=training_state.map_definition if selected is Scenario.SCRIPTED else None)
+                elif page == "course" and event.key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
+                    if event.key == pygame.K_4:
+                        episode = Episode(
+                            Scenario.SCRIPTED,
+                            policy=ManualPolicy(training_state.sensor_config),
+                            fuel_config=training_state.fuel_config,
+                            map_definition=training_state.map_definition,
+                            sensor_config=training_state.sensor_config,
+                            step_limit=training_state.step_limit,
+                            goal_platform_enabled=True,
+                        )
+                    else:
+                        selected = {
+                            pygame.K_1: Scenario.SCRIPTED,
+                            pygame.K_2: Scenario.COLLISION,
+                            pygame.K_3: Scenario.TIMEOUT,
+                        }[event.key]
+                        episode = Episode(selected, map_definition=training_state.map_definition if selected is Scenario.SCRIPTED else None)
                     paused = False
                     accumulator = 0.0
                 elif page == "course" and event.key == pygame.K_r:
@@ -3837,7 +4695,7 @@ def _run_app() -> None:
                     _finish_training_field(training_state, commit=True)
                 if page == "training" and training_state.fuel_settings_open:
                     rects = _fuel_settings_rects(layout, training_state)
-                    target = next((key for key, rect in rects.items() if key not in ("panel", "section_track") and rect.collidepoint(event.pos)), None)
+                    target = next((key for key, rect in rects.items() if key not in ("panel", "section_track", "derived_readout") and rect.collidepoint(event.pos)), None)
                     if target:
                         activate_training_control(target)
                     continue
@@ -3854,9 +4712,21 @@ def _run_app() -> None:
                 elif page == "course":
                     selected_scenario = _mode_at(event.pos, layout)
                     if selected_scenario is not None:
-                        episode = Episode(selected_scenario, map_definition=training_state.map_definition if selected_scenario is Scenario.SCRIPTED else None)
+                        if selected_scenario == "manual":
+                            episode = Episode(
+                                Scenario.SCRIPTED,
+                                policy=ManualPolicy(training_state.sensor_config),
+                                fuel_config=training_state.fuel_config,
+                                map_definition=training_state.map_definition,
+                                sensor_config=training_state.sensor_config,
+                                step_limit=training_state.step_limit,
+                                goal_platform_enabled=True,
+                            )
+                            focus = ("scenario", "manual")
+                        else:
+                            episode = Episode(selected_scenario, map_definition=training_state.map_definition if selected_scenario is Scenario.SCRIPTED else None)
+                            focus = ("scenario", selected_scenario.value)
                         paused = False
-                        focus = ("scenario", selected_scenario.value)
                         accumulator = 0.0
                     elif _restart_rect(layout).collidepoint(event.pos):
                         episode.restart()
@@ -3910,6 +4780,8 @@ def _run_app() -> None:
                             selected_control = "stop"
                         if selected_control is not None:
                             activate_training_control(selected_control)
+                        elif training_state.population_view:
+                            _handle_population_map_click(layout, event.pos, training_state)
                         elif not training_state.population_view and _can_explore_graphs(training_state):
                             hit_graph = _dashboard_graph_at(_dashboard_rect(layout), event.pos)
                             if hit_graph is not None:
@@ -3918,6 +4790,8 @@ def _run_app() -> None:
         if page == "course" and not paused and not episode.terminal:
             accumulator += elapsed * PLAYBACK_SPEEDS[speed_index]
             while accumulator >= FIXED_STEP and not episode.terminal:
+                if isinstance(episode.policy, ManualPolicy):
+                    episode.policy.update_keys(pygame.key.get_pressed())
                 episode.step()
                 accumulator -= FIXED_STEP
         else:

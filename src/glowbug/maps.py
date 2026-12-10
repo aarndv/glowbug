@@ -12,7 +12,16 @@ CANVAS_HEIGHT=650
 AGENT_RADIUS=12.0
 MAX_OBSTACLES=256
 MAX_WAYPOINTS=128
+MAX_FOOD_NODES=64
 MAX_FILE_BYTES=2*1024*1024
+
+@dataclass(frozen=True)
+class FoodNode:
+    x: float
+    y: float
+    radius: float = 16.0
+    energy: float = 35.0
+    respawn_steps: int = 0
 
 @dataclass(frozen=True)
 class MapDefinition:
@@ -22,11 +31,18 @@ class MapDefinition:
     waypoints: tuple[Vec2,...]
     # Optional per-obstacle fill colors; empty preserves the legacy appearance.
     obstacle_colors: tuple[tuple[int, int, int] | None, ...] = ()
+    food_nodes: tuple[FoodNode, ...] = ()
 
 def default_map()->MapDefinition:
     return MapDefinition('Default course', Course(900,650,Rect(30,30,840,590),(
         ('Barrier 1',Rect(200,70,60,430)),('Barrier 2',Rect(430,130,60,490)),('Barrier 3',Rect(650,70,60,430)))),
-        (80.0,550.0),((300.,550.),(300.,70.),(520.,70.),(520.,550.),(760.,550.),(820.,550.)))
+        (80.0,550.0),((300.,550.),(300.,70.),(520.,70.),(520.,550.),(760.,550.),(820.,550.)),
+        food_nodes=(
+            FoodNode(345.0, 320.0, 16.0, 35.0),
+            FoodNode(460.0, 78.0, 16.0, 35.0),
+            FoodNode(570.0, 360.0, 16.0, 35.0),
+            FoodNode(680.0, 560.0, 16.0, 35.0),
+        ))
 
 
 def pinball_gauntlet_map()->MapDefinition:
@@ -56,6 +72,14 @@ def pinball_gauntlet_map()->MapDefinition:
         (85.0,325.0),
         ((165.,235.),(295.,275.),(450.,115.),(605.,275.),(735.,235.),(815.,325.)),
         colors,
+        food_nodes=(
+            FoodNode(280.0, 190.0, 16.0, 32.0),
+            FoodNode(280.0, 460.0, 16.0, 32.0),
+            FoodNode(450.0, 110.0, 16.0, 40.0),
+            FoodNode(450.0, 540.0, 16.0, 40.0),
+            FoodNode(620.0, 190.0, 16.0, 32.0),
+            FoodNode(620.0, 460.0, 16.0, 32.0),
+        ),
     )
 
 
@@ -78,6 +102,14 @@ def twin_spiral_map()->MapDefinition:
         (85.0,565.0),
         ((85.,80.),(785.,80.),(785.,565.),(228.,565.),(228.,212.),(622.,212.),(622.,385.),(450.,385.)),
         colors,
+        food_nodes=(
+            FoodNode(85.0, 310.0, 16.0, 35.0),
+            FoodNode(450.0, 80.0, 16.0, 35.0),
+            FoodNode(785.0, 320.0, 16.0, 35.0),
+            FoodNode(450.0, 565.0, 16.0, 35.0),
+            FoodNode(228.0, 350.0, 15.0, 35.0),
+            FoodNode(480.0, 212.0, 15.0, 35.0),
+        ),
     )
 
 
@@ -102,6 +134,13 @@ def canyon_split_map()->MapDefinition:
         (80.0,325.0),
         ((170.,160.),(275.,220.),(350.,235.),(475.,85.),(595.,235.),(730.,175.),(820.,325.)),
         colors,
+        food_nodes=(
+            FoodNode(350.0, 230.0, 16.0, 35.0),
+            FoodNode(475.0, 85.0, 16.0, 38.0),
+            FoodNode(595.0, 230.0, 16.0, 35.0),
+            FoodNode(395.0, 435.0, 16.0, 35.0),
+            FoodNode(535.0, 425.0, 16.0, 35.0),
+        ),
     )
 
 
@@ -127,6 +166,11 @@ def diamond_vault_map()->MapDefinition:
         (85.0,555.0),
         ((245.,570.),(265.,325.),(450.,325.)),
         colors,
+        food_nodes=(
+            FoodNode(265.0, 325.0, 16.0, 35.0),
+            FoodNode(450.0, 80.0, 16.0, 35.0),
+            FoodNode(635.0, 325.0, 16.0, 35.0),
+        ),
     )
 
 
@@ -159,6 +203,13 @@ def honeycomb_hive_map()->MapDefinition:
         (85.0,325.0),
         ((155.,248.),(310.,248.),(310.,325.),(460.,325.),(460.,248.),(610.,248.),(770.,325.),(815.,325.)),
         colors,
+        food_nodes=(
+            FoodNode(310.0, 248.0, 15.0, 32.0),
+            FoodNode(310.0, 402.0, 15.0, 32.0),
+            FoodNode(460.0, 325.0, 15.0, 36.0),
+            FoodNode(610.0, 248.0, 15.0, 32.0),
+            FoodNode(610.0, 402.0, 15.0, 32.0),
+        ),
     )
 
 
@@ -184,6 +235,12 @@ def hourglass_choke_map()->MapDefinition:
         (85.0,325.0),
         ((280.,325.),(450.,265.),(620.,325.),(815.,325.)),
         colors,
+        food_nodes=(
+            FoodNode(280.0, 325.0, 16.0, 35.0),
+            FoodNode(450.0, 260.0, 15.0, 35.0),
+            FoodNode(450.0, 390.0, 15.0, 35.0),
+            FoodNode(620.0, 325.0, 16.0, 35.0),
+        ),
     )
 
 
@@ -208,6 +265,12 @@ def asteroid_belt_map()->MapDefinition:
         (80.0,550.0),
         ((150.,340.),(290.,400.),(465.,430.),(465.,255.),(620.,275.),(815.,100.)),
         colors,
+        food_nodes=(
+            FoodNode(150.0, 340.0, 16.0, 35.0),
+            FoodNode(300.0, 395.0, 16.0, 35.0),
+            FoodNode(465.0, 255.0, 16.0, 38.0),
+            FoodNode(620.0, 275.0, 16.0, 35.0),
+        ),
     )
 
 
@@ -230,6 +293,14 @@ def switchback_fortress_map()->MapDefinition:
         (85.0,565.0),
         ((730.,565.),(730.,410.),(170.,410.),(170.,265.),(730.,265.),(730.,105.),(85.,105.)),
         colors,
+        food_nodes=(
+            FoodNode(450.0, 560.0, 16.0, 35.0),
+            FoodNode(725.0, 415.0, 16.0, 35.0),
+            FoodNode(450.0, 410.0, 16.0, 35.0),
+            FoodNode(175.0, 265.0, 16.0, 35.0),
+            FoodNode(450.0, 265.0, 16.0, 35.0),
+            FoodNode(450.0, 105.0, 16.0, 35.0),
+        ),
     )
 
 
@@ -289,6 +360,25 @@ def validate_map(d:MapDefinition)->MapDefinition:
         if not (b.left + AGENT_RADIUS <= p[0] <= b.right - AGENT_RADIUS and b.top + AGENT_RADIUS <= p[1] <= b.bottom - AGENT_RADIUS):
             raise ValueError('start and waypoints need 12 pixels of boundary clearance')
         if any(shape_clearance(p,s)<AGENT_RADIUS for _,s in c.obstacles): raise ValueError('start and waypoints need 12 pixels of obstacle clearance')
+    if len(d.food_nodes) > MAX_FOOD_NODES:
+        raise ValueError(f'too many food nodes (max {MAX_FOOD_NODES})')
+    for idx, node in enumerate(d.food_nodes):
+        if not isinstance(node, FoodNode):
+            raise ValueError(f'food node {idx} must be a FoodNode')
+        nx = _number(node.x, f'food node {idx} x')
+        ny = _number(node.y, f'food node {idx} y')
+        nr = _number(node.radius, f'food node {idx} radius')
+        ne = _number(node.energy, f'food node {idx} energy')
+        if isinstance(node.respawn_steps, bool) or not isinstance(node.respawn_steps, int) or node.respawn_steps < 0:
+            raise ValueError(f'food node {idx} respawn_steps must be a nonnegative integer')
+        if nr <= 0 or nr > 120:
+            raise ValueError(f'food node {idx} radius must be positive and at most 120')
+        if ne <= 0 or ne > 1000:
+            raise ValueError(f'food node {idx} energy must be positive and at most 1000')
+        if not _on_canvas((nx, ny)) or not _inside((nx, ny), b):
+            raise ValueError(f'food node {idx} must be inside bounds and canvas')
+        if any(shape_clearance((nx, ny), s) < 0.0 for _, s in c.obstacles):
+            raise ValueError(f'food node {idx} cannot be placed inside an obstacle')
     return d
 
 def _diamond(v): return abs(v[0][0]+v[2][0]-v[1][0]-v[3][0])<1e-6 and abs(v[0][1]+v[2][1]-v[1][1]-v[3][1])<1e-6
@@ -306,7 +396,13 @@ def map_to_dict(d:MapDefinition)->dict[str,Any]:
             item['fill']=list(d.obstacle_colors[index])
         obstacles.append(item)
     c=d.course
-    return {'version':1,'name':d.name,'canvas':{'width':c.width,'height':c.height},'bounds':{'x':c.bounds.x,'y':c.bounds.y,'width':c.bounds.width,'height':c.bounds.height},'start':list(d.start),'waypoints':[list(p) for p in d.waypoints],'obstacles':obstacles}
+    payload: dict[str, Any] = {'version':1,'name':d.name,'canvas':{'width':c.width,'height':c.height},'bounds':{'x':c.bounds.x,'y':c.bounds.y,'width':c.bounds.width,'height':c.bounds.height},'start':list(d.start),'waypoints':[list(p) for p in d.waypoints],'obstacles':obstacles}
+    if d.food_nodes:
+        payload['food_nodes'] = [
+            {'x': f.x, 'y': f.y, 'radius': f.radius, 'energy': f.energy, 'respawn_steps': f.respawn_steps}
+            for f in d.food_nodes
+        ]
+    return payload
 
 def _keys(obj,allowed,where):
     extra=set(obj)-allowed; missing=allowed-set(obj)
@@ -315,7 +411,8 @@ def _keys(obj,allowed,where):
 
 def map_from_dict(data:Any)->MapDefinition:
     if not isinstance(data,dict): raise ValueError('map JSON must be an object')
-    _keys(data,{'version','name','canvas','bounds','start','waypoints','obstacles'},'map')
+    allowed_top = {'version','name','canvas','bounds','start','waypoints','obstacles'} | ({'food_nodes'} if 'food_nodes' in data else set())
+    _keys(data,allowed_top,'map')
     if isinstance(data['version'],bool) or data['version']!=1: raise ValueError('unsupported map version')
     if not isinstance(data['name'],str): raise ValueError('name must be a string')
     ca=data['canvas']
@@ -347,7 +444,28 @@ def map_from_dict(data:Any)->MapDefinition:
             raise ValueError(f'obstacle {i} fill must be an RGB color')
         colors.append(tuple(fill) if fill is not None else None)
     if not isinstance(data['waypoints'],list): raise ValueError('waypoints must be an array')
-    d=MapDefinition(data['name'],Course(900,650,b,tuple(obs)),_point(data['start'],'start'),tuple(_point(p,'waypoint') for p in data['waypoints']),tuple(colors) if any(c is not None for c in colors) else ())
+    raw_food = data.get('food_nodes', [])
+    if not isinstance(raw_food, list) or len(raw_food) > MAX_FOOD_NODES:
+        raise ValueError(f'food_nodes must be an array of at most {MAX_FOOD_NODES} items')
+    food_nodes: list[FoodNode] = []
+    for i, item in enumerate(raw_food):
+        if not isinstance(item, dict):
+            raise ValueError(f'food node {i} must be an object')
+        extra = set(item) - {'x', 'y', 'radius', 'energy', 'respawn_steps'}
+        missing = {'x', 'y'} - set(item)
+        if extra or missing:
+            raise ValueError(f'food node {i} has invalid fields')
+        respawn = item.get('respawn_steps', 0)
+        if isinstance(respawn, bool) or not isinstance(respawn, int) or respawn < 0:
+            raise ValueError(f'food node {i} respawn_steps must be a nonnegative integer')
+        food_nodes.append(FoodNode(
+            x=_number(item['x'], f'food node {i} x'),
+            y=_number(item['y'], f'food node {i} y'),
+            radius=_number(item.get('radius', 16.0), f'food node {i} radius'),
+            energy=_number(item.get('energy', 35.0), f'food node {i} energy'),
+            respawn_steps=respawn,
+        ))
+    d=MapDefinition(data['name'],Course(900,650,b,tuple(obs)),_point(data['start'],'start'),tuple(_point(p,'waypoint') for p in data['waypoints']),tuple(colors) if any(c is not None for c in colors) else (),tuple(food_nodes))
     return validate_map(d)
 
 def auto_route(d: MapDefinition, spacing: float = 10.0) -> tuple[Vec2, ...]:
@@ -484,7 +602,7 @@ def geodesic_field(d: MapDefinition, cell_size: float = 20.0) -> tuple[list[floa
             px = bounds.left + (c + 0.5) * cell_size
             if px < bounds.left + AGENT_RADIUS or px > bounds.right - AGENT_RADIUS:
                 continue
-            if all(shape_clearance((px, py), shape) >= AGENT_RADIUS * 0.75 for _, shape in obstacles):
+            if all(shape_clearance((px, py), shape) >= AGENT_RADIUS for _, shape in obstacles):
                 walkable[base + c] = True
 
     goal = d.waypoints[-1]
@@ -527,11 +645,10 @@ def geodesic_field(d: MapDefinition, cell_size: float = 20.0) -> tuple[list[floa
                     dist[n_idx] = nd
                     heappush(heap, (nd, nr, nc))
 
-    sc = max(0, min(cols - 1, int((d.start[0] - bounds.left) // cell_size)))
-    sr = max(0, min(rows - 1, int((d.start[1] - bounds.top) // cell_size)))
-    start_dist = dist[sr * cols + sc]
+    start_dist = _sample_geodesic_bilinear(dist, cols, rows, cell_size, bounds, d.start)
     if start_dist >= inf * 0.5:
-        # Fallback to nearest finite neighbor around start.
+        sc = max(0, min(cols - 1, int((d.start[0] - bounds.left) // cell_size)))
+        sr = max(0, min(rows - 1, int((d.start[1] - bounds.top) // cell_size)))
         best = inf
         for dr in (-1, 0, 1):
             for dc in (-1, 0, 1):
@@ -547,15 +664,54 @@ def geodesic_field(d: MapDefinition, cell_size: float = 20.0) -> tuple[list[floa
     return payload
 
 
+def _sample_geodesic_bilinear(
+    dist: list[float], cols: int, rows: int, cell_size: float, bounds: Rect, point: Vec2
+) -> float:
+    """Bilinearly interpolate finite geodesic distances from the 4 surrounding cell centers."""
+    gx = (point[0] - bounds.left) / cell_size - 0.5
+    gy = (point[1] - bounds.top) / cell_size - 0.5
+    c0 = max(0, min(cols - 1, int(math.floor(gx))))
+    r0 = max(0, min(rows - 1, int(math.floor(gy))))
+    c1 = min(cols - 1, c0 + 1)
+    r1 = min(rows - 1, r0 + 1)
+    fx = max(0.0, min(1.0, gx - c0))
+    fy = max(0.0, min(1.0, gy - r0))
+    samples = (
+        (dist[r0 * cols + c0], (1.0 - fx) * (1.0 - fy)),
+        (dist[r0 * cols + c1], fx * (1.0 - fy)),
+        (dist[r1 * cols + c0], (1.0 - fx) * fy),
+        (dist[r1 * cols + c1], fx * fy),
+    )
+    weighted = 0.0
+    total_w = 0.0
+    for val, w in samples:
+        if val < 1e8 and w > 0.0:
+            weighted += val * w
+            total_w += w
+    if total_w > 1e-12:
+        return weighted / total_w
+    # Fallback to nearest finite cell among the 4 corners.
+    finite = [val for val, _ in samples if val < 1e8]
+    return min(finite) if finite else 1e9
+
+
+def geodesic_distance_at(d: MapDefinition, point: Vec2) -> float:
+    """Return smooth bilinearly interpolated obstacle-free distance to goal at point."""
+    dist, cols, rows, cell_size, _ = geodesic_field(d)
+    return _sample_geodesic_bilinear(dist, cols, rows, cell_size, d.course.bounds, point)
+
+
 def geodesic_progress(d: MapDefinition, point: Vec2) -> float:
-    """Return normalized [0, 1] corridor progress toward the goal at point."""
+    """Return smooth normalized [0, 1] corridor progress toward the goal at point."""
     dist, cols, rows, cell_size, start_dist = geodesic_field(d)
     if start_dist <= 1e-6:
         return 0.0
-    bounds = d.course.bounds
-    c = max(0, min(cols - 1, int((point[0] - bounds.left) // cell_size)))
-    r = max(0, min(rows - 1, int((point[1] - bounds.top) // cell_size)))
-    val = dist[r * cols + c]
+    val = _sample_geodesic_bilinear(dist, cols, rows, cell_size, d.course.bounds, point)
     if val >= 1e8:
         return 0.0
     return max(0.0, min(1.0, 1.0 - val / start_dist))
+
+
+def goal_progress_at(d: MapDefinition, x: float, y: float) -> float:
+    """Convenience wrapper returning bilinearly interpolated goal progress at (x, y)."""
+    return geodesic_progress(d, (x, y))

@@ -11,7 +11,17 @@ from tkinter import filedialog, messagebox
 import pygame
 
 from .geometry import Circle, Polygon, Rect, shape_clearance, shape_vertices
-from .maps import MapDefinition, auto_route, builtin_maps, default_map, load_map, save_map, validate_map
+from .maps import (
+    FoodNode,
+    MAX_FOOD_NODES,
+    MapDefinition,
+    auto_route,
+    builtin_maps,
+    default_map,
+    load_map,
+    save_map,
+    validate_map,
+)
 from .goal_drawing import draw_goal_platform
 from .goal import PLATFORM_RADIUS
 from .icons import draw_icon
@@ -36,6 +46,7 @@ from .theme import (
     SURFACE,
     TEXT,
     aa_circle,
+    blend,
     draw_button,
     draw_icon_button,
     draw_panel,
@@ -43,12 +54,32 @@ from .theme import (
 
 AGENT_RADIUS = 12
 MAX_POLYGON_VERTICES = 64
+FOOD_COLOR = (64, 212, 168)
+FOOD_CORE = AMBER
+
+
+def _draw_editor_icon(
+    surface: pygame.Surface,
+    name: str,
+    center: tuple[int, int],
+    color: tuple[int, int, int],
+) -> None:
+    if name in ("Food", "food"):
+        cx, cy = int(round(center[0])), int(round(center[1]))
+        aa_circle(surface, color, (cx, cy), 6, width=1)
+        aa_circle(surface, color, (cx, cy), 3)
+        pygame.draw.line(surface, color, (cx, cy - 8), (cx, cy - 6), 1)
+        pygame.draw.line(surface, color, (cx, cy + 6), (cx, cy + 8), 1)
+        pygame.draw.line(surface, color, (cx - 8, cy), (cx - 6, cy), 1)
+        pygame.draw.line(surface, color, (cx + 6, cy), (cx + 8, cy), 1)
+        return
+    draw_icon(surface, name, center, color)
 
 
 class MapEditor:
     """Editable map draft. The owner receives a map only after successful validation."""
 
-    TOOLS = ("Select", "Rectangle", "Circle", "Triangle", "Diamond", "Free draw", "Fill", "Start", "Goal", "Waypoint")
+    TOOLS = ("Select", "Rectangle", "Circle", "Triangle", "Diamond", "Free draw", "Fill", "Start", "Goal", "Waypoint", "Food")
     ACTIONS = ("Auto route", "Undo", "Redo", "Delete", "Clear route", "New blank", "Built-in", "Load JSON", "Save JSON", "Use map")
     PALETTE = (OBSTACLE, (178, 99, 80), (104, 145, 112), (77, 132, 158), (172, 139, 73), (132, 116, 157))
 
@@ -149,11 +180,13 @@ class MapEditor:
     def _prune_selection(self) -> None:
         n_obs = len(self.draft.course.obstacles)
         n_wps = len(self.draft.waypoints)
+        n_food = len(self.draft.food_nodes)
         self.selected_items = {
             item for item in self.selected_items
             if (item[0] == "start")
             or (item[0] == "shape" and item[1] is not None and 0 <= item[1] < n_obs)
             or (item[0] == "waypoint" and item[1] is not None and 0 <= item[1] < n_wps)
+            or (item[0] == "food" and item[1] is not None and 0 <= item[1] < n_food)
         }
         if self._primary_selected not in self.selected_items:
             self._primary_selected = next(iter(self.selected_items), None)
@@ -209,6 +242,9 @@ class MapEditor:
         for i, point in enumerate(self.draft.waypoints):
             if hypot(p[0] - point[0], p[1] - point[1]) < 20:
                 return ("waypoint", i)
+        for i, node in enumerate(self.draft.food_nodes):
+            if hypot(p[0] - node.x, p[1] - node.y) < max(node.radius + 4.0, 20.0):
+                return ("food", i)
         return None
 
     def _items_in_marquee(self, screen_a: tuple[int, int], screen_b: tuple[int, int]) -> set[tuple[str, int | None]]:
@@ -224,6 +260,9 @@ class MapEditor:
         for i, pt in enumerate(self.draft.waypoints):
             if min_x <= pt[0] <= max_x and min_y <= pt[1] <= max_y:
                 found.add(("waypoint", i))
+        for i, node in enumerate(self.draft.food_nodes):
+            if min_x <= node.x <= max_x and min_y <= node.y <= max_y:
+                found.add(("food", i))
         sx, sy = self.draft.start
         if min_x <= sx <= max_x and min_y <= sy <= max_y:
             found.add(("start", None))
@@ -271,6 +310,11 @@ class MapEditor:
                 wx, wy = self.draft.waypoints[index]
                 min_dx = max(min_dx, -wx); max_dx = min(max_dx, w - wx)
                 min_dy = max(min_dy, -wy); max_dy = min(max_dy, h - wy)
+            elif kind == "food" and index is not None and 0 <= index < len(self.draft.food_nodes):
+                node = self.draft.food_nodes[index]
+                b = self.draft.course.bounds
+                min_dx = max(min_dx, b.left - node.x); max_dx = min(max_dx, b.right - node.x)
+                min_dy = max(min_dy, b.top - node.y); max_dy = min(max_dy, b.bottom - node.y)
         dx = max(min_dx, min(max_dx, dx))
         dy = max(min_dy, min(max_dy, dy))
         if dx == 0.0 and dy == 0.0:
@@ -280,6 +324,8 @@ class MapEditor:
         obs_changed = False
         points = list(self.draft.waypoints)
         wps_changed = False
+        foods = list(self.draft.food_nodes)
+        food_changed = False
         new_start = self.draft.start
         start_changed = False
         for kind, index in items:
@@ -293,13 +339,18 @@ class MapEditor:
             elif kind == "waypoint" and index is not None and 0 <= index < len(points):
                 points[index] = (points[index][0] + dx, points[index][1] + dy)
                 wps_changed = True
-        if obs_changed or wps_changed or start_changed:
+            elif kind == "food" and index is not None and 0 <= index < len(foods):
+                node = foods[index]
+                foods[index] = replace(node, x=node.x + dx, y=node.y + dy)
+                food_changed = True
+        if obs_changed or wps_changed or start_changed or food_changed:
             course = replace(self.draft.course, obstacles=tuple(obstacles)) if obs_changed else self.draft.course
             self.draft = replace(
                 self.draft,
                 course=course,
                 start=new_start if start_changed else self.draft.start,
                 waypoints=tuple(points) if wps_changed else self.draft.waypoints,
+                food_nodes=tuple(foods) if food_changed else self.draft.food_nodes,
             )
 
     def _duplicate_selected(self) -> None:
@@ -407,7 +458,7 @@ class MapEditor:
         y += small.get_height() + (4 if tight else 6)
         tool_h = 28 if tight else 32
         tool_gap = 4
-        tool_cols = 5
+        tool_cols = 6
         bw = (sw - tool_gap * (tool_cols - 1)) // tool_cols
         for i, tool in enumerate(self.TOOLS):
             rect = pygame.Rect(
@@ -417,7 +468,7 @@ class MapEditor:
                 tool_h,
             )
             self._tool_buttons[tool] = rect
-            is_active = tool == self.tool
+            is_active = tool == self.tool or (tool == "Food" and self.tool == "food")
             is_hover = rect.collidepoint(mouse)
             draw_icon_button(
                 surface,
@@ -427,13 +478,14 @@ class MapEditor:
                 active=is_active,
                 focus=(self._focus == ("tool", tool)),
                 radius=RADIUS_CONTROL,
-                draw_icon_fn=draw_icon,
+                draw_icon_fn=_draw_editor_icon,
             )
             if tool == "Fill":
                 bar = pygame.Rect(rect.x + 6, rect.bottom - 4, rect.width - 12, 3)
                 pygame.draw.rect(surface, self.PALETTE[self._fill_index], bar, border_radius=1)
             if is_hover:
-                self._tool_tip = (tool, mouse)
+                tip = "Food / Energy node (+35)" if tool == "Food" else tool
+                self._tool_tip = (tip, mouse)
         y += ((len(self.TOOLS) + tool_cols - 1) // tool_cols) * (tool_h + tool_gap) + (6 if tight else 10)
 
         swatch_size = 22 if tight else 24
@@ -615,6 +667,23 @@ class MapEditor:
             pts = ((shape.cx, shape.cy),) if isinstance(shape, Circle) else shape_vertices(shape)
             if pts:
                 _text(surface, label, (self._screen(pts[0])[0] + 4, self._screen(pts[0])[1] + 3), small, TEXT if is_sel else SECONDARY)
+        scale_food = self._canvas.width / self.draft.course.width
+        for i, node in enumerate(self.draft.food_nodes):
+            fp = self._screen((node.x, node.y))
+            is_sel = ("food", i) in self.selected_items
+            r_px = max(5, round(node.radius * scale_food))
+            aura_r = r_px + 4
+            aura_surf = pygame.Surface((aura_r * 2 + 2, aura_r * 2 + 2), pygame.SRCALPHA)
+            pygame.draw.circle(aura_surf, (*FOOD_COLOR, 42), (aura_r + 1, aura_r + 1), aura_r)
+            surface.blit(aura_surf, (fp[0] - aura_r - 1, fp[1] - aura_r - 1))
+            aa_circle(surface, FOOD_COLOR, fp, aura_r, width=1)
+            aa_circle(surface, blend(COURSE, FOOD_COLOR, 0.35), fp, r_px)
+            aa_circle(surface, FOOD_COLOR, fp, r_px, width=1)
+            aa_circle(surface, FOOD_CORE, fp, max(3, r_px // 2))
+            if is_sel:
+                aa_circle(surface, TEXT, fp, aura_r + 3, width=2)
+            lbl = f"+{int(round(node.energy))}"
+            _text(surface, lbl, (fp[0] + aura_r + 3, fp[1] - small.get_height() // 2), small, FOOD_COLOR if not is_sel else TEXT)
         route = (self.draft.start, *self.draft.waypoints)
         if len(route) > 1:
             pygame.draw.lines(surface, AMBER, False, [self._screen(p) for p in route], 2)
@@ -889,6 +958,10 @@ class MapEditor:
                     before = self.draft
                     self._place_waypoint(world)
                     self._push_undo(before)
+                elif self.tool in ("Food", "food"):
+                    before = self.draft
+                    self._place_food(world)
+                    self._push_undo(before)
             return None
 
         if event.type == pygame.MOUSEMOTION:
@@ -1006,14 +1079,33 @@ class MapEditor:
         self.draft = replace(self.draft, waypoints=tuple(points))
         self._say("Waypoint added before the goal.")
 
+    def _place_food(self, point: tuple[float, float]) -> None:
+        if len(self.draft.food_nodes) >= MAX_FOOD_NODES:
+            self._say(f"Maximum of {MAX_FOOD_NODES} food nodes reached.", True)
+            return
+        b = self.draft.course.bounds
+        x, y = float(point[0]), float(point[1])
+        if not (b.left <= x <= b.right and b.top <= y <= b.bottom):
+            self._say("Place food nodes inside the course bounds.", True)
+            return
+        if any(shape_clearance((x, y), shape) < 0.0 for _, shape in self.draft.course.obstacles):
+            self._say("Food nodes cannot be placed inside an obstacle.", True)
+            return
+        node = FoodNode(x, y, radius=16.0, energy=35.0)
+        foods = (*self.draft.food_nodes, node)
+        self.draft = replace(self.draft, food_nodes=foods)
+        self.selected = ("food", len(foods) - 1)
+        self._say(f"Food node placed (+{int(round(node.energy))} energy).")
+
     def _delete_selected(self):
         if not self.selected_items:
-            self._say("Select an obstacle or route point first.")
+            self._say("Select an obstacle, route point, or food node first.")
             return
         shape_indices = sorted({idx for kind, idx in self.selected_items if kind == "shape" and idx is not None}, reverse=True)
         wp_indices = sorted({idx for kind, idx in self.selected_items if kind == "waypoint" and idx is not None}, reverse=True)
+        food_indices = sorted({idx for kind, idx in self.selected_items if kind == "food" and idx is not None}, reverse=True)
         has_start = ("start", None) in self.selected_items
-        if not shape_indices and not wp_indices:
+        if not shape_indices and not wp_indices and not food_indices:
             if has_start:
                 self._say("The start point cannot be deleted; move it instead.", True)
             self.selected = None
@@ -1033,11 +1125,18 @@ class MapEditor:
             if 0 <= index < len(points):
                 points.pop(index)
                 removed_wps += 1
+        foods = list(self.draft.food_nodes)
+        removed_foods = 0
+        for index in food_indices:
+            if 0 <= index < len(foods):
+                foods.pop(index)
+                removed_foods += 1
         self.draft = replace(
             self.draft,
             course=replace(self.draft.course, obstacles=tuple(obstacles)),
             obstacle_colors=tuple(colors) if any(c is not None for c in colors) else (),
             waypoints=tuple(points),
+            food_nodes=tuple(foods),
         )
         self.selected = None
         parts = []
@@ -1045,6 +1144,8 @@ class MapEditor:
             parts.append(f"{removed_shapes} obstacle{'s' if removed_shapes != 1 else ''}")
         if removed_wps:
             parts.append(f"{removed_wps} route point{'s' if removed_wps != 1 else ''}")
+        if removed_foods:
+            parts.append(f"{removed_foods} food node{'s' if removed_foods != 1 else ''}")
         self._say("Deleted " + " and ".join(parts) + ".")
 
     def _action(self, action: str):
@@ -1073,7 +1174,14 @@ class MapEditor:
         elif action == "New blank":
             if self._confirm_replace():
                 base = default_map()
-                empty = replace(base, name="Untitled map", course=replace(base.course, obstacles=()), waypoints=(), obstacle_colors=())
+                empty = replace(
+                    base,
+                    name="Untitled map",
+                    course=replace(base.course, obstacles=()),
+                    waypoints=(),
+                    obstacle_colors=(),
+                    food_nodes=(),
+                )
                 self._replace(empty)
                 self.saved_definition = empty
             return None

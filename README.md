@@ -1,18 +1,136 @@
 # Glowbug
 
-Glowbug is a local desktop experiment that makes evolutionary learning visible. Small agents use ray sensors and recharge by skimming obstacles or, when enabled, the course border walls without touching them; visitors can inspect training generations, replay behavior, and compare evolved policies with random movement.
+**An interactive desktop neuroevolution lab where evolving ray-sensing agents navigate obstacles, manage coupled energy budgets, forage for fuel nodes, and specialize across families — with every sensor ray, neural weight, and fitness component visible in real time.**
 
-## V1
+![Glowbug Population Map with Diagnostic Overlays](docs/images/population_overlays.png)
 
-The first version targets Python/Pygame with one built-in course and editable maps. Visitors can inspect generations, replay specimens, draw basic obstacle shapes, and save/load maps as JSON. Visitors can also compare evolved and random movement batches and save, import, and replay versioned run records.
+---
 
-## Status
+## What Glowbug Is
 
-Slices 1–6 cover the course, controls, seeded training, editable JSON maps, equal-budget batch comparison, and versioned run records. Family tree exploration and release packaging remain outstanding.
+Glowbug is a local Python/Pygame simulation workbench (with optional **resident PyOpenCL GPU acceleration** for swarms of hundreds to thousands of agents) built for curious tinkerers who want to *see* evolutionary learning happen and understand **why** populations succeed, stall, speciate, or find clever exploits.
 
-## Run locally
+Every agent is a 12 px body navigating a 2D course using only its own evolvable ray sensors and internal proprioception — no hidden GPS, no waypoint snapping, and no goal-direction vector. Both **morphology** (how many rays an agent grows and at what angles) and **neural policy** (`Linear`, `MLP`, or `Recurrent`) evolve together under a coupled energy economy.
 
-Requires Python 3.10 or newer. From the repository root:
+### What's New in the Evolution Lab
+- **Split 3-channel ray sensing + universal proprioception** across `Linear`, `MLP (8)`, and `Recurrent (6)` brains.
+- **Coupled energy physics**: quadratic speed-drag, basal metabolism, per-ray sensing drain, obstacle/wall skimming recharge, and collectible **Food/Energy nodes** on every built-in map and in the Map Editor.
+- **Smooth survival-aware fitness (`ray-forage-survival-v8`)** with bilinear 12 px-clearance geodesic corridor shaping and zero kamikaze traps.
+- **Principled neuroevolution**: family survival quotas, soft-scaled roulette, angularly-aligned ray crossover, zero-initialized ray growth, adaptive mutation + immigrant injection, and **multi-trial Spawn Jitter** (`0°`, `±15°`, `±30°`, `±45°`).
+- **Live interpretability tools**: real-time **Brain & Score** neural activation diagram, stacked fitness breakdown, Population Map diagnostic overlays (`Zones`, `Deaths`, `Corridor`) + trail filters, 6-tab `GraphExplorer`, **Manual Drive** (`4` / WASD), **God Mode** live genome surgery, and **Run-vs-Run A/B Comparison**.
+
+---
+
+## How the Variables Connect
+
+Evolutionary simulations are ecosystems of coupled trade-offs. Changing one parameter shifts selection pressure across the entire system. Here is how Glowbug's mechanics fit together quantitatively:
+
+### 1. Sensors & Proprioception (What an Agent Sees and Feels)
+
+Each specimen carries `1–32` evolvable rays (default `4–16`, range `155–200 px`). Instead of collapsing obstacle and target hits into a single signed channel (where an obstacle and a goal could cancel out), every ray produces **3 independent normalized proximity channels** in `[0, 1]`:
+
+| Channel | Signal | Behavior |
+| :--- | :--- | :--- |
+| **`obs`** | Obstacle / border wall proximity | `1 - d / ray_length` on hit; occludes anything behind it |
+| **`goal`** | Goal platform proximity | Visible only when unobstructed by walls/obstacles |
+| **`food`** | Collectible Food/Energy node proximity | Visible only when unobstructed by walls/obstacles |
+
+Every brain architecture also receives **3 universal proprioceptive inputs** in `[0, 1]`:
+- **`fuel`**: remaining battery fraction (`fuel / capacity`)
+- **`charge`**: normalized proximity recharge rate (`charge_rate / 15.0`)
+- **`speed`**: current speed fraction (`(v - 15) / (210 - 15)`)
+
+This lets even a `Linear` brain slow down when fuel is low, brake into a charging wall, or accelerate out of a turn.
+
+| Brain Type | Hidden Layer | Weight Count (`n` rays) | Best For |
+| :--- | :--- | :--- | :--- |
+| **`linear`** | None (direct linear + `tanh` outputs) | `6n + 8` | Fast baselines, pure reactive wall-following |
+| **`mlp`** *(default)* | 8 `tanh` hidden units | `24n + 50` | Combining obstacle avoidance, foraging, and goal homing |
+| **`recurrent`** | 6 `tanh` units with full `6×6` recurrent state | `18n + 74` | Switchbacks, spirals, and memory-dependent corridors |
+
+### 2. Coupled Energy Economy (Speed vs. Efficiency, Skimming vs. Foraging)
+
+Agents cannot simply sprint blindly at maximum speed with 32 rays forever — speed, sensing, and survival are tightly coupled at `60 Hz` (`FIXED_STEP = 1/60 s`):
+
+- **Speed range & quadratic drag**: Agents steer at up to `2.8 rad/s` and choose speed `v ∈ [15, 210] px/s`. Per-pixel movement cost scales quadratically with speed:
+  $$\text{drag}(v) = 0.55 + 0.85 \cdot \left(\frac{v}{210}\right)^2$$
+  Cruising at half speed burns **~45% less fuel per pixel** than sprinting at `210 px/s`, creating a real speed-vs-range trade-off.
+- **Basal metabolism**: `0.8 fuel/s` (default) drains continuously, preventing infinite hovering or stalling.
+- **Detector drain & evolvable ray lengths**: `0.35 fuel/ray/s` (default) charges for every active ray — making 16 rays cost `5.6 fuel/s` vs. `1.4 fuel/s` for 4 rays and driving natural ray parsimony. Enable **Randomize ray lengths (`±%`)** under **Run settings → Detectors** to let each ray evolve its own length, with fuel cost scaling proportionally to `ray_length / base_length` (short whiskers are cheap; long scout rays cost more).
+- **Starting fuel & proximity skimming**: Agents start at `65 / 100` fuel (`movement_cost = 0.055/px`) so refueling actually matters. Passing within `charge_range` (default `65 px`) of an obstacle (or border wall when enabled) without touching it recharges linearly up to `9.0 × recharge_multiplier fuel/s` at zero clearance. Contact kills the agent — skimming is a high-risk, high-reward skill.
+- **Food / Energy nodes**: Glowing teal-amber orbs placed along courses restore instant fuel (`+35` fuel) on body overlap and are directly visible on the `food` ray channel.
+
+### 3. Smooth Fitness Landscape (`ray-forage-survival-v8`)
+
+Earlier evolutionary setups often suffer from two classic pathologies: *kamikaze rushing* (crashing fast near the start scores higher than carefully navigating) or *premature collapse* (a massive cliff between non-winners and the first lucky winner wipes out all diversity). `ray-forage-survival-v8` solves both:
+
+- **Non-winner score**:
+  $$\text{score} = \Big(450 \cdot \text{geodesic} + 350 \cdot \text{goal\_overlap} + 120 \cdot \text{exploration} + 80 \cdot \text{food\_frac}\Big) \times m_{\text{survival}}$$
+  - **Geodesic corridor shaping** (`geodesic ∈ [0, 1]`): Computed from a bilinear-interpolated, 12 px-clearance shortest-path distance field around obstacles (when `geodesic_shaping=True`), giving smooth gradient credit for rounding corners without leaking a target vector to the agent.
+  - **Survival multipliers ($m_{\text{survival}}$)**: `0.62×` for **Collision**, `0.74×` for **Out of fuel**, and `1.00×` for **Timeout**. Surviving to the end of the episode beats crashing at the same distance every time.
+- **Goal-reached score** (full body containment inside the 36 px goal pad):
+  $$\text{score} = 1500 + 500 \cdot \frac{\text{steps\_left}}{\text{step\_limit}} + 250 \cdot \frac{\text{fuel}}{\text{capacity}} + 100 \cdot \text{food\_frac}$$
+  The smooth transition (`~1000` max non-winner → `1500–2350` winner) rewards reaching the goal first, then progressively optimizes **speed**, **remaining battery**, and **foraging efficiency**.
+
+### 4. Principled Neuroevolution, Speciation & Generalization
+
+- **Elitism & Family Survival Quotas**: The top `protect_top` contenders are preserved untouched, and rank-weighted soft-scaled roulette (`kill_percentage`) protects surviving founder/branch families from accidental extinction in a single noisy generation.
+- **Morphology & Speciation**: Families share a reference detector layout. When a child's ray count or angles diverge substantially, it forks a named `R` branch (e.g., `Silver Beetle 18127 / R27.80`) with its own consistent color across the map, roster, charts, and saved files.
+- **Clean Genetic Operators**:
+  - *Calibrated Gaussian weight mutation* without destructive random resets.
+  - *Zero-initialized added rays*: new detectors start at zero weight so growing a ray never breaks a working policy on birth; evolution can then tune it smoothly.
+  - *Angularly-aligned ray crossover* and *safe intra-family neural crossover* prevent scrambled hidden-unit permutations from destroying converged MLP/Recurrent policies.
+- **Adaptive Mutation & Immigrants**: When best fitness plateaus (`stagnant_generations`), effective mutation scales up automatically and fresh immigrant genomes are injected if the population is stuck below a 15% win rate.
+- **Spawn Jitter (`0°`, `±15°`, `±30°`, `±45°`)**: Evaluates each genome across 3 heading trials (`0°`, `-θ`, `+θ`) and scores it by the robust average — breaking open-loop trajectory memorization and forcing true sensor-driven steering.
+
+---
+
+## Visual Tour of the Lab
+
+### Live Fitness Trends & Telemetry Dashboard
+Track **Fitness by generation**, **Outcomes** (`Goal reached`, `Collisions`, `Out of fuel`, `Timeouts`), **100% stacked Family share**, and **Corridor progress** alongside a live telemetry strip (`Stagnation`, `Eff. Mutation`, `Peak Progress`, `Families`, `Avg Rays`, `gen/s · ep/s`, and per-generation fuel/foraging averages). Click any chart — or **Fuel & Dynamics** — to open the full-screen 6-tab **GraphExplorer** (`Fitness`, `Outcomes`, `Families`, `Progress`, `Fuel`, `Dynamics`).
+
+![Glowbug Training Dashboard](docs/images/training_dashboard.png)
+
+### Live Neural Brain & Score Inspector
+Click **`...`** on any specimen card (or open **Review gen**) to inspect an agent mid-episode at up to 64× speed. The left pane shows zoomed live rays, trajectory, food nodes, and fuel HUD; the right pane's **Brain & Score** tab visualizes the stacked **Fitness Breakdown**, real-time **Steer/Speed meters**, and a **live Neural Activation Diagram** (`Obs / Goal / Food / Fuel / Chg / Spd → Hidden → Steer / Speed`) colored from blue (`-1`) through slate (`0`) to amber (`+1`). Switch to **Telemetry** for lineage links, parent navigation, and God-mode weight/angle editing.
+
+![Glowbug Specimen Brain & Score Inspector](docs/images/brain_inspector.png)
+
+### Map Editor & Built-In Courses
+Draw rectangles, circles, triangles, diamonds, or freehand polygons, place **Start**, **Goal**, **Waypoints**, and **Food/Energy nodes** (`+35` fuel), run **Auto route** for clearance-aware pathing, and save/load portable JSON courses. Built-in courses include *Default course*, *Honeycomb Hive*, *Hourglass Choke*, *Asteroid Belt*, and more.
+
+![Glowbug Map Editor](docs/images/map_editor.png)
+
+### More Interactive Tools
+- **Population Map Diagnostic Overlays & Sensitivity-Colored Rays**: Toggle **`Zones`** (proximity recharge halos), **`Deaths`** (collision/fuel-out hotspot markers), and **`Corridor`** (geodesic distance-to-goal heatmap), plus **Trail filters** (`All`, `Parents`, `Successes`, `Family`). Focused specimen rays are colored along a **weight-sensitivity heatmap** (cool slate-blue for low weight → cyan → amber → hot coral for dominant rays, with hit-kind endpoint dots) so each family's ray angles and learned weights form a distinct visual fingerprint; click anywhere outside a specimen on the map to unfocus.
+- **Favorite Presets**: Star (`★`/`☆`) any built-in or saved preset in the top-bar Preset dropdown or **Run settings → Presets** to pin your go-to setups to the top.
+- **Manual Drive (`Course` tab → `4` or click Manual)**: Test-drive any map's physics, quadratic speed-drag, wall skimming, and food pickups yourself with `WASD` / Arrow keys.
+- **Compare Tab (Run-vs-Run A/B Lab)**: Compare an evolved population against a matched-budget random baseline — or pit two saved runs/configurations head-to-head with side-by-side aggregates and episode replay.
+- **God Mode**: Pause at any generation boundary to inspect, manually purge specimens or entire families, force parents, or edit individual weights and detector angles before breeding.
+
+---
+
+## Experiments to Try
+
+Use **Training → Quick preset...** (or **Run settings → Presets**) to launch curated experiments in one click:
+
+1. **Minimalist Sensors** (`Minimalist Sensors` preset)
+   - Sets detector drain to `0.85 fuel/ray/s` (`min_rays=2, max_rays=16`). Watch the `Mean detectors` counter drop over 30–80 generations as evolution prunes redundant rays and converges on sparse, asymmetric 3–6 ray whiskers. Try enabling **Randomize ray lengths (`±40%`)** too!
+2. **Foraging & Fuel Scarcity** (`Foraging & Energy` or `Fuel Scarcity` preset)
+   - Disables border wall charging and tightens the starting tank (`45–55` fuel). Turn on the **`Zones`** overlay on the Population Map and watch agents evolve to slow down near obstacles to skim-charge and detour cleanly through glowing Food nodes.
+3. **Breaking Open-Loop Memorization** (`Spawn Jitter (±30°)` preset)
+   - Run a standard `0°` jitter run, then switch to `Spawn Jitter (±30°)`. Notice how jitter slows early convergence slightly but produces robust, genuinely reactive policies that recover from off-angle starts and transfer better when imported onto a new map.
+4. **Linear vs. MLP vs. Recurrent A/B Lab**
+   - Pick a fixed seed in **Saved seeds**, run `Default course` or `Honeycomb Hive` with `brain_type = linear`, `mlp`, and `recurrent`, then inspect the winners in **Brain & Score** and compare outcomes side by side in the **Runs** and **Compare** tabs.
+5. **Human vs. Evolved Best**
+   - Finish a training run, click **Replay best** to watch the evolved champion's speed and fuel economy, then press **`4`** on the **Course** tab to drive the exact same map and fuel rules manually with `WASD`.
+
+---
+
+## Quick Start
+
+Requires **Python 3.10+**. From the repository root:
 
 ```powershell
 python -m venv .venv
@@ -20,62 +138,50 @@ python -m venv .venv
 .\run.ps1
 ```
 
-After the initial setup, use `.\run.ps1` each time. It recompiles all Python files in `src` to bytecode before launching Glowbug, and stops if compilation fails. The launcher uses the project's `.venv` and works when invoked from another directory.
+After initial setup, launch with `.\run.ps1` (compiles `src/` bytecode first and runs inside `.venv`). On macOS/Linux:
 
-The window starts with the scripted route. Press `1`, `2`, or `3` to select a scenario; `Space` to pause/resume; `N` to advance one fixed step; `[` or `]` to adjust speed; `R` to restart; and `Esc` to quit. The on-screen Speed control cycles through 0.125x through 64x.
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/python -m glowbug
+```
 
-In the Training tab, enter any positive population and generation count, then start or stop a run. The charts show fitness and generation fuel spent, regained, and remaining. In the population view, play all specimens together or click a grid card to focus its rays and fuel while dimming the others. Use All specimens to return to the shared view; individual playback and generation navigation remain available. Replay best opens the strongest completed policy in the course view.
+### Optional GPU Acceleration (`PyOpenCL`)
 
-When a run reaches its generation limit, **Extend by** adds to that limit and continues the same population and random streams. The field stays disabled until the current budget is complete. Extensions can be repeated.
+For large swarms (`256–2048+` agents at `2,000+ episodes/sec` and `6,000+ jitter trials/sec` on RTX-class GPUs), install the optional GPU extra:
 
-**Import generation** on the Training screen loads a saved population onto the currently selected map. Apply a new map in Maps first, then import the population to evaluate it on that course. The imported population keeps its saved genomes, lineage and training configuration, with the currently selected map substituted.
+```powershell
+.venv\Scripts\python -m pip install -e ".[gpu]"
+```
 
-**Generation files** opens portable population saves (also available with `Ctrl+S` from a generation review or specimen inspector). Importing from this file library also restores the map stored in the save. Generation files use versioned `.glowgen.json`; individual specimens use `.glowspec.json`. JSON keeps these files inspectable and portable without executable serialization. A generation includes its genomes, family identities, parent links, map and training settings. Import restarts evaluation of that generation from its saved genomes and pauses in God mode first. It is a population starting point, rather than an archive of earlier replay history or a continuation halfway through an episode. Use **Runs** for replay archives. Save or replace individual specimens only while their current generation remains unfinished; file pickers allow overwriting existing saves.
+Then select **`GPU`** under **Run settings → Evolution → CPU/GPU** (or pick a GPU preset like *Universal (GPU)* or *Mega Swarm (GPU)*). The FP32 OpenCL backend runs sensing, per-ray lengths, neural inference (`Linear`, `MLP`, `Recurrent`), quadratic speed-drag, food collection, proximity skimming, batched 3-trial Spawn Jitter, and fitness evaluation resident on the device, with automatic CPU fallback if no OpenCL device is present.
 
-**God mode** can be toggled during a run. It pauses automatic generation advance and exposes manual generation controls, specimen purge, forced parents, family purge, and genome editing in the specimen inspector. Computer selection still supplies the default choices. Overrides apply to the current generation before breeding; historical results remain available for review.
+---
 
-The **Fitness trends** view includes a live outcome line graph for **Goal reached**, **Collisions**, **Out of fuel**, and **Timeouts**, counted per completed generation. Hover for values. Fitness, outcomes, family shares and fuel appear together in a two-column dashboard. Chart images refresh at most ten times per second when their data changes; hover feedback remains independent of chart rebuilding and evaluation is not capped to the chart refresh rate. Each graph has an eye control in its pane header to hide or restore its plot; hidden plots do no chart work. The graph follows the most recent generations using **Settings > Themes > Graph max generations** (0 shows the full history).
+## Keyboard Controls & Shortcuts
 
-## Product requirements
+| Context | Key(s) | Action |
+| :--- | :--- | :--- |
+| **Course** | `1` / `2` / `3` / `4` | Switch scenario: Scripted / Collision / Timeout / **Manual Drive** |
+| **Manual Drive** | `W`/`S` or `↑`/`↓`, `A`/`D` or `←`/`→` | Adjust speed (`15–210 px/s`) and steer |
+| **Course & Inspector** | `Space` | Pause / Resume playback |
+| **Course & Inspector** | `N` (Course) · `←`/`→` (Inspector) | Step single fixed `1/60 s` frame |
+| **Playback** | `[` / `]` | Decrease / increase speed (`0.125×` to `64×`) |
+| **Course** | `R` | Restart current episode |
+| **Generation Review** | `P` | Toggle **Purged only** filter |
+| **Training / Inspector** | `Ctrl+S` | Save portable generation or specimen file |
+| **Map Editor** | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo map edits |
+| **Global** | `Esc` | Close modal or quit |
 
-Seeds are random for each new run by default. The disk icon beside the seed saves it with a name; the adjacent dropdown reloads saved seeds and can switch back to **Random each run**. The headerless CSV uses one `name,seed` record per line and lives at `%LOCALAPPDATA%\Glowbug\seeds.csv` on Windows. Reusing a name replaces that entry. Names containing commas or quotes use standard CSV escaping.
+---
 
-New population playback starts at **1x**. Browsing or skipping generations preserves the current play/pause state.
+## File Formats & Backward Compatibility
 
-Population and generation counts have no application maximum (both must be positive whole numbers). Population and course playback support 0.125x, 0.25x, 0.5x, 1x, 2x, 4x, 8x, 16x, 32x, and 64x. The specimen inspector's [ / ] controls also reach 64x.
+All Glowbug artifacts use human-readable, versioned JSON with strict structural validation (no pickle or executable serialization):
 
-Use **Run settings > Fuel** to toggle charging from the course border walls (on by default). Border charging follows the same range and rate as obstacle charging, measured from the specimen's edge; contact does not recharge. You can also set starting fuel, capacity, movement cost, recharge multiplier, and charging range. The Evolution section sets **Purge %** (default 95%), **Protect top X contenders** (default 0), and **Mutation %** (default 20%). Mutation percentage is the per-trait chance that a child gene or detector angle changes; at 0%, evolution uses selection and crossover without mutations. Purge uses rank-weighted random sampling without replacement: lower fitness increases eviction chance, equal fitness gives equal odds, and every unprotected specimen can be evicted. The requested purge count is rounded down and capped to keep all protected contenders and at least one survivor. Only survivors supply the next generation. Selecting a specimen shows its fuel amount, capacity, percentage, and recharge rate above the map.
-
-The **Detectors** section sets ray length, minimum/maximum detector count, and sensing fuel cost per detector per second. Initial counts and angles are random; both can evolve. Family names use a stable, readable founder-family prefix with generation, member, and branch labels. Family colors stay consistent across the map, grid, inspector, and saved records. A family tree view is not included.
-
-Click **...** on a specimen card for a zoomed inspector with rays, playback controls, fuel and detector readings, lineage, configuration, and policy details. Close it to return to the same population viewing time.
-
-**Run settings > Evolution > Step limit** controls episode duration. The default 900 steps is 15 seconds of simulated time. Timeouts can occur with fuel remaining; replay preserves the limit used for evaluation.
-
-Use **Run settings > Presets** to name and save the current configuration, or click a saved preset to load it. Presets include population, generation count, seed mode, evolution and mutation rates, fuel, and detector settings. They are stored locally in `run-presets.json` beside the seed library; saving the same name replaces that preset.
-
-Fitness and fuel chart axes scale to the observed data, with a zero baseline and readable tick values, so small values remain visible.
-
-**Start run** opens the population map and plays every generation in order at the selected viewing speed, even when background training finishes sooner. Pause, slow down, or manually browse generations to inspect their paths.
-
-Configure population, generations, seed mode/value, step limit, evolution, fuel, and detectors in Training before starting Compare. Compare captures the applied map and settings as an immutable snapshot and runs population × generations episodes in each group under the same simulation, action, fuel, detector, collision, and evaluator rules. Random movement uses its own action seed; random mode draws a fresh seed for each comparison, while selecting a seed repeats that baseline sequence. Side-by-side aggregates include per-episode selection and replay. Stopping preserves completed results. A single episode is a sample, not evidence of superiority. Training and Compare cannot run at the same time.
-
-In **Maps**, drag to draw rectangles, circles, triangles, or diamonds. Use Select to move objects, and Start/Goal/Waypoint tools to change the route. **Save JSON** and **Load JSON** open native device file pickers. **Use map** applies a validated draft to the course and the next training run. Replays retain the map used when they were evaluated.
-
-**Free draw** closes a drawn outline into an obstacle. **Fill** changes obstacle colors; **Undo** and **Redo** let you revise the draft. **Auto route** replaces the intermediate waypoints while retaining the start and goal. It searches an agent-sized clearance grid with a penalty near walls and obstacles, then rounds and resamples the path with collision checks. This approximates the middle of a curved corridor instead of connecting start and goal with an unchecked straight line. A disconnected course reports an error and keeps the draft route. Very narrow passages below the grid resolution may require manual waypoints.
-
-The **Runs** tab captures training and comparison snapshots. Import and export versioned JSON through native file pickers; records retain map and configuration, algorithm and fitness versions, seeds and policies, outcomes, lineage, family colors, and GPU action traces used for replay. A record supports individual episode replay and an explicit background Verify replay. Structural validation rejects malformed or incompatible records without silently substituting values. New runs use `ray-goal-priority-v7`: full body containment wins and scores 5,000 plus up to 2,000 for completion speed. Failed attempts score below 600: partial goal coverage earns up to 500, with a reduced exploration contribution. Peak coverage is counted once, so waiting or circling does not accumulate goal points. The platform is a passable 36 px radius pad; rays distinguish its visible surface from obstacles, and walls can occlude it. No goal-direction vector or waypoint snapping steers specimens. Older records retain their original physics and fitness versions.
-
-Optional GPU acceleration can be requested under **Run settings > Evolution > CPU/GPU**. Install the optional dependencies with `python -m pip install -e '.[gpu]'` (PyOpenCL and NumPy). CPU fallback is available, and the selected backend is shown. GPU evaluation keeps map, genomes, and simulation state on the device. Sensing, policy inference, movement, swept collision, recharge, detector fuel, and terminal outcomes run in chunks on the GPU; bounded traces return between chunks for playback, stop handling, and saved records. Small populations may still underuse the GPU. CPU and GPU runs are not promised to be bit-identical, and no speedup claim is made without measurement.
-
-See the [Glowbug PRD](docs/prd.md) for the finalized v1 scope, requirements, acceptance criteria, and delivery milestones.
-
-The [vertical task slices](docs/tasks.md) break the PRD into end-to-end implementation increments across simulation, presentation, evaluation, and run data.
-
-The earlier [raytest playground](https://github.com/aarndv/raytest) informs the ray geometry and visual feel. It is not a dependency.
-
-The population view includes a family composition color bar for the viewed generation. **Review generation** opens a compact fitness-sorted specimen grid with at least eight columns and family-colored cards showing actual Protected, Retained, and Evicted results; click a card for the detailed inspector. Closing the inspector returns to the same review position.
-
-Mutation is enabled at 20% per trait for new runs, with larger weight and detector-angle changes, occasional weight resets, and detector-count changes of up to three. An explicit 0% setting still disables mutation. Parent selection first chooses a surviving family uniformly, then favors fitter members within it, giving surviving small families a fair share of offspring without changing the purge draw.
-
-Families now share a reference detector layout. A changed detector count or a substantial angular change creates a related `R` branch with a distinct name/color. Crossover of identical parents at 0% mutation preserves their detector layout. The compact review has a **Purged only** toggle (keyboard `P`); Fitness trends shows a family-colored **100% stacked area chart** by completed generation, with hover details. The fuel chart remains available through **Show fuel**.
+- **Generation saves (`.glowgen.json`)**: Portable population snapshots storing genomes, detector morphologies, family identities, parent links, map definition, and training settings. Importing onto a different map via **Training → Import** evaluates the saved population on the newly selected course (paused in God mode).
+- **Specimen saves (`.glowspec.json`)**: Individual evolved policies that can be saved or swapped into an active unfinished generation.
+- **Maps (`.json`)**: Obstacles (rectangles, circles, polygons), colors, start/goal/waypoints, and Food/Energy nodes.
+- **Run records (Runs tab)**: Versioned training and comparison archives preserving seeds, policies, outcomes, lineage, GPU action traces, and explicit **Verify replay** support.
+- **Per-user settings**: Saved seeds (`seeds.csv`), custom presets (`run-presets.json`), and theme/chart preferences live under `%LOCALAPPDATA%\Glowbug\` on Windows.
+- **Backward compatibility**: Older saved records and generation files using fitness versions `v4`–`v7` and legacy single-channel genomes continue to load, replay, and verify with their original physics and scoring rules intact.

@@ -3,27 +3,45 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from math import exp, isfinite, log, pi, tanh
+from math import exp, isfinite, log, pi, radians, sqrt, tanh
 from queue import Empty, Queue
 import random
 from threading import Condition, Event, Thread
 from time import perf_counter
 
-from .simulation import EPISODE_LIMIT, Episode, FuelConfig, Outcome, SENSOR_RANGE, Scenario, SensorConfig
+from .simulation import (
+    AGENT_SPEED, EPISODE_LIMIT, Episode, FuelConfig, MIN_AGENT_SPEED,
+    Outcome, SENSOR_RANGE, Scenario, SensorConfig,
+)
 from .maps import MapDefinition, default_map
 from .fitness import FITNESS_VERSION, score_episode
 from .families import branch_family, founder_family, similar_detectors, specimen_name
 from .goal import GOAL_LABEL
 
 ALGORITHM_VERSION = "glowbug-goal-morphology-v3"
-DEFAULT_MUTATION_PERCENTAGE = 20.0
-
-
+DEFAULT_MUTATION_PERCENTAGE = 12.0
 
 BRAIN_TYPES = ("linear", "mlp", "recurrent")
+RAY_CHANNELS = 3        # obstacle_proximity, goal_proximity, food_proximity
+PROPRIO_INPUTS = 3      # fuel_fraction, charge_rate_norm, speed_fraction
 
 
 def brain_weight_count(n_rays: int, brain_type: str = "linear") -> int:
+    """Return parameter count for v8 split-channel + universal-proprioception brains."""
+    if brain_type == "linear":
+        # 2 outputs * (1 bias + 3*n ray weights + 3 proprio weights)
+        return 6 * n_rays + 8
+    if brain_type == "mlp":
+        # 8 h_bias + 8*(3*n) ray + 8*3 proprio + 2*(1 + 8) outputs
+        return 24 * n_rays + 50
+    if brain_type == "recurrent":
+        # 6 h_bias + 6*(3*n) ray + 6*3 proprio + 36 recurrent + 2*(1 + 6) outputs
+        return 18 * n_rays + 74
+    raise ValueError(f"Unsupported brain_type: {brain_type}")
+
+
+def legacy_brain_weight_count(n_rays: int, brain_type: str = "linear") -> int:
+    """Return parameter count for legacy pre-v8 single-channel brains."""
     if brain_type == "linear":
         return 2 * n_rays + 2
     if brain_type == "mlp":
@@ -33,33 +51,80 @@ def brain_weight_count(n_rays: int, brain_type: str = "linear") -> int:
     raise ValueError(f"Unsupported brain_type: {brain_type}")
 
 
+def is_valid_weight_count(weight_len: int, n_rays: int, brain_type: str = "linear") -> bool:
+    return weight_len in (brain_weight_count(n_rays, brain_type), legacy_brain_weight_count(n_rays, brain_type))
+
+
 @dataclass(frozen=True)
 class PolicyGenome:
     weights: tuple[float, ...]
     ray_angles: tuple[float, ...]
     brain_type: str = "linear"
+    ray_lengths: tuple[float, ...] = ()
 
     def __len__(self) -> int:
         return len(self.weights)
+
+    def effective_ray_lengths(self, base_length: float) -> tuple[float, ...]:
+        if len(self.ray_lengths) == len(self.ray_angles):
+            return self.ray_lengths
+        return (float(base_length),) * len(self.ray_angles)
+
+    def ray_sensitivities(self) -> tuple[float, ...]:
+        """Return normalized [0.0, 1.0] per-ray sensitivity from L2 norm of outgoing weights."""
+        n = len(self.ray_angles)
+        if n == 0:
+            return ()
+        w = self.weights
+        is_legacy = len(w) == legacy_brain_weight_count(n, self.brain_type)
+        is_v8 = len(w) == brain_weight_count(n, self.brain_type)
+        if not is_legacy and not is_v8:
+            return (0.0,) * n
+        mags: list[float] = []
+        if self.brain_type == "linear":
+            if is_legacy:
+                for r in range(n):
+                    mags.append(sqrt(w[1 + r] ** 2 + w[2 + n + r] ** 2))
+            else:
+                stride = 3 * n + 4
+                for r in range(n):
+                    t0 = 1 + 3 * r
+                    s0 = stride + 1 + 3 * r
+                    sq = (
+                        w[t0] ** 2 + w[t0 + 1] ** 2 + w[t0 + 2] ** 2
+                        + w[s0] ** 2 + w[s0 + 1] ** 2 + w[s0 + 2] ** 2
+                    )
+                    mags.append(sqrt(sq))
+        else:
+            h = 8 if self.brain_type == "mlp" else 6
+            block = h if is_legacy else (RAY_CHANNELS * h)
+            for r in range(n):
+                start = h + r * block
+                mags.append(sqrt(sum(v * v for v in w[start:start + block])))
+        peak = max(mags, default=0.0)
+        if peak <= 1e-12:
+            return (0.0,) * n
+        return tuple(max(0.0, min(1.0, m / peak)) for m in mags)
 
 
 @dataclass(frozen=True)
 class TrainingConfig:
     seed: int
-    population_size: int
-    generation_limit: int
+    population_size: int = 48
+    generation_limit: int = 25
     fuel_config: FuelConfig = FuelConfig()
     map_definition: MapDefinition = field(default_factory=default_map)
-    kill_percentage: float = 95.0
+    kill_percentage: float = 80.0
     sensor_config: SensorConfig = field(default_factory=SensorConfig)
     step_limit: int = EPISODE_LIMIT
     mutation_percentage: float = DEFAULT_MUTATION_PERCENTAGE
     evaluation_backend: str = "cpu"
-    protect_top: int = 0
+    protect_top: int = 4
     goal_platform_enabled: bool = True
-    brain_type: str = "linear"
-    geodesic_shaping: bool = False
-    adaptive_mutation: bool = False
+    brain_type: str = "mlp"
+    geodesic_shaping: bool = True
+    adaptive_mutation: bool = True
+    spawn_jitter_deg: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.goal_platform_enabled, bool):
@@ -70,6 +135,8 @@ class TrainingConfig:
             raise ValueError("geodesic_shaping must be boolean")
         if not isinstance(self.adaptive_mutation, bool):
             raise ValueError("adaptive_mutation must be boolean")
+        if not isfinite(self.spawn_jitter_deg) or not 0.0 <= self.spawn_jitter_deg <= 180.0:
+            raise ValueError("spawn_jitter_deg must be finite and between 0 and 180")
         if self.evaluation_backend not in ("cpu", "gpu"):
             raise ValueError("Evaluation backend must be cpu or gpu")
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in (self.population_size, self.generation_limit)):
@@ -117,6 +184,10 @@ class EpisodeResult:
     peak_goal_overlap: float = 0.0
     peak_goal_progress: float = 0.0
     geodesic_shaping: bool = False
+    food_collected_count: int = 0
+    food_unique_count: int = 0
+    food_fuel_gained: float = 0.0
+    spawn_jitter_deg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -153,9 +224,15 @@ def summarize_results(results) -> ResultsSummary:
 class RandomMovementPolicy:
     """Uniform random steering and speed, replayable from an independent seed."""
 
-    def __init__(self, seed: int, ray_angles: tuple[float, ...] | None = None) -> None:
+    def __init__(
+        self,
+        seed: int,
+        ray_angles: tuple[float, ...] | None = None,
+        ray_lengths: tuple[float, ...] = (),
+    ) -> None:
         self.seed = seed
         self.ray_angles = ray_angles if ray_angles is not None else tuple(index * 2 * pi / 12 for index in range(12))
+        self.ray_lengths = tuple(ray_lengths)
         self._step = 0
 
     def set_step(self, step: int) -> None:
@@ -163,7 +240,7 @@ class RandomMovementPolicy:
 
     def act(self, readings) -> tuple[float, float]:
         rng = random.Random((self.seed + self._step) & ((1 << 64) - 1))
-        return rng.uniform(-1.0, 1.0), rng.uniform(60.0, 210.0)
+        return rng.uniform(-1.0, 1.0), rng.uniform(MIN_AGENT_SPEED, AGENT_SPEED)
 
     def reset(self) -> None:
         self._step = 0
@@ -172,9 +249,13 @@ class RandomMovementPolicy:
 def policy_for_result(result: EpisodeResult):
     """Create a policy reproducing the recorded episode, including random actions."""
     if result.action_trace:
-        policy = RecordedPolicy(result.action_trace, result.genome.ray_angles, result.sensor_config)
+        policy = RecordedPolicy(
+            result.action_trace, result.genome.ray_angles, result.sensor_config, result.genome.ray_lengths
+        )
     elif result.baseline_action_seed is not None:
-        policy = RandomMovementPolicy(result.baseline_action_seed, result.genome.ray_angles)
+        policy = RandomMovementPolicy(
+            result.baseline_action_seed, result.genome.ray_angles, result.genome.ray_lengths
+        )
     else:
         policy = ReactivePolicy(result.genome, result.sensor_config)
     policy.goal_platform_enabled = result.goal_platform_enabled
@@ -184,9 +265,10 @@ def policy_for_result(result: EpisodeResult):
 class RecordedPolicy:
     """Replay evaluated GPU actions through the authoritative CPU dynamics."""
 
-    def __init__(self, actions, ray_angles, sensor_config):
+    def __init__(self, actions, ray_angles, sensor_config, ray_lengths: tuple[float, ...] = ()):
         self.actions = actions
         self.ray_angles = ray_angles
+        self.ray_lengths = tuple(ray_lengths)
         self.sensor_config = sensor_config
         self._step = 0
 
@@ -230,79 +312,202 @@ class GenerationSummary:
     effective_mutation: float = 0.0
     active_families: int = 0
     generation_seconds: float = 0.0
+    mean_food_collected: float = 0.0
+    mean_food_fuel_gained: float = 0.0
 
 
 class ReactivePolicy:
-    """Steering/speed policy (linear, MLP, or recurrent) driven by evolved ray readings."""
+    """Steering/speed policy (linear, MLP, or recurrent) driven by split ray channels & proprioception."""
 
     def __init__(self, genome: PolicyGenome | tuple[float, ...], sensor_config: SensorConfig | None = None) -> None:
         # Accept a fixed 12-ray weight tuple for callers constructing policies directly.
         if not isinstance(genome, PolicyGenome):
             n = 12
-            if len(genome) != 2 * n + 2:
-                raise ValueError(f"Expected {2*n+2} policy values, got {len(genome)}")
+            if not is_valid_weight_count(len(genome), n, "linear"):
+                raise ValueError(f"Expected {brain_weight_count(n, 'linear')} or {legacy_brain_weight_count(n, 'linear')} policy values, got {len(genome)}")
             genome = PolicyGenome(tuple(genome), tuple(i * 2 * pi / n for i in range(n)))
         n = len(genome.ray_angles)
         expected = brain_weight_count(n, genome.brain_type)
-        if len(genome.weights) != expected:
-            raise ValueError(f"Policy weights must contain {expected} values for {genome.brain_type} with {n} rays")
+        legacy_expected = legacy_brain_weight_count(n, genome.brain_type)
+        if len(genome.weights) == expected:
+            self._legacy = False
+        elif len(genome.weights) == legacy_expected:
+            self._legacy = True
+        else:
+            raise ValueError(f"Policy weights must contain {expected} (or legacy {legacy_expected}) values for {genome.brain_type} with {n} rays")
         self.genome = genome
         self.ray_angles = genome.ray_angles
+        self.ray_lengths = genome.ray_lengths
         self.brain_type = genome.brain_type
         self.sensor_config = sensor_config if sensor_config is not None else SensorConfig()
         self._fuel_fraction = 1.0
+        self._charge_rate_norm = 0.0
+        self._speed_fraction = 0.5
         self._hidden = [0.0] * 6
 
     def reset(self) -> None:
         self._fuel_fraction = 1.0
+        self._charge_rate_norm = 0.0
+        self._speed_fraction = 0.5
         self._hidden = [0.0] * 6
 
     def set_fuel(self, fraction: float) -> None:
         self._fuel_fraction = float(fraction)
 
-    def act(self, readings) -> tuple[float, float]:
+    def set_proprioception(self, fuel_frac: float, charge_rate_norm: float, speed_frac: float) -> None:
+        self._fuel_fraction = float(fuel_frac)
+        self._charge_rate_norm = float(charge_rate_norm)
+        self._speed_fraction = float(speed_frac)
+
+    def _extract_channels(self, readings) -> tuple[list[float], list[float], list[float]]:
+        eff_lengths = self.genome.effective_ray_lengths(self.sensor_config.ray_length)
+        obs_vals: list[float] = []
+        goal_vals: list[float] = []
+        food_vals: list[float] = []
+        for idx, reading in enumerate(readings):
+            ray_len = eff_lengths[idx] if idx < len(eff_lengths) else self.sensor_config.ray_length
+            if hasattr(reading, "obstacle_proximity") and (
+                reading.obstacle_proximity != 0.0 or reading.goal_proximity != 0.0
+                or reading.food_proximity != 0.0 or getattr(reading, "hit_kind", "none") != "none"
+            ):
+                obs_vals.append(float(reading.obstacle_proximity))
+                goal_vals.append(float(reading.goal_proximity))
+                food_vals.append(float(reading.food_proximity))
+            elif reading.result.distance is not None:
+                prox = max(0.0, min(1.0, (ray_len - reading.result.distance) / ray_len))
+                if reading.result.hit_label == GOAL_LABEL:
+                    obs_vals.append(0.0)
+                    goal_vals.append(prox)
+                    food_vals.append(0.0)
+                else:
+                    obs_vals.append(prox)
+                    goal_vals.append(0.0)
+                    food_vals.append(0.0)
+            else:
+                obs_vals.append(0.0)
+                goal_vals.append(0.0)
+                food_vals.append(0.0)
+        return obs_vals, goal_vals, food_vals
+
+    def _forward(
+        self, readings, fuel_frac: float, charge_rate_norm: float, speed_frac: float, *, commit_hidden: bool
+    ) -> tuple[float, float, list[float], list[float], list[float], list[float]]:
         n = len(self.ray_angles)
-        ray_len = self.sensor_config.ray_length
-        proximity = [
-            (-1.0 if reading.result.hit_label == GOAL_LABEL else 1.0) * max(0.0, min(1.0, (ray_len - reading.result.distance) / ray_len))
-            if reading.result.distance is not None else 0.0
-            for reading in readings
-        ]
         w = self.genome.weights
+        obs_vals, goal_vals, food_vals = self._extract_channels(readings)
+
+        if self._legacy:
+            eff_lengths = self.genome.effective_ray_lengths(self.sensor_config.ray_length)
+            proximity = [
+                (-1.0 if reading.result.hit_label == GOAL_LABEL else 1.0) * max(0.0, min(1.0, (ray_len - reading.result.distance) / ray_len))
+                if reading.result.distance is not None else 0.0
+                for reading, ray_len in zip(readings, eff_lengths)
+            ]
+            hidden_out: list[float] = []
+            if self.brain_type == "linear":
+                turn_signal = w[0] + sum(weight * value for weight, value in zip(w[1:1 + n], proximity))
+                speed_signal = w[1 + n] + sum(weight * value for weight, value in zip(w[2 + n:2 + 2 * n], proximity))
+            elif self.brain_type == "mlp":
+                h = list(w[:8])
+                for r, val in enumerate(proximity):
+                    base = 8 + r * 8
+                    for k in range(8):
+                        h[k] += w[base + k] * val
+                wf = 8 + n * 8
+                out = wf + 8
+                turn_signal = w[out]
+                speed_signal = w[out + 9]
+                hidden_out = [0.0] * 8
+                for k in range(8):
+                    hv = tanh(h[k] + w[wf + k] * fuel_frac)
+                    hidden_out[k] = hv
+                    turn_signal += w[out + 1 + k] * hv
+                    speed_signal += w[out + 10 + k] * hv
+            else:
+                h = list(w[:6])
+                for r, val in enumerate(proximity):
+                    base = 6 + r * 6
+                    for k in range(6):
+                        h[k] += w[base + k] * val
+                wf = 6 + n * 6
+                wrec = wf + 6
+                out = wrec + 36
+                prev = self._hidden
+                h_new = [0.0] * 6
+                turn_signal = w[out]
+                speed_signal = w[out + 7]
+                for k in range(6):
+                    acc = h[k] + w[wf + k] * fuel_frac
+                    row = wrec + k * 6
+                    for j in range(6):
+                        acc += w[row + j] * prev[j]
+                    hv = tanh(acc)
+                    h_new[k] = hv
+                    turn_signal += w[out + 1 + k] * hv
+                    speed_signal += w[out + 8 + k] * hv
+                if commit_hidden:
+                    self._hidden = h_new
+                hidden_out = h_new
+            steering = tanh(turn_signal)
+            speed_signal = max(-8.0, min(8.0, speed_signal))
+            speed = 60.0 + 150.0 / (1.0 + exp(-speed_signal))
+            return steering, speed, hidden_out, obs_vals, goal_vals, food_vals
+
+        # v8 split-channel (obs, goal, food per ray) + universal proprioception (fuel, charge_rate, speed)
+        prop = (fuel_frac, charge_rate_norm, speed_frac)
+        hidden_out = []
         if self.brain_type == "linear":
-            turn_signal = w[0] + sum(weight * value for weight, value in zip(w[1:1 + n], proximity))
-            speed_signal = w[1 + n] + sum(weight * value for weight, value in zip(w[2 + n:2 + 2 * n], proximity))
+            stride = 3 * n + 4
+            turn_signal = w[0]
+            speed_signal = w[stride]
+            for r in range(n):
+                o, g, f = obs_vals[r], goal_vals[r], food_vals[r]
+                ti = 1 + r * 3
+                si = stride + 1 + r * 3
+                turn_signal += w[ti] * o + w[ti + 1] * g + w[ti + 2] * f
+                speed_signal += w[si] * o + w[si + 1] * g + w[si + 2] * f
+            tp = 1 + 3 * n
+            sp = stride + 1 + 3 * n
+            turn_signal += w[tp] * prop[0] + w[tp + 1] * prop[1] + w[tp + 2] * prop[2]
+            speed_signal += w[sp] * prop[0] + w[sp + 1] * prop[1] + w[sp + 2] * prop[2]
         elif self.brain_type == "mlp":
             h = list(w[:8])
-            for r, val in enumerate(proximity):
-                base = 8 + r * 8
+            for r in range(n):
+                o, g, f = obs_vals[r], goal_vals[r], food_vals[r]
+                b0 = 8 + (r * 3) * 8
+                b1 = b0 + 8
+                b2 = b1 + 8
                 for k in range(8):
-                    h[k] += w[base + k] * val
-            wf = 8 + n * 8
-            out = wf + 8
-            fuel_frac = self._fuel_fraction
+                    h[k] += w[b0 + k] * o + w[b1 + k] * g + w[b2 + k] * f
+            wp = 8 + 24 * n
+            out = wp + 24
             turn_signal = w[out]
             speed_signal = w[out + 9]
+            hidden_out = [0.0] * 8
             for k in range(8):
-                hv = tanh(h[k] + w[wf + k] * fuel_frac)
+                acc = h[k] + w[wp + k] * prop[0] + w[wp + 8 + k] * prop[1] + w[wp + 16 + k] * prop[2]
+                hv = tanh(acc)
+                hidden_out[k] = hv
                 turn_signal += w[out + 1 + k] * hv
                 speed_signal += w[out + 10 + k] * hv
         else:
             h = list(w[:6])
-            for r, val in enumerate(proximity):
-                base = 6 + r * 6
+            for r in range(n):
+                o, g, f = obs_vals[r], goal_vals[r], food_vals[r]
+                b0 = 6 + (r * 3) * 6
+                b1 = b0 + 6
+                b2 = b1 + 6
                 for k in range(6):
-                    h[k] += w[base + k] * val
-            wf = 6 + n * 6
-            wrec = wf + 6
+                    h[k] += w[b0 + k] * o + w[b1 + k] * g + w[b2 + k] * f
+            wp = 6 + 18 * n
+            wrec = wp + 18
             out = wrec + 36
-            fuel_frac = self._fuel_fraction
             prev = self._hidden
             h_new = [0.0] * 6
             turn_signal = w[out]
             speed_signal = w[out + 7]
             for k in range(6):
-                acc = h[k] + w[wf + k] * fuel_frac
+                acc = h[k] + w[wp + k] * prop[0] + w[wp + 6 + k] * prop[1] + w[wp + 12 + k] * prop[2]
                 row = wrec + k * 6
                 for j in range(6):
                     acc += w[row + j] * prev[j]
@@ -310,36 +515,111 @@ class ReactivePolicy:
                 h_new[k] = hv
                 turn_signal += w[out + 1 + k] * hv
                 speed_signal += w[out + 8 + k] * hv
-            self._hidden = h_new
+            if commit_hidden:
+                self._hidden = h_new
+            hidden_out = h_new
+
         steering = tanh(turn_signal)
         speed_signal = max(-8.0, min(8.0, speed_signal))
-        return steering, 60.0 + 150.0 / (1.0 + exp(-speed_signal))
+        speed = MIN_AGENT_SPEED + (AGENT_SPEED - MIN_AGENT_SPEED) / (1.0 + exp(-speed_signal))
+        return steering, speed, hidden_out, obs_vals, goal_vals, food_vals
+
+    def inspect_activations(
+        self,
+        readings,
+        fuel_frac: float | None = None,
+        charge_rate_norm: float | None = None,
+        speed_frac: float | None = None,
+    ) -> dict[str, object]:
+        """Read-only forward pass for SpecimenInspector; never mutates recurrent state."""
+        ff = self._fuel_fraction if fuel_frac is None else float(fuel_frac)
+        cf = self._charge_rate_norm if charge_rate_norm is None else float(charge_rate_norm)
+        sf = self._speed_fraction if speed_frac is None else float(speed_frac)
+        steering, speed, hidden, obs_vals, goal_vals, food_vals = self._forward(
+            readings, ff, cf, sf, commit_hidden=False
+        )
+        return {
+            "brain_type": self.brain_type,
+            "legacy": self._legacy,
+            "ray_obs": tuple(obs_vals),
+            "ray_goal": tuple(goal_vals),
+            "ray_food": tuple(food_vals),
+            "proprioception": (ff, cf, sf),
+            "hidden": tuple(hidden),
+            "prev_hidden": tuple(self._hidden) if self.brain_type == "recurrent" else (),
+            "steering": steering,
+            "speed": speed,
+        }
+
+    def act(self, readings) -> tuple[float, float]:
+        steering, speed, _, _, _, _ = self._forward(
+            readings, self._fuel_fraction, self._charge_rate_norm, self._speed_fraction, commit_hidden=True
+        )
+        return steering, speed
 
 
-def evaluate_policy(config: TrainingConfig, policy, genome: PolicyGenome, generation: int,
-                    candidate: int, family_name: str, codename: str,
-                    parent_codes: tuple[str, ...] = (), stop_event: Event | None = None,
-                    baseline_action_seed: int | None = None) -> EpisodeResult | None:
-    """Run one policy through the shared simulator and fitness path."""
-    episode = Episode(Scenario.SCRIPTED, policy=policy, fuel_config=config.fuel_config,
-                      map_definition=config.map_definition, sensor_config=config.sensor_config,
-                      step_limit=config.step_limit, goal_platform_enabled=config.goal_platform_enabled)
+def _run_episode(config: TrainingConfig, policy, stop_event: Event | None = None,
+                 heading_offset: float = 0.0, start_offset: tuple[float, float] = (0.0, 0.0)) -> Episode | None:
+    reset = getattr(policy, "reset", None)
+    if reset is not None:
+        reset()
+    episode = Episode(
+        Scenario.SCRIPTED, policy=policy, fuel_config=config.fuel_config,
+        map_definition=config.map_definition, sensor_config=config.sensor_config,
+        step_limit=config.step_limit, goal_platform_enabled=config.goal_platform_enabled,
+        start_offset=start_offset, heading_offset=heading_offset,
+    )
     while not episode.terminal and episode.steps < episode.step_limit:
         if stop_event is not None and stop_event.is_set():
             return None
         episode.step()
     if not episode.terminal:
         episode.outcome = Outcome.TIMEOUT
-    return result_from_episode(config, episode, genome, generation, candidate,
-                               family_name, codename, parent_codes, baseline_action_seed)
+    return episode
+
+
+def evaluate_policy(config: TrainingConfig, policy, genome: PolicyGenome, generation: int,
+                    candidate: int, family_name: str, codename: str,
+                    parent_codes: tuple[str, ...] = (), stop_event: Event | None = None,
+                    baseline_action_seed: int | None = None) -> EpisodeResult | None:
+    """Run one policy through the shared simulator and fitness path (with optional multi-trial jitter)."""
+    jitter_deg = float(getattr(config, "spawn_jitter_deg", 0.0))
+    central = _run_episode(config, policy, stop_event=stop_event, heading_offset=0.0)
+    if central is None:
+        return None
+    if jitter_deg <= 0.0:
+        return result_from_episode(config, central, genome, generation, candidate,
+                                   family_name, codename, parent_codes, baseline_action_seed)
+    geodesic_shaping = bool(getattr(config, "geodesic_shaping", False))
+    jitter_rad = radians(jitter_deg)
+    f0 = score_episode(central, version=FITNESS_VERSION, geodesic_shaping=geodesic_shaping)
+    trial_pos = _run_episode(config, policy, stop_event=stop_event, heading_offset=jitter_rad)
+    if trial_pos is None:
+        return None
+    trial_neg = _run_episode(config, policy, stop_event=stop_event, heading_offset=-jitter_rad)
+    if trial_neg is None:
+        return None
+    f_pos = score_episode(trial_pos, version=FITNESS_VERSION, geodesic_shaping=geodesic_shaping)
+    f_neg = score_episode(trial_neg, version=FITNESS_VERSION, geodesic_shaping=geodesic_shaping)
+    mean_f = (f0 + f_pos + f_neg) / 3.0
+    min_f = min(f0, f_pos, f_neg)
+    combined_fitness = 0.7 * mean_f + 0.3 * min_f
+    return result_from_episode(
+        config, central, genome, generation, candidate,
+        family_name, codename, parent_codes, baseline_action_seed,
+        fitness_override=combined_fitness,
+    )
 
 
 def result_from_episode(config, episode, genome, generation, candidate, family_name,
                         codename, parent_codes=(), baseline_action_seed=None,
-                        evaluation_backend="cpu", action_trace=(), fitness_version=FITNESS_VERSION):
+                        evaluation_backend="cpu", action_trace=(), fitness_version=FITNESS_VERSION,
+                        fitness_override: float | None = None):
     """Freeze an evaluated episode using the same versioned scoring for every backend."""
     geodesic_shaping = bool(getattr(config, "geodesic_shaping", False))
-    fitness = score_episode(episode, version=fitness_version, geodesic_shaping=geodesic_shaping)
+    fitness = float(fitness_override) if fitness_override is not None else score_episode(
+        episode, version=fitness_version, geodesic_shaping=geodesic_shaping
+    )
     peak_progress = 1.0 if episode.outcome is Outcome.SUCCESS else float(getattr(episode, "peak_goal_progress", 0.0))
     return EpisodeResult(config.seed, generation, candidate, episode.outcome, episode.steps,
                          episode.score, fitness, genome, tuple(episode.path),
@@ -350,7 +630,11 @@ def result_from_episode(config, episode, genome, generation, candidate, family_n
                          codename, parent_codes, episode.step_limit, baseline_action_seed,
                          fitness_version, evaluation_backend, tuple(action_trace), episode.goal_platform_enabled,
                          episode.peak_goal_overlap if episode.goal_platform_enabled else 0.0,
-                         peak_progress, geodesic_shaping)
+                         peak_progress, geodesic_shaping,
+                         int(getattr(episode, "food_collected_count", 0)),
+                         int(getattr(episode, "food_unique_count", 0)),
+                         float(getattr(episode, "food_fuel_gained", 0.0)),
+                         float(getattr(config, "spawn_jitter_deg", 0.0)))
 
 
 def baseline_seed(seed: int) -> int:
@@ -776,30 +1060,42 @@ class TrainingRun:
         config = sensor_config if sensor_config is not None else SensorConfig()
         n = rng.randint(config.min_rays, config.max_rays)
         angles = tuple(sorted(rng.uniform(0.0, 2 * pi) for _ in range(n)))
+        if config.randomize_ray_lengths and config.ray_length_jitter_pct > 0.0:
+            lo, hi = config.ray_length_bounds()
+            ray_lengths: tuple[float, ...] = tuple(rng.uniform(lo, hi) for _ in range(n))
+        else:
+            ray_lengths = ()
         if brain_type == "linear":
-            weights = (rng.uniform(-.25, .25), *(rng.uniform(-.8, .8) for _ in range(n)),
-                       rng.uniform(-.5, .8), *(rng.uniform(-.35, .35) for _ in range(n)))
-            return PolicyGenome(tuple(weights), angles, "linear")
+            # turn: bias + 3*n ray channels + 3 proprio; speed: bias + 3*n ray channels + 3 proprio
+            weights = (
+                rng.uniform(-0.25, 0.25),
+                *(rng.uniform(-0.6, 0.6) for _ in range(3 * n)),
+                *(rng.uniform(-0.35, 0.35) for _ in range(3)),
+                rng.uniform(-0.3, 0.7),
+                *(rng.uniform(-0.35, 0.35) for _ in range(3 * n)),
+                *(rng.uniform(-0.35, 0.35) for _ in range(3)),
+            )
+            return PolicyGenome(tuple(weights), angles, "linear", ray_lengths)
         if brain_type == "mlp":
-            # 8 h_bias + 8*n w_in + 8 w_fuel + 1 turn_bias + 8 w_out_turn + 1 speed_bias + 8 w_out_speed
+            # 8 h_bias + 8*3*n ray + 8*3 proprio + 1 turn_bias + 8 w_out_turn + 1 speed_bias + 8 w_out_speed
             weights = (
                 *(rng.uniform(-0.3, 0.3) for _ in range(8)),
-                *(rng.uniform(-0.7, 0.7) for _ in range(8 * n)),
-                *(rng.uniform(-0.5, 0.5) for _ in range(8)),
-                rng.uniform(-0.25, 0.25), *(rng.uniform(-0.6, 0.6) for _ in range(8)),
-                rng.uniform(-0.3, 0.6), *(rng.uniform(-0.5, 0.5) for _ in range(8)),
+                *(rng.uniform(-0.55, 0.55) for _ in range(24 * n)),
+                *(rng.uniform(-0.4, 0.4) for _ in range(24)),
+                rng.uniform(-0.25, 0.25), *(rng.uniform(-0.55, 0.55) for _ in range(8)),
+                rng.uniform(-0.2, 0.6), *(rng.uniform(-0.5, 0.5) for _ in range(8)),
             )
-            return PolicyGenome(weights, angles, "mlp")
-        # recurrent: 6 h_bias + 6*n w_in + 6 w_fuel + 36 w_rec + 1 turn_bias + 6 w_out_turn + 1 speed_bias + 6 w_out_speed
+            return PolicyGenome(weights, angles, "mlp", ray_lengths)
+        # recurrent: 6 h_bias + 6*3*n ray + 6*3 proprio + 36 w_rec + 1 turn_bias + 6 w_out_turn + 1 speed_bias + 6 w_out_speed
         weights = (
             *(rng.uniform(-0.3, 0.3) for _ in range(6)),
-            *(rng.uniform(-0.7, 0.7) for _ in range(6 * n)),
-            *(rng.uniform(-0.5, 0.5) for _ in range(6)),
-            *(rng.uniform(-0.4, 0.4) for _ in range(36)),
-            rng.uniform(-0.25, 0.25), *(rng.uniform(-0.6, 0.6) for _ in range(6)),
-            rng.uniform(-0.3, 0.6), *(rng.uniform(-0.5, 0.5) for _ in range(6)),
+            *(rng.uniform(-0.55, 0.55) for _ in range(18 * n)),
+            *(rng.uniform(-0.4, 0.4) for _ in range(18)),
+            *(rng.uniform(-0.35, 0.35) for _ in range(36)),
+            rng.uniform(-0.25, 0.25), *(rng.uniform(-0.55, 0.55) for _ in range(6)),
+            rng.uniform(-0.2, 0.6), *(rng.uniform(-0.5, 0.5) for _ in range(6)),
         )
-        return PolicyGenome(weights, angles, "recurrent")
+        return PolicyGenome(weights, angles, "recurrent", ray_lengths)
 
     def _evaluate(self, genome: PolicyGenome | tuple[float, ...], generation: int, candidate: int, family_name: str | None = None, codename: str | None = None, parent_codes: tuple[str, ...] = ()) -> EpisodeResult | None:
         if not isinstance(genome, PolicyGenome):
@@ -851,6 +1147,8 @@ class TrainingRun:
             protected, protect_top,
             best_prog, med_prog, (b0, b1, b2, b3),
             stagnant_generations, effective_mutation, active_families, generation_seconds,
+            sum(getattr(r, "food_collected_count", 0) for r in results) / n,
+            sum(getattr(r, "food_fuel_gained", 0.0) for r in results) / n,
         )
 
     @staticmethod
@@ -860,7 +1158,7 @@ class TrainingRun:
 
     @staticmethod
     def _breed_named(results: list[EpisodeResult], rng: random.Random, name_rng: random.Random, kill_percentage: float, sensor_config: SensorConfig, next_generation: int, mutation_percentage: float = 0.0, survivor_candidates: tuple[int, ...] | None = None, family_anchors=None, *, immigrants: int = 0, brain_type: str = "linear") -> tuple[list[PolicyGenome], list[str], list[tuple[str,...]]]:
-        ranked = sorted(results, key=lambda r:r.fitness, reverse=True)
+        ranked = sorted(results, key=lambda r: (-r.fitness, r.candidate))
         if survivor_candidates is None:
             survivor_candidates = select_survivors(ranked, kill_percentage, 0, random.Random(0))
         survivor_ids = set(survivor_candidates)
@@ -868,27 +1166,43 @@ class TrainingRun:
         genomes = [r.genome for r in survivors]
         families = [r.family_name for r in survivors]
         parents: list[tuple[str,...]] = [(r.codename,) for r in survivors]
-        family_pools = {}
+        family_pools: dict[str, list[EpisodeResult]] = {}
         for specimen in survivors:
             family_pools.setdefault(specimen.family_name, []).append(specimen)
         pools = list(family_pools.values())
-        pool_weights = [max(1e-3, max(r.fitness for r in pool)) for pool in pools]
+        # Soft-scaled (sqrt) fitness weighting prevents a single lucky outlier from
+        # monopolizing 95% of offspring while still strongly favoring fitter lineages.
+        pool_weights = [sqrt(max(1.0, max(r.fitness for r in pool))) for pool in pools]
         anchors = family_anchors if family_anchors is not None else {}
         for specimen in results:
             anchors.setdefault(specimen.family_name, specimen.genome.ray_angles)
-        def pick_from(pool):
-            return max(rng.sample(pool, k=min(2, len(pool))), key=lambda r: r.fitness)
-        def pick_pool():
+
+        def pick_from(pool: list[EpisodeResult], exclude: EpisodeResult | None = None) -> EpisodeResult:
+            candidates = [r for r in pool if r is not exclude] if (exclude is not None and len(pool) > 1) else pool
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) == 2:
+                first, second = (candidates[0], candidates[1]) if candidates[0].fitness >= candidates[1].fitness else (candidates[1], candidates[0])
+                return first if rng.random() < 0.75 else second
+            pair = rng.sample(candidates, k=2)
+            first, second = (pair[0], pair[1]) if pair[0].fitness >= pair[1].fitness else (pair[1], pair[0])
+            return first if rng.random() < 0.85 else second
+
+        def pick_pool() -> list[EpisodeResult]:
             return rng.choices(pools, weights=pool_weights, k=1)[0]
+
         target_breed = max(len(genomes), len(results) - max(0, immigrants))
         while len(genomes) < target_breed:
             pool_a = pick_pool()
             a = pick_from(pool_a)
-            # Prefer intra-family breeding (75%) to preserve compatible ray layouts,
-            # while keeping 25% cross-family crossover for exploration.
-            pool_b = pool_a if rng.random() < 0.75 else pick_pool()
-            b = pick_from(pool_b)
-            child = _crossbreed(a.genome, b.genome, rng, sensor_config, mutation_percentage)
+            # Prefer intra-family breeding (75%) to preserve compatible ray layouts & hidden units,
+            # while keeping 25% cross-family breeding for exploration.
+            pool_b = pool_a if (len(pools) == 1 or rng.random() < 0.75) else pick_pool()
+            b = pick_from(pool_b, exclude=a)
+            if b.fitness > a.fitness:
+                a, b = b, a
+            same_family = a.family_name == b.family_name
+            child = _crossbreed(a.genome, b.genome, rng, sensor_config, mutation_percentage, same_family=same_family)
             family = a.family_name
             if not similar_detectors(child.ray_angles, anchors[family]):
                 family = branch_family(family, next_generation, len(genomes) + 1)
@@ -903,141 +1217,245 @@ class TrainingRun:
         return genomes, families, parents
 
 
-def _crossbreed_neural(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: SensorConfig, mutation_rate: float) -> PolicyGenome:
-    rand, gauss, uniform, randrange = rng.random, rng.gauss, rng.uniform, rng.randrange
+def _circular_angle_dist(a: float, b: float) -> float:
+    d = abs(a - b) % (2.0 * pi)
+    return min(d, 2.0 * pi - d)
+
+
+def _align_rays(pa_rays: list[tuple], pb_rays: list[tuple], rng: random.Random) -> list[tuple[tuple, tuple | None]]:
+    """Pair rays from parent A with nearest unmatched ray from parent B by circular angular distance."""
+    remaining_b = list(range(len(pb_rays)))
+    pairs: list[tuple[tuple, tuple | None]] = []
+    for ray_a in pa_rays:
+        if remaining_b:
+            best_pos = min(range(len(remaining_b)), key=lambda idx: _circular_angle_dist(ray_a[0], pb_rays[remaining_b[idx]][0]))
+            b_idx = remaining_b.pop(best_pos)
+            pairs.append((ray_a, pb_rays[b_idx]))
+        else:
+            pairs.append((ray_a, None))
+    for b_idx in remaining_b:
+        pairs.append((pb_rays[b_idx], None))
+    rng.shuffle(pairs)
+    return pairs
+
+
+def _mutate_weight(v: float, mutation_rate: float, sigma: float, rng: random.Random) -> float:
+    if mutation_rate > 0.0 and rng.random() < mutation_rate:
+        if rng.random() < 0.005:
+            v = rng.gauss(0.0, 0.5)
+        else:
+            v = v + rng.gauss(0.0, sigma)
+    return -4.0 if v < -4.0 else (4.0 if v > 4.0 else v)
+
+
+def _mutate_ray_length(v: float, mutation_rate: float, sigma: float, lo: float, hi: float, rng: random.Random) -> float:
+    if mutation_rate > 0.0 and rng.random() < mutation_rate:
+        v = v + rng.gauss(0.0, sigma)
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def _crossbreed_neural(
+    a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: SensorConfig,
+    mutation_rate: float, *, same_family: bool = True,
+) -> PolicyGenome:
+    rand, gauss, uniform = rng.random, rng.gauss, rng.uniform
     two_pi = 2.0 * pi
     brain_type = a.brain_type
     h = 8 if brain_type == "mlp" else 6
     na, nb = len(a.ray_angles), len(b.ray_angles)
+    # Per-ray weight block width (3*h for v8 split-channel, h for legacy)
+    is_legacy = len(a.weights) == legacy_brain_weight_count(na, brain_type)
+    ray_block = h if is_legacy else (RAY_CHANNELS * h)
+    sigma = 0.22 / sqrt(max(1.0, len(a.weights) / 24.0))
+    use_ray_lengths = config.randomize_ray_lengths and config.ray_length_jitter_pct > 0.0
+    lo_len, hi_len = config.ray_length_bounds()
+    len_sigma = max(2.0, (hi_len - lo_len) * 0.12)
+    la = a.effective_ray_lengths(config.ray_length) if use_ray_lengths else ()
+    lb = b.effective_ray_lengths(config.ray_length) if use_ray_lengths else ()
+
+    # For cross-family matings (or mismatched legacy/new layouts), clone the fitter parent (a)
+    # and apply smooth calibrated Gaussian perturbation to avoid competing-conventions scrambling.
+    cross_topology = (not same_family) or (len(b.weights) != (legacy_brain_weight_count(nb, brain_type) if is_legacy else brain_weight_count(nb, brain_type)))
+    if cross_topology:
+        n = na
+        if rand() < mutation_rate:
+            n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1))))
+        wa, aa = a.weights, a.ray_angles
+        rays = [
+            (aa[i], wa[h + i * ray_block:h + (i + 1) * ray_block], la[i] if use_ray_lengths else config.ray_length)
+            for i in range(na)
+        ]
+        if len(rays) > n:
+            rng.shuffle(rays)
+            rays = rays[:n]
+        mutated_rays = []
+        for ang, rw, rl in rays:
+            if rand() < mutation_rate:
+                ang = (ang + gauss(0.0, 0.20)) % two_pi
+            if use_ray_lengths:
+                rl = _mutate_ray_length(rl, mutation_rate, len_sigma, lo_len, hi_len, rng)
+            mutated_rays.append((ang, tuple(_mutate_weight(v, mutation_rate, sigma, rng) for v in rw), rl))
+        while len(mutated_rays) < n:
+            new_len = uniform(lo_len, hi_len) if use_ray_lengths else config.ray_length
+            mutated_rays.append((uniform(0.0, two_pi), tuple(gauss(0.0, 0.05) for _ in range(ray_block)), new_len))
+        mutated_rays.sort(key=lambda r: r[0])
+        h_bias = [_mutate_weight(wa[k], mutation_rate, sigma, rng) for k in range(h)]
+        tail = [_mutate_weight(v, mutation_rate, sigma, rng) for v in wa[h + na * ray_block:]]
+        flat_in = [v for _, rw, _ in mutated_rays for v in rw]
+        out_lengths = tuple(r[2] for r in mutated_rays) if use_ray_lengths else ()
+        return PolicyGenome(tuple(h_bias + flat_in + tail), tuple(r[0] for r in mutated_rays), brain_type, out_lengths)
+
     n = max(config.min_rays, min(config.max_rays, round((na + nb) / 2)))
     if rand() < mutation_rate:
         n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1))))
-
-    def mut(v: float) -> float:
-        if rand() < mutation_rate:
-            v = uniform(-4.0, 4.0) if rand() < 0.05 else v + gauss(0.0, 0.35)
-        return -4.0 if v < -4.0 else (4.0 if v > 4.0 else v)
 
     wa, wb = a.weights, b.weights
     aa, ab = a.ray_angles, b.ray_angles
-    pa_rays = [(aa[i], wa[h + i * h:h + (i + 1) * h]) for i in range(na)]
-    if a == b:
-        available = list(pa_rays)
-        pb_rays = pa_rays
-    else:
-        pb_rays = [(ab[i], wb[h + i * h:h + (i + 1) * h]) for i in range(nb)]
-        directions = {}
-        for ray in pa_rays:
-            if ray[0] not in directions or rand() < 0.5:
-                directions[ray[0]] = ray
-        for ray in pb_rays:
-            if ray[0] not in directions or rand() < 0.5:
-                directions[ray[0]] = ray
-        available = list(directions.values())
+    pa_rays = [
+        (aa[i], wa[h + i * ray_block:h + (i + 1) * ray_block], la[i] if use_ray_lengths else config.ray_length)
+        for i in range(na)
+    ]
+    pb_rays = pa_rays if a == b else [
+        (ab[i], wb[h + i * ray_block:h + (i + 1) * ray_block], lb[i] if use_ray_lengths else config.ray_length)
+        for i in range(nb)
+    ]
+    paired = _align_rays(pa_rays, pb_rays, rng)
 
     rays = []
-    while available and len(rays) < n:
-        ang, rw = available.pop(randrange(len(available)))
+    for ray_a, ray_b in paired[:n]:
+        if ray_b is None:
+            ang, rw, rl = ray_a
+        else:
+            ang = ray_a[0] if rand() < 0.5 else ray_b[0]
+            rw = tuple(x if rand() < 0.5 else y for x, y in zip(ray_a[1], ray_b[1]))
+            if use_ray_lengths:
+                rl = 0.5 * (ray_a[2] + ray_b[2]) if rand() < 0.5 else (ray_a[2] if rand() < 0.5 else ray_b[2])
+            else:
+                rl = config.ray_length
         if rand() < mutation_rate:
-            ang = (ang + gauss(0.0, 0.25)) % two_pi
-        rays.append((ang, tuple(mut(v) for v in rw)))
+            ang = (ang + gauss(0.0, 0.20)) % two_pi
+        if use_ray_lengths:
+            rl = _mutate_ray_length(rl, mutation_rate, len_sigma, lo_len, hi_len, rng)
+        rays.append((ang, tuple(_mutate_weight(v, mutation_rate, sigma, rng) for v in rw), rl))
     while len(rays) < n:
         if mutation_rate == 0.0:
-            rays.append(rng.choice(pa_rays + pb_rays))
+            picked = rng.choice(pa_rays + pb_rays)
+            rl = max(lo_len, min(hi_len, picked[2])) if use_ray_lengths else config.ray_length
+            rays.append((picked[0], picked[1], rl))
         else:
-            rays.append((uniform(0.0, two_pi), tuple(uniform(-0.7, 0.7) for _ in range(h))))
+            new_len = uniform(lo_len, hi_len) if use_ray_lengths else config.ray_length
+            rays.append((uniform(0.0, two_pi), tuple(gauss(0.0, 0.05) for _ in range(ray_block)), new_len))
     rays.sort(key=lambda r: r[0])
 
-    # Recombine non-ray parameters (h_bias, tail: w_fuel + [w_rec] + out biases/weights)
-    h_bias = [mut(wa[k] if rand() < 0.5 else wb[k]) for k in range(h)]
-    tail_a = wa[h + na * h:]
-    tail_b = wb[h + nb * h:]
-    tail = [mut(x if rand() < 0.5 else y) for x, y in zip(tail_a, tail_b)]
-    flat_in = [v for _, rw in rays for v in rw]
+    h_bias = [_mutate_weight(wa[k] if rand() < 0.5 else wb[k], mutation_rate, sigma, rng) for k in range(h)]
+    tail_a = wa[h + na * ray_block:]
+    tail_b = wb[h + nb * ray_block:]
+    tail = [_mutate_weight(x if rand() < 0.5 else y, mutation_rate, sigma, rng) for x, y in zip(tail_a, tail_b)]
+    flat_in = [v for _, rw, _ in rays for v in rw]
     weights = tuple(h_bias + flat_in + tail)
-    return PolicyGenome(weights, tuple(r[0] for r in rays), brain_type)
+    out_lengths = tuple(r[2] for r in rays) if use_ray_lengths else ()
+    return PolicyGenome(weights, tuple(r[0] for r in rays), brain_type, out_lengths)
 
 
-def _crossbreed(a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: SensorConfig, mutation_percentage: float = 0.0) -> PolicyGenome:
+def _crossbreed(
+    a: PolicyGenome, b: PolicyGenome, rng: random.Random, config: SensorConfig,
+    mutation_percentage: float = 0.0, *, same_family: bool = True,
+) -> PolicyGenome:
     if not isfinite(mutation_percentage) or not 0.0 <= mutation_percentage <= 100.0:
         raise ValueError("mutation_percentage must be finite and between 0 and 100")
+    mutation_rate = mutation_percentage / 100.0
     if a.brain_type != "linear":
-        return _crossbreed_neural(a, b, rng, config, mutation_percentage / 100.0)
+        return _crossbreed_neural(a, b, rng, config, mutation_rate, same_family=same_family)
     rand = rng.random
     gauss = rng.gauss
     uniform = rng.uniform
-    randrange = rng.randrange
     two_pi = 2.0 * pi
-    mutation_rate = mutation_percentage / 100.0
     na, nb = len(a.ray_angles), len(b.ray_angles)
+    is_legacy = len(a.weights) == legacy_brain_weight_count(na, "linear")
+    sigma = 0.22 / sqrt(max(1.0, len(a.weights) / 24.0))
+    use_ray_lengths = config.randomize_ray_lengths and config.ray_length_jitter_pct > 0.0
+    lo_len, hi_len = config.ray_length_bounds()
+    len_sigma = max(2.0, (hi_len - lo_len) * 0.12)
+    la = a.effective_ray_lengths(config.ray_length) if use_ray_lengths else ()
+    lb = b.effective_ray_lengths(config.ray_length) if use_ray_lengths else ()
     n = max(config.min_rays, min(config.max_rays, round((na + nb) / 2)))
     if rand() < mutation_rate:
         n = max(config.min_rays, min(config.max_rays, n + rng.choice((-1, 1))))
-    wa = a.weights
-    aa = a.ray_angles
-    pa_rays = [(aa[i], wa[1 + i], wa[2 + na + i]) for i in range(na)]
-    pa0, pa2 = wa[0], wa[1 + na]
-    if a == b:
-        pb0, pb2 = pa0, pa2
-        available = list(pa_rays)
-        combined = None
-    else:
-        wb = b.weights
-        ab = b.ray_angles
-        pb_rays = [(ab[i], wb[1 + i], wb[2 + nb + i]) for i in range(nb)]
-        pb0, pb2 = wb[0], wb[1 + nb]
-        directions = {}
-        for ray in pa_rays:
-            ang = ray[0]
-            if ang not in directions or rand() < 0.5:
-                directions[ang] = ray
-        for ray in pb_rays:
-            ang = ray[0]
-            if ang not in directions or rand() < 0.5:
-                directions[ang] = ray
-        available = list(directions.values())
-        combined = (pa_rays, pb_rays)
 
-    rays = []
-    if mutation_rate == 0.0:
-        while available and len(rays) < n:
-            angle, tw, sw = available.pop(randrange(len(available)))
-            # Preserve identical RNG draw count for deterministic seeds.
-            rand(); rand()
-            tw = -4.0 if tw < -4.0 else (4.0 if tw > 4.0 else tw)
-            sw = -4.0 if sw < -4.0 else (4.0 if sw > 4.0 else sw)
-            rays.append((angle, tw, sw))
-        if len(rays) < n:
-            pool = pa_rays + (pa_rays if combined is None else combined[1])
-            while len(rays) < n:
-                rays.append(rng.choice(pool))
+    wa, wb = a.weights, b.weights
+    aa, ab = a.ray_angles, b.ray_angles
+    if is_legacy:
+        pa_rays = [(aa[i], (wa[1 + i],), (wa[2 + na + i],), la[i] if use_ray_lengths else config.ray_length) for i in range(na)]
+        pb_rays = pa_rays if a == b else [(ab[i], (wb[1 + i],), (wb[2 + nb + i],), lb[i] if use_ray_lengths else config.ray_length) for i in range(nb)]
+        pa_b0, pa_b1 = wa[0], wa[1 + na]
+        pb_b0, pb_b1 = (pa_b0, pa_b1) if a == b else (wb[0], wb[1 + nb])
+        pa_p0, pa_p1, pb_p0, pb_p1 = (), (), (), ()
+        ch = 1
     else:
-        while available and len(rays) < n:
-            angle, tw, sw = available.pop(randrange(len(available)))
-            if rand() < mutation_rate:
-                angle = (angle + gauss(0.0, 0.25)) % two_pi
-            rand()
-            if rand() < mutation_rate:
-                tw = uniform(-4.0, 4.0) if rand() < 0.05 else tw + gauss(0.0, 0.35)
-            tw = -4.0 if tw < -4.0 else (4.0 if tw > 4.0 else tw)
-            rand()
-            if rand() < mutation_rate:
-                sw = uniform(-4.0, 4.0) if rand() < 0.05 else sw + gauss(0.0, 0.35)
-            sw = -4.0 if sw < -4.0 else (4.0 if sw > 4.0 else sw)
-            rays.append((angle, tw, sw))
-        while len(rays) < n:
-            rays.append((uniform(0.0, two_pi), uniform(-0.8, 0.8), uniform(-0.35, 0.35)))
+        stride_a = 3 * na + 4
+        stride_b = 3 * nb + 4
+        pa_rays = [
+            (aa[i], wa[1 + 3 * i:4 + 3 * i], wa[stride_a + 1 + 3 * i:stride_a + 4 + 3 * i], la[i] if use_ray_lengths else config.ray_length)
+            for i in range(na)
+        ]
+        pb_rays = pa_rays if a == b else [
+            (ab[i], wb[1 + 3 * i:4 + 3 * i], wb[stride_b + 1 + 3 * i:stride_b + 4 + 3 * i], lb[i] if use_ray_lengths else config.ray_length)
+            for i in range(nb)
+        ]
+        pa_b0, pa_b1 = wa[0], wa[stride_a]
+        pb_b0, pb_b1 = (pa_b0, pa_b1) if a == b else (wb[0], wb[stride_b])
+        pa_p0 = wa[1 + 3 * na:4 + 3 * na]
+        pa_p1 = wa[stride_a + 1 + 3 * na:stride_a + 4 + 3 * na]
+        pb_p0 = pa_p0 if a == b else wb[1 + 3 * nb:4 + 3 * nb]
+        pb_p1 = pa_p1 if a == b else wb[stride_b + 1 + 3 * nb:stride_b + 4 + 3 * nb]
+        ch = RAY_CHANNELS
+
+    paired = _align_rays(pa_rays, pb_rays, rng)
+    rays = []
+    for ray_a, ray_b in paired[:n]:
+        if ray_b is None:
+            ang, tw, sw, rl = ray_a
+        else:
+            ang = ray_a[0] if rand() < 0.5 else ray_b[0]
+            tw = tuple(x if rand() < 0.5 else y for x, y in zip(ray_a[1], ray_b[1]))
+            sw = tuple(x if rand() < 0.5 else y for x, y in zip(ray_a[2], ray_b[2]))
+            if use_ray_lengths:
+                rl = 0.5 * (ray_a[3] + ray_b[3]) if rand() < 0.5 else (ray_a[3] if rand() < 0.5 else ray_b[3])
+            else:
+                rl = config.ray_length
+        if rand() < mutation_rate:
+            ang = (ang + gauss(0.0, 0.20)) % two_pi
+        if use_ray_lengths:
+            rl = _mutate_ray_length(rl, mutation_rate, len_sigma, lo_len, hi_len, rng)
+        tw = tuple(_mutate_weight(v, mutation_rate, sigma, rng) for v in tw)
+        sw = tuple(_mutate_weight(v, mutation_rate, sigma, rng) for v in sw)
+        rays.append((ang, tw, sw, rl))
+    while len(rays) < n:
+        if mutation_rate == 0.0:
+            picked = rng.choice(pa_rays + pb_rays)
+            rl = max(lo_len, min(hi_len, picked[3])) if use_ray_lengths else config.ray_length
+            rays.append((picked[0], picked[1], picked[2], rl))
+        else:
+            new_len = uniform(lo_len, hi_len) if use_ray_lengths else config.ray_length
+            rays.append((
+                uniform(0.0, two_pi),
+                tuple(gauss(0.0, 0.05) for _ in range(ch)),
+                tuple(gauss(0.0, 0.05) for _ in range(ch)),
+                new_len,
+            ))
     rays.sort(key=lambda ray: ray[0])
-    b0 = pa0 if rand() < 0.5 else pb0
-    if rand() < mutation_rate:
-        b0 = uniform(-4.0, 4.0) if rand() < 0.05 else b0 + gauss(0.0, 0.35)
-    b0 = -4.0 if b0 < -4.0 else (4.0 if b0 > 4.0 else b0)
-    b1 = pa2 if rand() < 0.5 else pb2
-    if rand() < mutation_rate:
-        b1 = uniform(-4.0, 4.0) if rand() < 0.05 else b1 + gauss(0.0, 0.35)
-    b1 = -4.0 if b1 < -4.0 else (4.0 if b1 > 4.0 else b1)
-    weights = (b0, *(ray[1] for ray in rays), b1, *(ray[2] for ray in rays))
-    return PolicyGenome(weights, tuple(ray[0] for ray in rays))
+    b0 = _mutate_weight(pa_b0 if rand() < 0.5 else pb_b0, mutation_rate, sigma, rng)
+    b1 = _mutate_weight(pa_b1 if rand() < 0.5 else pb_b1, mutation_rate, sigma, rng)
+    turn_ray_flat = tuple(v for _, tw, _, _ in rays for v in tw)
+    speed_ray_flat = tuple(v for _, _, sw, _ in rays for v in sw)
+    if is_legacy:
+        weights = (b0, *turn_ray_flat, b1, *speed_ray_flat)
+    else:
+        p0 = tuple(_mutate_weight(x if rand() < 0.5 else y, mutation_rate, sigma, rng) for x, y in zip(pa_p0, pb_p0))
+        p1 = tuple(_mutate_weight(x if rand() < 0.5 else y, mutation_rate, sigma, rng) for x, y in zip(pa_p1, pb_p1))
+        weights = (b0, *turn_ray_flat, *p0, b1, *speed_ray_flat, *p1)
+    out_lengths = tuple(ray[3] for ray in rays) if use_ray_lengths else ()
+    return PolicyGenome(weights, tuple(ray[0] for ray in rays), "linear", out_lengths)
 
 
 def _purge_seed(seed: int) -> int:
@@ -1046,7 +1464,7 @@ def _purge_seed(seed: int) -> int:
 
 def select_survivors(results, kill_percentage: float, protect_top: int = 0,
                      rng: random.Random | None = None) -> tuple[int, ...]:
-    """Choose one generation's survivors via fitness weighted purge sampling."""
+    """Choose one generation's survivors via global elitism, family survival quotas, and rank-weighted purge."""
     values = tuple(results)
     n = len(values)
     if n < 1:
@@ -1057,8 +1475,25 @@ def select_survivors(results, kill_percentage: float, protect_top: int = 0,
         raise ValueError("protect_top must be a nonnegative whole number")
     ranked = sorted(values, key=lambda r: (-r.fitness, r.candidate))
     protected = {r.candidate for r in ranked[:min(protect_top, n)]}
+    survivor_target = max(1, n - int(n * kill_percentage / 100))
+
+    # True speciation / family survival quotas: reserve 1 slot for the top member of
+    # each distinct family (up to 1/3 of survivor_target) to prevent premature lineage collapse.
+    if len(protected) < survivor_target:
+        seen_families: set[str] = {r.family_name for r in ranked if r.candidate in protected}
+        distinct_families = {r.family_name for r in ranked}
+        family_quota = min(len(distinct_families), max(1, survivor_target // 3))
+        quota_added = 0
+        for r in ranked:
+            if len(protected) >= survivor_target or quota_added >= family_quota:
+                break
+            if r.family_name not in seen_families:
+                protected.add(r.candidate)
+                seen_families.add(r.family_name)
+                quota_added += 1
+
     eligible = [r for r in values if r.candidate not in protected]
-    purge_count = min(n - 1, len(eligible), int(n * kill_percentage / 100))
+    purge_count = min(n - 1, len(eligible), max(0, n - max(survivor_target, len(protected))))
     if purge_count <= 0:
         return tuple(r.candidate for r in ranked)
     ascending = sorted(values, key=lambda r: (r.fitness, r.candidate))
