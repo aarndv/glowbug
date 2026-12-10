@@ -304,6 +304,141 @@ def switchback_fortress_map()->MapDefinition:
     )
 
 
+def clockwork_garden_map() -> MapDefinition:
+    """Broken concentric rings with an off-axis entrance to the inner garden."""
+    obstacles = (
+        ('Outer West', Rect(220, 155, 30, 340)),
+        ('Outer North', Rect(250, 125, 400, 30)),
+        ('Outer East', Rect(650, 155, 30, 340)),
+        ('Outer South West', Rect(250, 495, 105, 30)),
+        ('Outer South East', Rect(465, 495, 185, 30)),
+        ('Inner North', Rect(340, 235, 220, 28)),
+        ('Inner South', Rect(340, 387, 220, 28)),
+        ('Inner East', Rect(532, 263, 28, 124)),
+        ('Escapement', Circle(450., 325., 30.)),
+        ('West Topiary', Circle(125., 205., 40.)),
+        ('East Topiary', Circle(775., 445., 40.)),
+    )
+    return MapDefinition(
+        'Clockwork Garden', Course(900, 650, Rect(30, 30, 840, 590), obstacles),
+        (85., 565.),
+        ((410., 565.), (410., 455.), (295., 455.), (295., 325.), (365., 325.)),
+        ((172,139,73),) * 5 + ((104,145,112),) * 3 + ((178,99,80),) + ((104,145,112),) * 2,
+        food_nodes=(FoodNode(250., 565.), FoodNode(410., 455.),
+                    FoodNode(295., 325.), FoodNode(605., 325.), FoodNode(450., 195.)),
+    )
+
+
+def shipwreck_cove_map() -> MapDefinition:
+    """A split hull makes a sheltered channel between two rocky shorelines."""
+    obstacles = (
+        ('Port Hull', Polygon(((205., 240.), (300., 175.), (610., 175.), (710., 240.), (610., 275.), (300., 275.)))),
+        ('Starboard Hull', Polygon(((205., 410.), (300., 375.), (610., 375.), (710., 410.), (610., 475.), (300., 475.)))),
+        ('Broken Mast', Circle(445., 325., 20.)),
+        ('North Reef', Polygon(((80., 80.), (205., 65.), (245., 125.), (170., 145.)))),
+        ('North Shoal', Circle(760., 120., 45.)),
+        ('South Reef', Polygon(((100., 495.), (190., 525.), (225., 595.), (90., 595.)))),
+        ('South Shoal', Circle(750., 545., 40.)),
+    )
+    return MapDefinition(
+        'Shipwreck Cove', Course(900, 650, Rect(30, 30, 840, 590), obstacles),
+        (85., 325.),
+        ((260., 325.), (365., 290.), (445., 290.), (525., 290.), (650., 325.), (815., 325.)),
+        ((143,104,76),) * 2 + ((172,139,73),) + ((77,132,158),) * 4,
+        food_nodes=(FoodNode(280., 325.), FoodNode(445., 80., 18., 45.),
+                    FoodNode(590., 325.), FoodNode(445., 550., 18., 45.)),
+    )
+
+
+def crystal_grotto_map() -> MapDefinition:
+    """Alternating faceted crystals leave a slalom through the cave."""
+    obstacles = (
+        ('Amethyst Fang', Polygon(((180., 30.), (270., 30.), (285., 145.), (225., 350.), (170., 145.)))),
+        ('Jade Fang', Polygon(((320., 620.), (410., 620.), (425., 505.), (365., 300.), (310., 505.)))),
+        ('Ice Fang', Polygon(((460., 30.), (550., 30.), (565., 145.), (505., 350.), (450., 145.)))),
+        ('Amber Fang', Polygon(((600., 620.), (690., 620.), (705., 505.), (645., 300.), (590., 505.)))),
+        ('Entrance Shard', Polygon(((95., 445.), (130., 480.), (95., 530.), (70., 480.)))),
+        ('Exit Shard', Polygon(((790., 130.), (825., 175.), (790., 220.), (755., 175.)))),
+    )
+    return MapDefinition(
+        'Crystal Grotto', Course(900, 650, Rect(30, 30, 840, 590), obstacles),
+        (85., 325.),
+        ((225., 400.), (295., 325.), (365., 250.), (435., 325.),
+         (505., 400.), (575., 325.), (645., 250.), (815., 325.)),
+        ((132,116,157), (104,145,112), (77,152,174), (172,139,73), (132,116,157), (77,152,174)),
+        food_nodes=(FoodNode(225., 400.), FoodNode(365., 250.),
+                    FoodNode(505., 400.), FoodNode(645., 250.)),
+    )
+
+
+def tidal_delta_map() -> MapDefinition:
+    """Braided river islands offer a short central passage and wider side channels."""
+    obstacles = (
+        ('Headwater Island', Polygon(((195., 325.), (290., 240.), (360., 285.), (335., 365.), (260., 400.)))),
+        ('Upper Sandbank', Polygon(((370., 180.), (535., 115.), (650., 175.), (565., 235.), (445., 230.)))),
+        ('Lower Sandbank', Polygon(((370., 470.), (445., 420.), (565., 415.), (650., 475.), (535., 535.)))),
+        ('River Heart', Polygon(((440., 325.), (510., 275.), (595., 325.), (510., 375.)))),
+        ('Estuary North', Circle(725., 265., 38.)),
+        ('Estuary South', Circle(725., 385., 38.)),
+    )
+    return MapDefinition(
+        'Tidal Delta', Course(900, 650, Rect(30, 30, 840, 590), obstacles),
+        (85., 325.),
+        ((160., 195.), (295., 170.), (355., 240.), (395., 280.),
+         (445., 255.), (615., 260.), (660., 325.), (815., 325.)),
+        ((104,145,112), (172,156,103), (172,156,103), (104,145,112), (77,132,158), (77,132,158)),
+        food_nodes=(FoodNode(295., 170.), FoodNode(395., 280.),
+                    FoodNode(510., 255.), FoodNode(510., 395.), FoodNode(665., 325.)),
+    )
+
+
+def lantern_market_map() -> MapDefinition:
+    """Staggered stalls turn a broad promenade into a sequence of small plazas."""
+    obstacles = (
+        ('Tea House', Rect(175, 100, 130, 140)),
+        ('Silk House', Rect(175, 390, 130, 160)),
+        ('Spice Stall', Rect(375, 220, 130, 210)),
+        ('Pottery Stall', Rect(575, 100, 130, 140)),
+        ('Noodle House', Rect(575, 390, 130, 160)),
+        ('West Lantern', Circle(125., 315., 22.)),
+        ('Plaza Lantern North', Circle(440., 115., 22.)),
+        ('Plaza Lantern South', Circle(440., 535., 22.)),
+        ('East Lantern', Circle(775., 315., 22.)),
+    )
+    return MapDefinition(
+        'Lantern Market', Course(900, 650, Rect(30, 30, 840, 590), obstacles),
+        (85., 565.),
+        ((340., 565.), (340., 315.), (340., 175.), (540., 175.),
+         (540., 315.), (740., 350.), (815., 440.)),
+        ((178,99,80), (172,139,73), (104,145,112), (132,116,157), (77,132,158)) + ((196,149,73),) * 4,
+        food_nodes=(FoodNode(240., 315.), FoodNode(340., 175.),
+                    FoodNode(540., 315.), FoodNode(440., 475.), FoodNode(655., 315.)),
+    )
+
+
+def dragons_spine_map() -> MapDefinition:
+    """A fossil's ribs create alternating pockets above and below its spine."""
+    obstacles = (
+        ('Tail', Polygon(((150., 325.), (245., 290.), (245., 360.)))),
+        ('Vertebra West', Circle(300., 325., 38.)),
+        ('Vertebra Heart', Circle(450., 325., 38.)),
+        ('Vertebra East', Circle(600., 325., 38.)),
+        ('Skull', Polygon(((715., 265.), (785., 290.), (810., 325.), (785., 360.), (715., 385.), (680., 325.)))),
+        ('Rib West North', Polygon(((275., 295.), (240., 180.), (285., 110.), (275., 190.), (310., 295.)))),
+        ('Rib Heart South', Polygon(((425., 355.), (390., 470.), (435., 540.), (425., 460.), (460., 355.)))),
+        ('Rib East North', Polygon(((575., 295.), (540., 180.), (585., 110.), (575., 190.), (610., 295.)))),
+    )
+    return MapDefinition(
+        "Dragon's Spine", Course(900, 650, Rect(30, 30, 840, 590), obstacles),
+        (85., 325.),
+        ((160., 430.), (350., 430.), (375., 325.), (375., 225.),
+         (495., 225.), (515., 325.), (520., 430.), (730., 465.), (825., 430.)),
+        ((174,158,118),) * 5 + ((132,116,94),) * 3,
+        food_nodes=(FoodNode(220., 430.), FoodNode(375., 225.),
+                    FoodNode(520., 430.), FoodNode(675., 200., 18., 45.), FoodNode(730., 465.)),
+    )
+
+
 def builtin_maps()->tuple[MapDefinition,...]:
     return (
         default_map(),
@@ -315,6 +450,12 @@ def builtin_maps()->tuple[MapDefinition,...]:
         hourglass_choke_map(),
         asteroid_belt_map(),
         switchback_fortress_map(),
+        clockwork_garden_map(),
+        shipwreck_cove_map(),
+        crystal_grotto_map(),
+        tidal_delta_map(),
+        lantern_market_map(),
+        dragons_spine_map(),
     )
 
 def _number(v:Any,where:str)->float:
