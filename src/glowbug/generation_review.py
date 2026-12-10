@@ -17,7 +17,7 @@ class GenerationReviewView:
     labels come only from a completed ``GenerationSummary``.
     """
 
-    def __init__(self, results, summary=None, generation=None, population_results=None, summaries=None, training_run=None):
+    def __init__(self, results, summary=None, generation=None, population_results=None, summaries=None, training_run=None, *, on_cryofreeze=None, on_cryofreeze_group=None):
         self.results = tuple(sorted(results, key=lambda result: (-result.fitness, result.candidate)))
         self.all_results = self.results
         self.mark_purged = False
@@ -26,6 +26,9 @@ class GenerationReviewView:
         self.population_results = population_results
         self.summaries = summaries
         self.training_run = training_run
+        self.on_cryofreeze = on_cryofreeze
+        self.on_cryofreeze_group = on_cryofreeze_group
+        self._cryo_hits: list[tuple[pygame.Rect, object]] = []
         self.generation = generation if generation is not None else (
             summary.generation if summary is not None else
             (self.results[0].generation if self.results else 1)
@@ -86,6 +89,11 @@ class GenerationReviewView:
                 return True
             if not self._grid_rect.collidepoint(event.pos):
                 return False
+            if self.on_cryofreeze is not None:
+                for crect, cresult in self._cryo_hits:
+                    if crect.collidepoint(event.pos):
+                        self.on_cryofreeze(cresult)
+                        return False
             for rect, result, _status in self._cards:
                 if rect.collidepoint(event.pos):
                     self.focus_index = self.results.index(result)
@@ -99,6 +107,8 @@ class GenerationReviewView:
             population_results=self.population_results,
             summaries=self.summaries,
             training_run=self.training_run,
+            on_cryofreeze=self.on_cryofreeze,
+            on_cryofreeze_group=self.on_cryofreeze_group,
         )
 
     def _toggle_purged(self):
@@ -216,6 +226,7 @@ class GenerationReviewView:
         self._max_scroll = max(0, content_height - self._grid_rect.height)
         self.scroll = max(0, min(self._max_scroll, self.scroll))
         self._cards = []
+        self._cryo_hits = []
 
         old_clip = surface.get_clip()
         surface.set_clip(self._grid_rect)
@@ -294,6 +305,13 @@ class GenerationReviewView:
 
             # Purged corner X mark when mark_purged is enabled
             show_purged_mark = self.mark_purged and is_evicted
+            if self.on_cryofreeze is not None:
+                cryo_r = pygame.Rect(card.right - 28, card.y + 44, 22, 22)
+                self._cryo_hits.append((cryo_r, result))
+                cryo_hov = cryo_r.collidepoint(mouse)
+                theme.draw_icon_button(surface, cryo_r, "cryo", hover=cryo_hov, radius=theme.RADIUS_BADGE)
+                if cryo_hov:
+                    _draw_tooltip(surface, "Cryofreeze specimen", cryo_r, fonts)
             if show_purged_mark:
                 mx, my = card.right - 16, card.bottom - 17
                 theme.aa_circle(surface, theme.blend(theme.BG, theme.CORAL, 0.35), (mx, my), 7)

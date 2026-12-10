@@ -215,10 +215,16 @@ class SpecimenInspector:
         population_results: dict[int, list] | None = None,
         summaries: list | None = None,
         training_run=None,
+        *,
+        on_cryofreeze=None,
+        on_cryofreeze_group=None,
     ) -> None:
         self.population_results = population_results or {}
         self.summaries = list(summaries or ())
         self.training_run = training_run
+        self.on_cryofreeze = on_cryofreeze
+        self.on_cryofreeze_group = on_cryofreeze_group
+        self._cryo_btn = pygame.Rect(0, 0, 0, 0)
         self._edit_open = False
         self._edit_values: list[str] = []
         self._edit_labels: list[str] = []
@@ -553,6 +559,11 @@ class SpecimenInspector:
                     return False
                 if self._close_rect.collidepoint(pos):
                     return True
+                if self.on_cryofreeze is not None and self._cryo_btn.width > 0 and self._cryo_btn.collidepoint(pos):
+                    self.on_cryofreeze(self.result)
+                    self._feedback = "Cryofrozen into Cryo Vault"
+                    self._feedback_until = pygame.time.get_ticks() + 2600
+                    return False
                 for key, button in self._toolbar_rects.items():
                     if button.collidepoint(pos):
                         self._toolbar_action(key)
@@ -566,12 +577,22 @@ class SpecimenInspector:
                 if self._family_btn.width > 0 and self._family_btn.collidepoint(pos):
                     fam = getattr(self.result, "family_name", "")
                     if fam:
-                        self.family_view = FamilyView(fam, self.population_results, self.summaries, include_branches=False)
+                        self.family_view = FamilyView(
+                        fam, self.population_results, self.summaries,
+                        include_branches=False,
+                        on_cryofreeze_group=self.on_cryofreeze_group,
+                        on_cryofreeze_specimen=self.on_cryofreeze,
+                    )
                     return False
                 if self._ancestor_btn.width > 0 and self._ancestor_btn.collidepoint(pos):
                     fam = getattr(self.result, "family_name", "")
                     if fam:
-                        self.family_view = FamilyView(self._ancestor_name, self.population_results, self.summaries, include_branches=True)
+                        self.family_view = FamilyView(
+                        self._ancestor_name, self.population_results, self.summaries,
+                        include_branches=True,
+                        on_cryofreeze_group=self.on_cryofreeze_group,
+                        on_cryofreeze_specimen=self.on_cryofreeze,
+                    )
                     return False
                 for link_rect, parent_res in self._parent_links:
                     if link_rect.collidepoint(pos):
@@ -834,6 +855,20 @@ class SpecimenInspector:
         self._close_rect = pygame.Rect(rect.right - pad - theme.ICON_BTN_SIZE, rect.y + 15, theme.ICON_BTN_SIZE, theme.ICON_BTN_SIZE)
         close_hover = self._close_rect.collidepoint(mouse)
         theme.draw_icon_button(surface, self._close_rect, "close", hover=close_hover)
+        right_edge = self._close_rect.x
+        if self.on_cryofreeze is not None:
+            self._cryo_btn = pygame.Rect(self._close_rect.x - 10 - 118, rect.y + 15, 118, theme.CONTROL_HEIGHT)
+            theme.draw_button(
+                surface,
+                self._cryo_btn,
+                "Cryofreeze",
+                small_font,
+                icon="cryo",
+                hover=self._cryo_btn.collidepoint(mouse),
+            )
+            right_edge = self._cryo_btn.x
+        else:
+            self._cryo_btn = pygame.Rect(0, 0, 0, 0)
 
         title_x = rect.x + pad
         if self._history:
@@ -851,7 +886,7 @@ class SpecimenInspector:
             self._back_btn = pygame.Rect(0, 0, 0, 0)
 
         theme.aa_circle(surface, identity_color, (title_x + 6, rect.y + 31), 6)
-        title_width = max(80, self._close_rect.x - (title_x + 20) - 12)
+        title_width = max(80, right_edge - (title_x + 20) - 12)
         app._text(surface, app._fitted_text(self.result.codename, title_font, title_width), (title_x + 20, rect.y + 18), title_font, theme.TEXT)
 
         content_top = rect.y + header_h

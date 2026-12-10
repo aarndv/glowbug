@@ -17,7 +17,8 @@ Every agent is a 12 px body navigating a 2D course using only its own evolvable 
 - **Coupled energy physics**: quadratic speed-drag, basal metabolism, per-ray sensing drain, obstacle/wall skimming recharge, and collectible **Food/Energy nodes** on every built-in map and in the Map Editor.
 - **Smooth survival-aware fitness (`ray-forage-survival-v8`)** with bilinear 12 px-clearance geodesic corridor shaping and zero kamikaze traps.
 - **Principled neuroevolution**: family survival quotas, soft-scaled roulette, angularly-aligned ray crossover, zero-initialized ray growth, adaptive mutation + immigrant injection, and **multi-trial Spawn Jitter** (`0°`, `±15°`, `±30°`, `±45°`).
-- **Live interpretability tools**: real-time **Brain & Score** neural activation diagram, stacked fitness breakdown, Population Map diagnostic overlays (`Zones`, `Deaths`, `Corridor`) + trail filters, 6-tab `GraphExplorer`, **Manual Drive** (`4` / WASD), **God Mode** live genome surgery, and **Run-vs-Run A/B Comparison**.
+- **Live interpretability tools**: real-time **Brain & Score** neural activation diagram, stacked fitness breakdown, Population Map diagnostic overlays (`Zones`, `Deaths`, `Corridor`) + trail filters, interactive phylogenetic **Family Tree** view, 6-tab `GraphExplorer` with **CSV/JSON Analytics Export**, **Manual Drive** (`4` / WASD), **God Mode** live genome surgery, **Live-editable Run Settings**, **Auto-Stop / Goal Triggers**, **App Settings & customizable controls**, and **Run-vs-Run A/B Comparison**.
+- **Specimen Museum, Cryo Vault & Teleporting Gauntlet Arena**: **Cryofreeze** any individual specimen or entire family squad from any run (1-click from the Population Map roster, Generation Review, Family View, Family Tree, or Specimen Inspector), browse the **Hall of Fame**, **thaw** chosen specimens as the starting lineup of future unrelated runs (`+Random` founders or `+Mutated` clones), or pit them against chosen/random challengers in a **Single Map** or **Teleporting Multi-Map Series** with live warp-ring playback and post-run analytics.
 
 ---
 
@@ -75,7 +76,7 @@ Earlier evolutionary setups often suffer from two classic pathologies: *kamikaze
 ### 4. Principled Neuroevolution, Speciation & Generalization
 
 - **Elitism & Family Survival Quotas**: The top `protect_top` contenders are preserved untouched, and rank-weighted soft-scaled roulette (`kill_percentage`) protects surviving founder/branch families from accidental extinction in a single noisy generation.
-- **Morphology & Speciation**: Families share a reference detector layout. When a child's ray count or angles diverge substantially, it forks a named `R` branch (e.g., `Silver Beetle 18127 / R27.80`) with its own consistent color across the map, roster, charts, and saved files.
+- **Morphology & Speciation**: Families share a reference detector layout. Founders and diverged morphological branches each receive a unique, evocative binomial name from a **176 × 86 (15,136-pair)** modifier-and-species vocabulary (e.g., `Copper Moth`, `Garnet Scarab`, `Vesper Lacewing`) with a consistent color across the map, roster, charts, Family Tree, and saved files — while preserving full phylogenetic parent-child links back to each root ancestor.
 - **Clean Genetic Operators**:
   - *Calibrated Gaussian weight mutation* without destructive random resets.
   - *Zero-initialized added rays*: new detectors start at zero weight so growing a ray never breaks a working policy on birth; evolution can then tune it smoothly.
@@ -86,6 +87,30 @@ Earlier evolutionary setups often suffer from two classic pathologies: *kamikaze
 ---
 
 ## Visual Tour of the Lab
+
+### Live Population Playback & 1-Click Cryofreezing
+Watch every agent in a generation navigate in real time with sensitivity-colored rays, diagnostic overlays (`Zones`, `Deaths`, `Corridor`), and 1-click **Cryofreeze** (`❄` icon) right on every roster card, Generation Review card, Family View card, and Specimen Inspector header.
+
+![Glowbug Live Population Evolution](docs/images/population_evolution.gif)
+
+### Specimen Museum, Hall of Fame & Cryo Vault
+Open the **Museum** tab to explore your **Hall of Fame** (tracking global **Peak Fitness**, **Fastest Finisher**, **Minimalist Finisher**, **Gauntlet Champion**, and **Per-Map Course Records**) and manage your persistent **Cryo Vault** (`cryo-vault.json`, plus portable `.glowcryo.json` / `.glowspec.json` Import & Export). Select any individual specimen, multi-selected lineup, or saved family squad and click **Stage for Run** to thaw them directly into Generation 1 of any future unrelated run (`Fill: +Random` or `Fill: +Mutated`) while preserving their exact genome, family name, and deterministic color.
+
+![Glowbug Specimen Museum Hall of Fame](docs/images/museum_hall_of_fame.png)
+
+![Glowbug Cryo Vault](docs/images/cryo_vault.png)
+
+### Cryo Gauntlet Arena (Live Teleporting Multi-Map Series & Final Analytics)
+Send cryofrozen specimens straight into the **Gauntlet Arena** to pit them against other chosen specimens and/or `0–16` fresh **Random Challengers** on a **Single Map** (chosen or random) or a **Teleport Series** (`2–8` maps). Whenever a contender reaches a map's goal, it pulses a warp ring and **teleports live** to the next map's start pad while you follow the leader or switch stage tabs (`S1..SN`). Afterward, inspect the **Final Analytics** podium and color-coded per-map outcome matrix, cryofreeze surprise random winners in 1 click, or export the full tournament report to **CSV / JSON**.
+
+![Glowbug Cryo Gauntlet Live Teleport Series](docs/images/cryo_gauntlet_teleport.gif)
+
+![Glowbug Cryo Gauntlet Final Analytics](docs/images/gauntlet_analytics.png)
+
+### Auto-Stop / Goal Triggers & Analytics Export
+Configure zero-overhead **Auto-Stop** rules live under **Run settings → Goals** (checked once per generation — zero impact on CPU or GPU rollout throughput): pause automatically on **first goal reached**, **target success rate %**, **target best fitness**, or **max stagnant generations**, with optional **Auto-cryofreeze champion**. Export generation-by-generation run telemetry (including Shannon family diversity entropy) and lineage tables anytime to **CSV** or **JSON** from **GraphExplorer** and **Family Tree**.
+
+![Glowbug Auto-Stop Goal Triggers](docs/images/auto_stop_goals.png)
 
 ### Live Fitness Trends & Telemetry Dashboard
 Track **Fitness by generation**, **Outcomes** (`Goal reached`, `Collisions`, `Out of fuel`, `Timeouts`), **100% stacked Family share**, and **Corridor progress** alongside a live telemetry strip (`Stagnation`, `Eff. Mutation`, `Peak Progress`, `Families`, `Avg Rays`, `gen/s · ep/s`, and per-generation fuel/foraging averages). Click any chart — or **Fuel & Dynamics** — to open the full-screen 6-tab **GraphExplorer** (`Fitness`, `Outcomes`, `Families`, `Progress`, `Fuel`, `Dynamics`).
@@ -116,9 +141,12 @@ Six themed courses add new places to explore, each with colored obstacles, food,
 ![Glowbug Map Editor](docs/images/map_editor.png)
 
 ### More Interactive Tools
-- **Population Map Diagnostic Overlays & Sensitivity-Colored Rays**: Toggle **`Zones`** (proximity recharge halos), **`Deaths`** (collision/fuel-out hotspot markers), and **`Corridor`** (geodesic distance-to-goal heatmap), plus **Trail filters** (`All`, `Parents`, `Successes`, `Family`). Focused specimen rays are colored along a **weight-sensitivity heatmap** (cool slate-blue for low weight → cyan → amber → hot coral for dominant rays, with hit-kind endpoint dots) so each family's ray angles and learned weights form a distinct visual fingerprint; click anywhere outside a specimen on the map to unfocus.
+- **Phylogenetic Family Tree (`Tree` button, click the family bar, or press `T`)**: Explore how every founder, diverged branch, and immigrant came to be on an interactive timeline cladogram with L-shaped parent→child connectors, extant vs. extinct lifespan bars, live updates during active runs, `All` / `Active` / `Wins` filtering, search & generation filters, pan/zoom, and a detail panel with detector morphology glyph, clickable parent/child links, and drill-down into **Family View** and **Specimen Inspector**.
+- **Population Map Diagnostic Overlays, Navigation & Sensitivity-Colored Rays**: Toggle **`Zones`** (proximity recharge halos), **`Deaths`** (collision/fuel-out hotspot markers), and **`Corridor`** (geodesic distance-to-goal heatmap), plus **Trail filters** (`All`, `Parents`, `Successes`, `Family`). Navigate generations with **Skip to earliest** (`Home`), **Previous** (`←`), **Next** (`→`), **Skip to latest** (`End`), and **Auto-advance** (`F`). Focused specimen rays are colored along a **weight-sensitivity heatmap** (cool slate-blue for low weight → cyan → amber → hot coral for dominant rays, with hit-kind endpoint dots); click anywhere outside a specimen on the map to unfocus.
+- **View & Live-Edit Run Settings While Running**: Open **Run settings** at any time — even during an active run. **Themes**, **Graph max generations**, **Preset saving/favoriting**, and evolutionary steering knobs (**Purge %**, **Protect top**, **Mutation %**, **Adaptive mutation**) update live for the next generation, while structural and physics settings remain readable and greyed out until the run is stopped.
+- **Overall App Settings & Customizable Controls (Top-Right Gear Icon)**: Accessible from any page. Inspect and rebind all 31 **Population Map** and **Course & Drive** keyboard shortcuts (with automatic same-category conflict swapping, per-action or full reset-to-defaults, and live-updating button tooltips), or adjust global **Appearance** preferences (family color palette and graph window).
 - **Favorite Presets**: Star (`★`/`☆`) any built-in or saved preset in the top-bar Preset dropdown or **Run settings → Presets** to pin your go-to setups to the top.
-- **Manual Drive (`Course` tab → `4` or click Manual)**: Test-drive any map's physics, quadratic speed-drag, wall skimming, and food pickups yourself with `WASD` / Arrow keys.
+- **Manual Drive (`Course` tab → `4` or click Manual)**: Test-drive any map's physics, quadratic speed-drag, wall skimming, and food pickups yourself with `WASD` / Arrow keys (rebindable in **App settings → Controls**).
 - **Compare Tab (Run-vs-Run A/B Lab)**: Compare an evolved population against a matched-budget random baseline — or pit two saved runs/configurations head-to-head with side-by-side aggregates and episode replay.
 - **God Mode**: Pause at any generation boundary to inspect, manually purge specimens or entire families, force parents, or edit individual weights and detector angles before breeding.
 
@@ -173,19 +201,31 @@ Then select **`GPU`** under **Run settings → Evolution → CPU/GPU** (or pick 
 
 ## Keyboard Controls & Shortcuts
 
+Default shortcuts are listed below. All **Population Map** and **Course & Drive** bindings can be viewed and customized anytime via the **App settings** gear button in the top-right header bar (saved to `user-settings.json`, with button tooltips updating automatically).
+
 In **Family Tree**, use **Search family** (`Ctrl+F`) and **At gen** (type a generation and press `Enter`) to narrow **All**, **Active**, or **Wins**. **Wins** shows winning families; enable **Ancestors** to include their lineage context. **Clear** removes the search and generation filters. Use `Home` / `End`, `PgUp` / `PgDn`, or click the scrollbar to move through families; `Shift` + mouse wheel pans across generations. Selecting an offscreen family brings its origin into view.
 
 | Context | Key(s) | Action |
 | :--- | :--- | :--- |
+| **Population Map** | `Space` | Play / Pause population playback |
+| **Population Map** | `R` | Restart current generation playback |
+| **Population Map** | `←` / `→`, `Home` / `End` | Previous / Next generation · Earliest / Latest generation |
+| **Population Map** | `↑` / `↓`, `A` | Previous / Next specimen · Toggle All specimens |
+| **Population Map** | `[` / `]` | Decrease / increase playback speed |
+| **Population Map** | `F` | Toggle Auto-advance (follow new generations) |
+| **Population Map** | `1` / `2` / `3` / `4` | Trail filter: All / Parents / Wins / Family |
+| **Population Map** | `Z` / `D` / `C` | Toggle overlays: Zones / Deaths / Corridor |
+| **Population Map** | `G` / `I` | Open **Review generation** / **Specimen Inspector** |
+| **Training (Any View)** | `T` | Open phylogenetic **Family Tree** |
 | **Course** | `1` / `2` / `3` / `4` | Switch scenario: Scripted / Collision / Timeout / **Manual Drive** |
 | **Manual Drive** | `W`/`S` or `↑`/`↓`, `A`/`D` or `←`/`→` | Adjust speed (`15–210 px/s`) and steer |
 | **Course & Inspector** | `Space` | Pause / Resume playback |
 | **Course & Inspector** | `N` (Course) · `←`/`→` (Inspector) | Step single fixed `1/60 s` frame |
-| **Playback** | `[` / `]` | Decrease / increase speed (`0.125×` to `64×`) |
-| **Course** | `R` | Restart current episode |
+| **Course** | `[` / `]` · `R` | Adjust playback speed · Restart episode |
 | **Generation Review** | `P` | Toggle **Purged only** filter |
 | **Training / Inspector** | `Ctrl+S` | Save portable generation or specimen file |
 | **Map Editor** | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo map edits |
+| **Gauntlet Arena (Live)** | `Space` / `R` / `[` `]` | Play-Pause / Restart / Adjust teleport playback speed |
 | **Global** | `Esc` | Close modal or quit |
 
 ---
@@ -198,5 +238,7 @@ All Glowbug artifacts use human-readable, versioned JSON with strict structural 
 - **Specimen saves (`.glowspec.json`)**: Individual evolved policies that can be saved or swapped into an active unfinished generation.
 - **Maps (`.json`)**: Obstacles (rectangles, circles, polygons), colors, start/goal/waypoints, and Food/Energy nodes.
 - **Run records (Runs tab)**: Versioned training and comparison archives preserving seeds, policies, outcomes, lineage, GPU action traces, and explicit **Verify replay** support.
-- **Per-user settings**: Saved seeds (`seeds.csv`), custom presets (`run-presets.json`), and theme/chart preferences live under `%LOCALAPPDATA%\Glowbug\` on Windows.
+- **Cryo Vault & Packs (`cryo-vault.json` / `.glowcryo.json`)**: Persistent archive of cryofrozen specimens, family squads, Hall of Fame trophies, and Gauntlet win/run records under `%LOCALAPPDATA%\Glowbug\`, plus portable `.glowcryo.json` pack export/import.
+- **Analytics & Tournament Exports (`.csv` / `.json`)**: Generation metrics (with family Shannon entropy), phylogenetic lineage tables, and Gauntlet per-stage reports exported directly from **GraphExplorer**, **Family Tree**, and **Gauntlet Final Analytics**.
+- **Per-user settings**: Saved seeds (`seeds.csv`), custom presets (`run-presets.json`), Cryo Vault (`cryo-vault.json`), and global preferences (`user-settings.json` — color palette, graph window, favorite presets, and custom keyboard controls) live under `%LOCALAPPDATA%\Glowbug\` on Windows.
 - **Backward compatibility**: Older saved records and generation files using fitness versions `v4`–`v7` and legacy single-channel genomes continue to load, replay, and verify with their original physics and scoring rules intact.

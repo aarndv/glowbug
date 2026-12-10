@@ -7,6 +7,7 @@ from datetime import date
 from bisect import bisect_right
 from functools import lru_cache
 from math import ceil, cos, hypot, isfinite, floor, log10, pi, sin
+from pathlib import Path
 import sys
 
 import pygame
@@ -39,6 +40,7 @@ from .simulation import (
     Scenario,
 )
 from .training import (
+    AutoStopConfig,
     DEFAULT_MUTATION_PERCENTAGE,
     FITNESS_VERSION,
     EpisodeResult,
@@ -49,6 +51,14 @@ from .training import (
     ReactivePolicy,
     result_from_episode,
 )
+from .analytics_export import (
+    export_lineage_csv,
+    export_run_analytics_json,
+    export_run_metrics_csv,
+    timestamped_export_path,
+)
+from .cryo_vault import CryoSpecimen, CryoVault
+from .museum_view import MuseumView
 from .comparison_ui import CompareViewState
 from .families import (
     active_family_palette,
@@ -208,6 +218,16 @@ DETECTOR_FIELDS = {
 DETECTOR_TOGGLES = {
     "randomize_ray_lengths": ("Randomize ray lengths", "Give each detector its own evolvable length around base range"),
 }
+GOAL_FIELDS = {
+    "target_success_rate": ("Target success rate %", "Pause when generation goal rate reaches this % (blank = off)"),
+    "target_best_fitness": ("Target best fitness", "Pause when best fitness reaches this score (blank = off)"),
+    "max_stagnant_generations": ("Max stagnant gens", "Pause after N generations with no improvement (blank = off)"),
+}
+GOAL_TOGGLES = {
+    "auto_stop_enabled": ("Enable Auto-Stop triggers", "Check goal conditions once per generation (zero eval overhead)"),
+    "stop_on_first_success": ("Stop on first goal", "Pause as soon as any specimen reaches the goal platform"),
+    "auto_cryofreeze_champion": ("Auto-cryofreeze champion", "Automatically freeze the triggering generation's champion into Cryo Vault"),
+}
 SETTINGS_SECTIONS = {
     "Evolution": {
         "kill_percentage": ("Purge %", "Weighted random purge: lower fitness has a higher eviction chance (0-100%)"),
@@ -224,6 +244,14 @@ SETTINGS_SECTIONS = {
         "randomize_ray_lengths": DETECTOR_TOGGLES["randomize_ray_lengths"],
         "ray_length_jitter_pct": DETECTOR_FIELDS["ray_length_jitter_pct"],
     },
+    "Goals": {
+        "auto_stop_enabled": GOAL_TOGGLES["auto_stop_enabled"],
+        "stop_on_first_success": GOAL_TOGGLES["stop_on_first_success"],
+        "target_success_rate": GOAL_FIELDS["target_success_rate"],
+        "target_best_fitness": GOAL_FIELDS["target_best_fitness"],
+        "max_stagnant_generations": GOAL_FIELDS["max_stagnant_generations"],
+        "auto_cryofreeze_champion": GOAL_TOGGLES["auto_cryofreeze_champion"],
+    },
     "Themes": {},
     "Presets": {},
 }
@@ -232,7 +260,7 @@ RUN_FIELDS = {
     "protect_top": ("Protect top X contenders", "Highest-fitness contenders excluded from the purge draw (0 = none)"),
     "mutation_percentage": ("Mutation %", "Chance each evolvable trait mutates (0-100%)"),
     "step_limit": ("Step limit", "Maximum simulation steps per specimen"),
-    **FUEL_FIELDS, **DETECTOR_FIELDS,
+    **FUEL_FIELDS, **DETECTOR_FIELDS, **GOAL_FIELDS,
 }
 
 
@@ -259,7 +287,7 @@ def _fuel_settings_rects(layout, state=None):
         base_idx = len(SETTINGS_SECTIONS[section])
         for offset, extra_key in enumerate(("evaluation_backend", "brain_type", "geodesic_shaping", "adaptive_mutation", "spawn_jitter_deg")):
             rects[extra_key] = pygame.Rect(panel.right - 168, top_y + (base_idx + offset) * pitch, 144, row_h)
-    elif section in ("Fuel", "Detectors"):
+    elif section in ("Fuel", "Detectors", "Goals"):
         pitch = 52
         for index, key in enumerate(SETTINGS_SECTIONS[section]):
             rects[key] = pygame.Rect(panel.right - 168, panel.y + 136 + index * pitch, 144, CONTROL_HEIGHT)
@@ -284,6 +312,7 @@ NAV_ITEMS = (
     ("maps", "Maps"),
     ("compare", "Compare"),
     ("runs", "Runs"),
+    ("museum", "Museum"),
 )
 FUTURE_COPY = {
     "training": (
@@ -488,6 +517,12 @@ class TrainingViewState:
         "fitness": True, "outcomes": True, "families": True, "progress": True,
     })
     graph_explorer: GraphExplorer | None = None
+    cryo_vault: CryoVault = field(default_factory=CryoVault)
+    staged_cryo: tuple[CryoSpecimen, ...] = ()
+    staged_cryo_fill_mode: str = "exact_plus_random"
+    auto_stop: AutoStopConfig = field(default_factory=AutoStopConfig)
+    last_trigger_reason: str = ""
+    toasts: list[tuple[str, str, int]] = field(default_factory=list)
 
     @property
     def focused_candidate_id(self) -> int | None:
@@ -674,8 +709,8 @@ def _panel(
 
 
 def _nav_rects(layout: Layout) -> dict[str, pygame.Rect]:
-    item_width = 108
-    item_gap = 6
+    item_width = 96
+    item_gap = 4
     start_x = layout.margin + 152
     item_h = 38
     item_y = (HEADER_HEIGHT - item_h) // 2
@@ -846,12 +881,23 @@ def _open_result_identity(state, result, key):
     selection = ("Not selected yet" if summary is None else "Protected"
                  if result.candidate in getattr(summary, "protected_candidates", ()) else "Selected as parent"
                  if result.candidate in summary.survivor_candidates else "Purged from parent pool")
-    state.inspector = SpecimenInspector(result, 0.0, selection,
-                                        population_results=state.population_results,
-                                        summaries=state.summaries, training_run=state.run)
+    state.inspector = SpecimenInspector(
+        result, 0.0, selection,
+        population_results=state.population_results,
+        summaries=state.summaries,
+        training_run=state.run,
+        on_cryofreeze=lambda r: _cryofreeze_result(state, r),
+        on_cryofreeze_group=lambda rs, grp: _cryofreeze_group(state, rs, grp),
+    )
     if key == "family":
         from .family_view import FamilyView
-        state.inspector.family_view = FamilyView(result.family_name, state.population_results, state.summaries)
+        state.inspector.family_view = FamilyView(
+            result.family_name,
+            state.population_results,
+            state.summaries,
+            on_cryofreeze_group=lambda rs, grp: _cryofreeze_group(state, rs, grp),
+            on_cryofreeze_specimen=lambda r: _cryofreeze_result(state, r),
+        )
 
 
 def _dashboard_rect(layout: Layout) -> pygame.Rect:
@@ -883,6 +929,8 @@ def _training_rects(layout: Layout) -> dict[str, pygame.Rect]:
         "stop": pygame.Rect(left + 592, y1, 96, h),
         "replay": pygame.Rect(left + 696, y1, 116, h),
         "fuel_settings": pygame.Rect(left + 820, y1, ICON_BTN_SIZE, h),
+        "cryo_best": pygame.Rect(content.x + 310, content.y + 14, 114, 24),
+        "clear_cryo": pygame.Rect(content.x + 432, content.y + 14, 162, 24),
         "quick_preset": pygame.Rect(preset_x, y1, preset_w, h),
         "extension": pygame.Rect(left + 54, y2, 64, h),
         "extend": pygame.Rect(left + 124, y2, 112, h),
@@ -2016,9 +2064,23 @@ def _update_training_state(state: TrainingViewState) -> None:
             state.episodes_completed, state.generations_completed = payload
             state.budget_complete = True
             state.status = "budget_complete"
-            state.status_detail = f"Generation {state.generation_limit} complete. Extend by an amount to continue."
+            if not state.last_trigger_reason:
+                state.status_detail = f"Generation {state.generation_limit} complete. Extend by an amount to continue."
+        elif kind == "goal_triggered":
+            reason = str(payload.get("reason", "Goal trigger fired"))
+            state.last_trigger_reason = reason
+            state.budget_complete = True
+            state.status = "budget_complete"
+            state.status_detail = f"Auto-Stop: {reason}. Inspect or click Add + Resume to continue."
+            _push_toast(state, f"Auto-Stop: {reason}", "success")
+            if payload.get("auto_cryofreeze"):
+                trig_summary = payload.get("summary")
+                best_ep = getattr(trig_summary, "best_episode", None) if trig_summary is not None else None
+                if best_ep is not None:
+                    _cryofreeze_result(state, best_ep, tags=("auto-stop", "champion"))
         elif kind == "budget_extended":
             state.budget_complete = False
+            state.last_trigger_reason = ""
             state.status = "running"
         elif kind == "episode_updated":
             entries = state.population_results.setdefault(payload.generation, [])
@@ -2119,6 +2181,110 @@ def _update_training_state(state: TrainingViewState) -> None:
         state.status_detail = "Training worker stopped; completed results are retained."
 
 
+def _push_toast(state: TrainingViewState, message: str, kind: str = "info", duration_ms: int = 3800) -> None:
+    now = pygame.time.get_ticks() if pygame.get_init() else 0
+    state.toasts = [t for t in state.toasts if t[2] > now][-3:]
+    state.toasts.append((str(message), kind, now + duration_ms))
+
+
+def _draw_toasts(surface: pygame.Surface, fonts: dict[str, pygame.font.Font], state: TrainingViewState) -> None:
+    if not state.toasts:
+        return
+    now = pygame.time.get_ticks()
+    state.toasts = [t for t in state.toasts if t[2] > now]
+    if not state.toasts:
+        return
+    w = surface.get_width()
+    y = HEADER_HEIGHT + 14
+    for message, kind, _ in state.toasts[-4:]:
+        accent = GREEN if kind == "success" else (CORAL if kind == "warning" else BLUE)
+        text = _fitted_text(message, fonts["small"], min(440, w - 80))
+        tw, th = fonts["small"].size(text)
+        box = pygame.Rect(w - tw - 48, y, tw + 32, th + 16)
+        draw_panel(surface, box, fill=RAISED, border=accent, radius=RADIUS_CARD)
+        pygame.draw.rect(surface, accent, pygame.Rect(box.x, box.y + 4, 4, box.h - 8), border_radius=2)
+        _text(surface, text, (box.x + 14, box.y + 8), fonts["small"], TEXT)
+        y += box.h + 8
+
+
+def _cryofreeze_result(state: TrainingViewState, result: EpisodeResult, *, tags=(), trophies=()) -> None:
+    try:
+        entry = state.cryo_vault.freeze_result(result, tags=tags, trophies=trophies)
+        _push_toast(state, f"Cryofrozen {entry.label} into Cryo Vault!", "success")
+    except Exception as exc:
+        _push_toast(state, f"Cryofreeze failed: {exc}", "warning")
+
+
+def _cryofreeze_group(state: TrainingViewState, results, group_name: str) -> None:
+    try:
+        frozen = state.cryo_vault.freeze_group(results, group_name, tags=("family",))
+        if frozen:
+            _push_toast(state, f"Cryofrozen {len(frozen)} specimen(s) as squad '{group_name}'!", "success")
+        else:
+            _push_toast(state, "No specimens available to cryofreeze.", "warning")
+    except Exception as exc:
+        _push_toast(state, f"Cryofreeze squad failed: {exc}", "warning")
+
+
+def _ask_export_path(title: str, default_name: str, ext: str) -> Path | None:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        chosen = filedialog.asksaveasfilename(
+            title=title,
+            initialfile=default_name,
+            defaultextension=ext,
+            filetypes=[(f"{ext.upper().lstrip('.')} Files", f"*{ext}"), ("All files", "*.*")],
+        )
+        root.destroy()
+        return Path(chosen) if chosen else None
+    except Exception:
+        return timestamped_export_path(Path(default_name).stem, ext)
+
+
+def _export_training_analytics(state: TrainingViewState, fmt: str) -> None:
+    summaries = state.summaries or []
+    if not summaries:
+        _push_toast(state, "No generations evaluated yet to export.", "warning")
+        return
+    ext = ".csv" if fmt == "csv" else ".json"
+    dest = _ask_export_path(f"Export Run Analytics ({fmt.upper()})", f"glowbug-run-seed{state.seed}{ext}", ext)
+    if dest is None:
+        return
+    try:
+        cfg = state.run.config if state.run is not None else None
+        if fmt == "csv":
+            saved = export_run_metrics_csv(dest, summaries, state.population_results)
+        else:
+            saved = export_run_analytics_json(
+                dest, cfg, summaries, state.population_results, trigger_reason=state.last_trigger_reason
+            )
+        _push_toast(state, f"Exported analytics to {saved.name}", "success")
+    except Exception as exc:
+        _push_toast(state, f"Analytics export failed: {exc}", "warning")
+
+
+def _export_lineage(state: TrainingViewState, fmt: str) -> None:
+    if not state.population_results:
+        _push_toast(state, "No lineage history yet to export.", "warning")
+        return
+    dest = _ask_export_path("Export Lineage Analytics (CSV)", f"glowbug-lineage-seed{state.seed}.csv", ".csv")
+    if dest is None:
+        return
+    try:
+        saved = export_lineage_csv(dest, state.population_results, state.summaries or ())
+        _push_toast(state, f"Exported lineage CSV to {saved.name}", "success")
+    except Exception as exc:
+        _push_toast(state, f"Lineage export failed: {exc}", "warning")
+
+
 def _start_training(state: TrainingViewState) -> None:
     if _training_active(state):
         return
@@ -2186,6 +2352,18 @@ def _start_training(state: TrainingViewState) -> None:
         )
     )
     state.run.set_god_mode(state.god_mode)
+    state.last_trigger_reason = ""
+    state.run.set_auto_stop(state.auto_stop)
+    if state.staged_cryo:
+        state.run.install_cryo_lineup(
+            [c.specimen for c in state.staged_cryo],
+            fill_mode=state.staged_cryo_fill_mode,
+        )
+        _push_toast(
+            state,
+            f"Thawed {len(state.staged_cryo)} Cryo specimen(s) into Generation 1!",
+            "info",
+        )
     state.run.start()
 
 
@@ -2211,6 +2389,35 @@ def _finish_seed_edit(state: TrainingViewState, *, commit: bool) -> None:
 def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
     field = state.editing_field
     if field is None:
+        return
+    if commit and field in GOAL_FIELDS:
+        raw = state.field_text.strip()
+        try:
+            if not raw:
+                state.auto_stop = replace(state.auto_stop, **{field: None})
+            elif field == "target_success_rate":
+                val = float(raw)
+                if not 0.0 < val <= 100.0:
+                    raise ValueError("Target success rate must be between 0 and 100%")
+                state.auto_stop = replace(state.auto_stop, target_success_rate=val, enabled=True)
+            elif field == "target_best_fitness":
+                val = float(raw)
+                if not isfinite(val):
+                    raise ValueError("Target fitness must be a finite number")
+                state.auto_stop = replace(state.auto_stop, target_best_fitness=val, enabled=True)
+            elif field == "max_stagnant_generations":
+                val = int(raw)
+                if val < 1:
+                    raise ValueError("Max stagnant generations must be >= 1")
+                state.auto_stop = replace(state.auto_stop, max_stagnant_generations=val, enabled=True)
+            state.fuel_input_error = None
+            _sync_live_training_settings(state)
+        except (ValueError, OverflowError) as error:
+            state.fuel_input_error = str(error)
+        state.field_text = ""
+        state.editing_field = None
+        state.field_replace = False
+        pygame.key.stop_text_input()
         return
     if commit and state.field_text.strip():
         try:
@@ -2295,7 +2502,19 @@ def _finish_training_field(state: TrainingViewState, *, commit: bool) -> None:
 
 
 _LIVE_SETTINGS_KEYS = frozenset(
-    {"kill_percentage", "protect_top", "mutation_percentage", "adaptive_mutation", "graph_max_generations"}
+    {
+        "kill_percentage",
+        "protect_top",
+        "mutation_percentage",
+        "adaptive_mutation",
+        "graph_max_generations",
+        "auto_stop_enabled",
+        "stop_on_first_success",
+        "target_success_rate",
+        "target_best_fitness",
+        "max_stagnant_generations",
+        "auto_cryofreeze_champion",
+    }
 )
 
 
@@ -2307,6 +2526,7 @@ def _sync_live_training_settings(state: TrainingViewState) -> None:
             mutation_percentage=state.mutation_percentage,
             adaptive_mutation=state.adaptive_mutation,
         )
+        state.run.set_auto_stop(state.auto_stop)
 
 
 def _begin_training_field(state: TrainingViewState, field: str) -> None:
@@ -2328,6 +2548,13 @@ def _begin_training_field(state: TrainingViewState, field: str) -> None:
         value = state.mutation_percentage
     elif field in DETECTOR_FIELDS:
         value = getattr(state.sensor_config, field)
+    elif field in GOAL_FIELDS:
+        cur = getattr(state.auto_stop, field)
+        state.editing_field = field
+        state.field_text = "" if cur is None else (str(cur) if field == "max_stagnant_generations" else f"{cur:g}")
+        state.field_replace = True
+        pygame.key.start_text_input()
+        return
     elif field in FUEL_FIELDS:
         value = getattr(state.fuel_config, field)
     else:
@@ -2469,7 +2696,27 @@ def _draw_fuel_settings(surface, layout, fonts, mouse, focus, state):
             enabled = state.sensor_config.randomize_ray_lengths
             _draw_control_button(surface, rect, "On" if enabled else "Off", fonts, mouse, focus, key, enabled=editable, active=enabled)
             continue
+        if key in GOAL_TOGGLES:
+            attr = "enabled" if key == "auto_stop_enabled" else key
+            enabled = bool(getattr(state.auto_stop, attr))
+            _draw_control_button(surface, rect, "On" if enabled else "Off", fonts, mouse, focus, key, enabled=True, active=enabled)
+            continue
         editing = editable and state.editing_field == key
+        if key in GOAL_FIELDS:
+            cur_goal = getattr(state.auto_stop, key)
+            value = state.field_text if editing else ("" if cur_goal is None else (str(cur_goal) if key == "max_stagnant_generations" else f"{cur_goal:g}"))
+            draw_input(
+                surface,
+                rect,
+                value,
+                fonts["number"],
+                editing=editing,
+                hover=rect.collidepoint(mouse),
+                focus=focus == ("training", key),
+                placeholder="Off",
+                error=bool(state.fuel_input_error and state.editing_field == key),
+            )
+            continue
         current = (
             state.step_limit if key == "step_limit" else
             state.kill_percentage if key == "kill_percentage" else
@@ -3536,6 +3783,24 @@ def _population_more_rects(layout, state):
     }
 
 
+def _population_cryo_rects(layout, state):
+    area = _population_view_rects(layout)["roster_list"]
+    results = _view_results(state)
+    col_width = (area.width - 10) // 2
+    pitch = 82
+    visible_rows = max(1, (area.height + 6) // pitch)
+    return {
+        item.candidate: pygame.Rect(
+            area.x + 4 + (index % 2) * (col_width + 4) + col_width - 52,
+            area.y + 4 + (index // 2 - state.population_scroll) * pitch + 5,
+            22,
+            22,
+        )
+        for index, item in enumerate(results)
+        if state.population_scroll <= index // 2 < state.population_scroll + visible_rows
+    }
+
+
 def _open_specimen_inspector(state, candidate):
     result = next((item for item in _view_results(state) if item.candidate == candidate), None)
     if result is None:
@@ -3548,6 +3813,8 @@ def _open_specimen_inspector(state, candidate):
         population_results=state.population_results,
         summaries=state.summaries,
         training_run=state.run,
+        on_cryofreeze=lambda r: _cryofreeze_result(state, r),
+        on_cryofreeze_group=lambda rs, grp: _cryofreeze_group(state, rs, grp),
     )
 
 
@@ -3780,6 +4047,7 @@ def _draw_population_workspace(
     start_idx = state.population_scroll * 2
     end_idx = min(len(results), (state.population_scroll + visible_rows) * 2)
     hovered_more_rect: pygame.Rect | None = None
+    hovered_cryo_rect: pygame.Rect | None = None
     for index in range(start_idx, end_idx):
         item = results[index]
         row, col = divmod(index, 2)
@@ -3796,14 +4064,26 @@ def _draw_population_workspace(
         ended = playback_pos >= item.steps
         dead = ended and item.outcome in (Outcome.COLLISION, Outcome.OUT_OF_FUEL)
         outcome_color = CORAL if dead else GREEN if ended and item.outcome is Outcome.SUCCESS else SECONDARY
-        # Row 1: Family dot + codename + flat ghost 'more' button
+        # Row 1: Family dot + codename + flat ghost 'cryo' & 'more' buttons
+        cryo_rect = pygame.Rect(card_x + col_width - 52, card_y + 5, 22, 22)
+        cryo_hover = cryo_rect.collidepoint(mouse)
+        if cryo_hover:
+            hovered_cryo_rect = cryo_rect
         more_rect = pygame.Rect(card_x + col_width - 28, card_y + 5, 22, 22)
         more_hover = more_rect.collidepoint(mouse)
         if more_hover:
             hovered_more_rect = more_rect
-        codename = _fitted_text(short_family_name(item.family_name), fonts["small"], card.width - 48)
+        codename = _fitted_text(short_family_name(item.family_name), fonts["small"], card.width - 72)
         _aa_circle(surface, identity, (card.x + 12, card.y + 15), 4)
         _text(surface, codename, (card.x + 22, card.y + 8), fonts["small"], TEXT)
+        draw_icon_button(
+            surface,
+            cryo_rect,
+            "cryo",
+            hover=cryo_hover,
+            radius=RADIUS_BADGE,
+            draw_icon_fn=_draw_icon,
+        )
         draw_icon_button(
             surface,
             more_rect,
@@ -3827,10 +4107,12 @@ def _draw_population_workspace(
             status_color = GREEN if protected else AMBER if retained else CORAL
             _text(surface, status_label, (card.right - fonts["micro"].size(status_label)[0] - 8, card.y + 53), fonts["micro"], status_color)
     surface.set_clip(clip)
-    if hovered_more_rect is not None:
+    if hovered_cryo_rect is not None:
+        _draw_tooltip(surface, "Cryofreeze specimen", hovered_cryo_rect, fonts)
+    elif hovered_more_rect is not None:
         _draw_tooltip(surface, "Inspect specimen", hovered_more_rect, fonts)
     draw_scrollbar(surface, pygame.Rect(area.right - 6, area.y + 4, 4, area.height - 8), state.population_scroll, visible_rows, total_rows)
-    _text(surface, "Click a card to focus · Click ... to inspect", (area.x + 2, area.bottom + 7), fonts["small"], MUTED, max_width=area.width - 4)
+    _text(surface, "Click card to focus · Cryo icon to freeze · ... to inspect", (area.x + 2, area.bottom + 7), fonts["small"], MUTED, max_width=area.width - 4)
 
 
 def _advance_population_playback(state: TrainingViewState, elapsed: float) -> None:
@@ -3887,6 +4169,14 @@ def _draw_training_page(
         fonts["small"],
         MUTED,
     )
+    hdr_rects = _training_rects(layout)
+    if state.best_episode is not None:
+        cb_r = hdr_rects["cryo_best"]
+        focused_lbl = f"Cryo C{state.selected_candidate:02d}" if (state.population_view and not state.all_specimens) else "Cryo best"
+        draw_button(surface, cb_r, focused_lbl, fonts["micro"], icon="cryo", hover=cb_r.collidepoint(mouse))
+    if state.staged_cryo and not _training_active(state):
+        cc_r = hdr_rects["clear_cryo"]
+        draw_button(surface, cc_r, f"Cryo: {len(state.staged_cryo)} ×", fonts["micro"], icon="cryo", active=True, hover=cc_r.collidepoint(mouse))
     if state.status == "running":
         detail = (
             f"Generation {state.current_generation or 1}/{state.generation_limit} · "
@@ -3911,6 +4201,11 @@ def _draw_training_page(
         detail = state.status_detail
     if state.seed_message and not state.seed_save_open and not state.seed_dropdown_open:
         detail += " · " + state.seed_message
+    if state.staged_cryo and not _training_active(state):
+        fill_tag = "+Random" if state.staged_cryo_fill_mode == "exact_plus_random" else "+Mutated"
+        detail += f" · Cryo Lineup: {len(state.staged_cryo)} ({fill_tag})"
+    if state.auto_stop.enabled and state.auto_stop.active_rules_count() > 0:
+        detail += f" · Auto-Stop ({state.auto_stop.active_rules_count()})"
     detail_max_w = max(200, rect.right - 404 - left)
     _text(surface, _fitted_text(detail, fonts["small"], detail_max_w), (left, rect.y + 42), fonts["small"], status_color)
 
@@ -4197,14 +4492,14 @@ def _draw_runs_preview(surface: pygame.Surface, layout: Layout, fonts: dict[str,
 
 
 def _draw(surface, episode, page, fonts, mouse, focus, paused, playback_speed,
-          training_state, map_editor=None, comparison_state=None, runs_view=None) -> None:
+          training_state, map_editor=None, comparison_state=None, runs_view=None, museum_view=None) -> None:
     """Composite tooltips last, after every button, chart, and active modal."""
     global _tooltip_requests
     previous = _tooltip_requests
     _tooltip_requests = []
     try:
         _draw_frame(surface, episode, page, fonts, mouse, focus, paused, playback_speed,
-                    training_state, map_editor, comparison_state, runs_view)
+                    training_state, map_editor, comparison_state, runs_view, museum_view)
         requests = _tooltip_requests
     finally:
         _tooltip_requests = previous
@@ -4228,6 +4523,7 @@ def _draw_frame(
     map_editor: MapEditor | None = None,
     comparison_state: CompareViewState | None = None,
     runs_view: RunRecordsView | None = None,
+    museum_view: MuseumView | None = None,
 ) -> None:
     width, height = surface.get_size()
     layout = Layout.for_size(width, height)
@@ -4241,9 +4537,11 @@ def _draw_frame(
         if replay_result is not None:
             _draw_best_identity(surface, layout, fonts, mouse, replay_result, replay=True)
         if training_state.inspector is not None:
+            _discard_tooltips()
             training_state.inspector.draw(surface, fonts, mouse)
     elif page == "training":
         _draw_training_page(surface, layout, fonts, mouse, focus, training_state)
+        # Strict ascending z-axis order matching reverse event capture in _run_app
         if training_state.fuel_settings_open:
             _discard_tooltips()
             _draw_fuel_settings(surface, layout, fonts, mouse, focus, training_state)
@@ -4251,15 +4549,15 @@ def _draw_frame(
             _discard_tooltips()
         _draw_seed_overlay(surface, layout, fonts, mouse, focus, training_state)
         _draw_preset_dropdown(surface, layout, fonts, mouse, training_state)
-        if training_state.inspector is not None:
-            _discard_tooltips()
-            training_state.inspector.draw(surface, fonts, mouse)
-        if training_state.generation_review is not None:
-            _discard_tooltips()
-            training_state.generation_review.draw(surface, layout, fonts, mouse, focus)
         if training_state.family_tree is not None:
             _discard_tooltips()
             training_state.family_tree.draw(surface, layout, fonts, mouse, focus)
+        if training_state.generation_review is not None:
+            _discard_tooltips()
+            training_state.generation_review.draw(surface, layout, fonts, mouse, focus)
+        if training_state.inspector is not None:
+            _discard_tooltips()
+            training_state.inspector.draw(surface, fonts, mouse)
         draw_library_controls(surface, layout, fonts, mouse, training_state, focus=focus)
         if training_state.graph_explorer is not None:
             _discard_tooltips()
@@ -4271,6 +4569,8 @@ def _draw_frame(
             comparison_state.draw(surface, layout, fonts, mouse, focus)
     elif page == "runs" and runs_view is not None:
         runs_view.draw(surface, layout, fonts, mouse, focus)
+    elif page == "museum" and museum_view is not None:
+        museum_view.draw(surface, fonts, mouse)
     else:
         _draw_runs_preview(surface, layout, fonts)
 
@@ -4333,6 +4633,26 @@ def _run_app() -> None:
     runs_view = RunRecordsView()
     map_editor = MapEditor(training_state.map_definition)
     page = "course"
+
+    def _stage_cryo_lineup(entries: tuple[CryoSpecimen, ...], fill_mode: str) -> None:
+        nonlocal page
+        training_state.staged_cryo = tuple(entries)
+        training_state.staged_cryo_fill_mode = fill_mode
+        page = "training"
+        pygame.display.set_caption("Glowbug - Training")
+        fill_label = "+Random founders" if fill_mode == "exact_plus_random" else "+Mutated clones"
+        _push_toast(
+            training_state,
+            f"Staged {len(entries)} Cryo specimen(s) ({fill_label}) for next run!",
+            "success",
+        )
+
+    museum_view = MuseumView(
+        training_state.cryo_vault,
+        on_stage_lineup=_stage_cryo_lineup,
+        on_toast=lambda msg, kind: _push_toast(training_state, msg, kind),
+        get_active_map=lambda: training_state.map_definition,
+    )
     focus: tuple[str, str] | None = ("nav", "course")
     keyboard_navigation = False
     accumulator = 0.0
@@ -4412,6 +4732,18 @@ def _run_app() -> None:
                 training_state.editing_seed = True
                 pygame.key.start_text_input()
             focus = ("training", "seed")
+        elif target == "cryo_best" and training_state.best_episode is not None:
+            target_ep = training_state.best_episode
+            tags = ("champion",)
+            if training_state.population_view and not training_state.all_specimens:
+                focused_ep = next((r for r in _view_results(training_state) if r.candidate == training_state.selected_candidate), None)
+                if focused_ep is not None:
+                    target_ep = focused_ep
+                    tags = ()
+            _cryofreeze_result(training_state, target_ep, tags=tags)
+        elif target == "clear_cryo" and training_state.staged_cryo and not _training_active(training_state):
+            training_state.staged_cryo = ()
+            _push_toast(training_state, "Cleared staged Cryo Lineup.", "info")
         elif target == "fuel_settings":
             training_state.fuel_settings_open = True
             training_state.fuel_input_error = None
@@ -4431,6 +4763,9 @@ def _run_app() -> None:
                     training_run=training_state.run,
                     initial_family=initial_fam,
                 )
+                training_state.family_tree.on_cryofreeze_specimen = lambda r: _cryofreeze_result(training_state, r)
+                training_state.family_tree.on_cryofreeze_group = lambda rs, grp: _cryofreeze_group(training_state, rs, grp)
+                training_state.family_tree.on_export_lineage = lambda fmt: _export_lineage(training_state, fmt)
             focus = ("training", target)
         elif target == "review_generation":
             generation = training_state.view_generation
@@ -4441,6 +4776,8 @@ def _run_app() -> None:
                 population_results=training_state.population_results,
                 summaries=training_state.summaries,
                 training_run=training_state.run,
+                on_cryofreeze=lambda r: _cryofreeze_result(training_state, r),
+                on_cryofreeze_group=lambda rs, grp: _cryofreeze_group(training_state, rs, grp),
             )
             focus = ("training", target)
         elif target == "preset_name":
@@ -4500,6 +4837,15 @@ def _run_app() -> None:
             focus = ("training", target)
         elif target == "adaptive_mutation":
             training_state.adaptive_mutation = not training_state.adaptive_mutation
+            _sync_live_training_settings(training_state)
+            focus = ("training", target)
+        elif target in GOAL_TOGGLES:
+            attr = "enabled" if target == "auto_stop_enabled" else target
+            new_val = not bool(getattr(training_state.auto_stop, attr))
+            if attr != "enabled" and new_val:
+                training_state.auto_stop = replace(training_state.auto_stop, **{attr: new_val, "enabled": True})
+            else:
+                training_state.auto_stop = replace(training_state.auto_stop, **{attr: new_val})
             _sync_live_training_settings(training_state)
             focus = ("training", target)
         elif target == "spawn_jitter_deg" and not _training_active(training_state):
@@ -4678,7 +5024,9 @@ def _run_app() -> None:
                 except (TypeError, ValueError) as error:
                     comparison_state.status = "error"
                     comparison_state.detail = str(error)
-        if page in ("training", "course") and training_state.inspector is not None:
+        if page == "museum":
+            museum_view.update(elapsed)
+        elif page in ("training", "course") and training_state.inspector is not None:
             training_state.inspector.update(elapsed)
         elif page == "training" and training_state.population_view:
             if training_state.generation_review is None and training_state.family_tree is None:
@@ -4764,6 +5112,11 @@ def _run_app() -> None:
                 continue
             if page == "training" and _handle_run_preset_event(event, layout, training_state):
                 continue
+            if page == "museum" and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
+                header_click = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[1] < HEADER_HEIGHT
+                if not header_click:
+                    if museum_view.handle_event(event):
+                        continue
             if page == "maps" and event.type not in (pygame.QUIT, pygame.VIDEORESIZE):
                 header_click = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[1] < HEADER_HEIGHT
                 if not header_click:
@@ -5113,6 +5466,12 @@ def _run_app() -> None:
                     if training_state.best_episode is not None and identity is not None:
                         _open_result_identity(training_state, training_state.best_episode, identity)
                         continue
+                    cryo_candidate = next((candidate for candidate, rect in _population_cryo_rects(layout, training_state).items() if rect.collidepoint(event.pos)), None) if training_state.population_view else None
+                    if cryo_candidate is not None:
+                        chosen_ep = next((item for item in _view_results(training_state) if item.candidate == cryo_candidate), None)
+                        if chosen_ep is not None:
+                            _cryofreeze_result(training_state, chosen_ep)
+                        continue
                     inspect_candidate = next((candidate for candidate, rect in _population_more_rects(layout, training_state).items() if rect.collidepoint(event.pos)), None) if training_state.population_view else None
                     if inspect_candidate is not None:
                         _open_specimen_inspector(training_state, inspect_candidate)
@@ -5139,7 +5498,10 @@ def _run_app() -> None:
                         elif not training_state.population_view and _can_explore_graphs(training_state):
                             hit_graph = _dashboard_graph_at(_dashboard_rect(layout), event.pos)
                             if hit_graph is not None:
-                                training_state.graph_explorer = GraphExplorer(hit_graph)
+                                training_state.graph_explorer = GraphExplorer(
+                                    hit_graph,
+                                    on_export_analytics=lambda fmt: _export_training_analytics(training_state, fmt),
+                                )
 
         if page == "course" and not paused and not episode.terminal:
             accumulator += elapsed * PLAYBACK_SPEEDS[speed_index]
@@ -5169,12 +5531,14 @@ def _run_app() -> None:
             map_editor,
             comparison_state,
             runs_view,
+            museum_view,
         )
         if training_state.app_settings is not None:
             _discard_tooltips()
             training_state.app_settings.draw(screen, fonts, mouse)
         if quit_confirm_open:
             _draw_quit_confirm(screen, fonts, mouse, _training_active(training_state))
+        _draw_toasts(screen, fonts, training_state)
         pygame.display.flip()
 
     if training_state.run is not None and training_state.run.running:

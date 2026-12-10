@@ -83,9 +83,14 @@ class FamilyView:
         summaries: list | None = None,
         *,
         include_branches: bool = False,
+        on_cryofreeze_group=None,
+        on_cryofreeze_specimen=None,
     ) -> None:
         self.family_name = str(family_name)
         self.include_branches = bool(include_branches)
+        self.on_cryofreeze_group = on_cryofreeze_group
+        self.on_cryofreeze_specimen = on_cryofreeze_specimen
+        self._card_cryo_hits: list[tuple[pygame.Rect, object]] = []
         self.population_results = population_results or {}
         self._ancestor_by_family = _build_ancestor_map(self.population_results) if self.population_results else {}
         self.ancestor_name = (
@@ -105,6 +110,7 @@ class FamilyView:
         self._gap = 10
         self._cards: list[tuple[pygame.Rect, object]] = []
         self._back_rect = pygame.Rect(0, 0, 0, 0)
+        self._cryo_family_rect = pygame.Rect(0, 0, 0, 0)
         self._sort_rect = pygame.Rect(0, 0, 0, 0)
         self._scope_rect = pygame.Rect(0, 0, 0, 0)
         self._best_rect = pygame.Rect(0, 0, 0, 0)
@@ -223,6 +229,10 @@ class FamilyView:
                 return False
             if self._back_rect.collidepoint(pos):
                 return True
+            if self.on_cryofreeze_group is not None and self._cryo_family_rect.width > 0 and self._cryo_family_rect.collidepoint(pos):
+                label = f"{self.ancestor_name} Lineage" if self.include_branches else self.family_name
+                self.on_cryofreeze_group(self.members_by_fitness, label)
+                return False
             if self._sort_rect.collidepoint(pos):
                 self.sort_mode = "generation" if self.sort_mode == "fitness" else "fitness"
                 self.scroll = 0
@@ -238,6 +248,11 @@ class FamilyView:
                 self.selected_specimen = self.worst
                 return False
             if self._grid_rect.collidepoint(pos):
+                if self.on_cryofreeze_specimen is not None:
+                    for crect, cresult in self._card_cryo_hits:
+                        if crect.collidepoint(pos):
+                            self.on_cryofreeze_specimen(cresult)
+                            return False
                 for rect, result in self._cards:
                     if rect.collidepoint(pos):
                         self.selected_specimen = result
@@ -263,6 +278,11 @@ class FamilyView:
             self._scope_rect = pygame.Rect(0, 0, 0, 0)
 
         buttons_left = self._scope_rect.x if self._scope_rect.width > 0 else self._sort_rect.x
+        if self.on_cryofreeze_group is not None and self.members_by_fitness:
+            self._cryo_family_rect = pygame.Rect(buttons_left - 8 - 134, btn_y, 134, theme.CONTROL_HEIGHT)
+            buttons_left = self._cryo_family_rect.x
+        else:
+            self._cryo_family_rect = pygame.Rect(0, 0, 0, 0)
         title_max_w = max(100, buttons_left - (rect.x + 48) - 16)
 
         color = family_color(self.ancestor_name if self.include_branches else self.family_name)
@@ -299,6 +319,15 @@ class FamilyView:
                 fonts["small"],
                 active=self.include_branches,
                 hover=self._scope_rect.collidepoint(mouse),
+            )
+        if self._cryo_family_rect.width > 0:
+            theme.draw_button(
+                surface,
+                self._cryo_family_rect,
+                "Cryofreeze",
+                fonts["small"],
+                icon="cryo",
+                hover=self._cryo_family_rect.collidepoint(mouse),
             )
 
         # KPI strip (4 cards)
@@ -426,6 +455,7 @@ class FamilyView:
         self._max_scroll = max(0, content_height - self._grid_rect.height)
         self.scroll = max(0, min(self._max_scroll, self.scroll))
         self._cards = []
+        self._card_cryo_hits = []
 
         old_clip = surface.get_clip()
         surface.set_clip(self._grid_rect)
@@ -462,6 +492,10 @@ class FamilyView:
             theme.aa_circle(surface, m_color, center, 2)
 
             theme.aa_circle(surface, m_color, (card.x + 14, card.y + 15), 3)
+            if self.on_cryofreeze_specimen is not None:
+                cryo_r = pygame.Rect(card.right - 28, card.bottom - 28, 22, 22)
+                self._card_cryo_hits.append((cryo_r, result))
+                theme.draw_icon_button(surface, cryo_r, "cryo", hover=cryo_r.collidepoint(mouse), radius=theme.RADIUS_BADGE)
             app._text(surface, f"G{result.generation:02d}-C{result.candidate:02d}", (card.x + 23, card.y + 8), fonts["number_sm"], theme.TEXT)
             app._text(surface, app._fitted_text(result.codename, fonts["body"], card.width - 20), (card.x + 10, card.y + 30), fonts["body"], theme.TEXT)
             app._text(surface, f"{result.fitness:.2f} fit", (card.x + 10, card.y + 54), fonts["number"], theme.AMBER if is_best else theme.TEXT)
