@@ -98,7 +98,18 @@ Click **`...`** on any specimen card (or open **Review gen**) to inspect an agen
 ![Glowbug Specimen Brain & Score Inspector](docs/images/brain_inspector.png)
 
 ### Map Editor & Built-In Courses
-Draw rectangles, circles, triangles, diamonds, or freehand polygons, place **Start**, **Goal**, **Waypoints**, and **Food/Energy nodes** (`+35` fuel), run **Auto route** for clearance-aware pathing, and save/load portable JSON courses. Built-in courses include *Default course*, *Honeycomb Hive*, *Hourglass Choke*, *Asteroid Belt*, and more.
+Draw rectangles, circles, triangles, diamonds, or freehand polygons, place **Start**, **Goal**, **Waypoints**, and **Food/Energy nodes** (`+35` fuel), run **Auto route** for clearance-aware pathing, and save/load portable JSON courses. Choose from **15 built-in courses** using **Maps → Built-in**, including *Default course*, *Honeycomb Hive*, *Hourglass Choke*, and *Asteroid Belt*.
+
+Six themed courses add new places to explore, each with colored obstacles, food, and a scripted route:
+
+| Course | Navigation challenge |
+| :--- | :--- |
+| **Clockwork Garden** | Enter broken concentric rings, then turn back through an offset gate into the inner garden. |
+| **Shipwreck Cove** | Thread a split hull past its broken mast, or forage around the outer reefs. |
+| **Crystal Grotto** | Slalom between alternating crystal fangs reaching from the cave walls. |
+| **Tidal Delta** | Pick channels between river islands and sandbanks before crossing the estuary. |
+| **Lantern Market** | Weave through staggered stalls and lantern-lit plazas. |
+| **Dragon's Spine** | Cross between fossil vertebrae and curl around alternating ribs. |
 
 ![Glowbug Map Editor](docs/images/map_editor.png)
 
